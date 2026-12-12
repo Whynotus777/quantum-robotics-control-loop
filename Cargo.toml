@@ -12,3 +12,6 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
