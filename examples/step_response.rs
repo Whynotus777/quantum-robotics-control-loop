@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release --example step_response
-//! cargo run --release --example step_response -- --hz 1000 --seconds 2 --target 0.5
+//! cargo run --release --example step_response -- --hz 1000 --seconds 2 --target 0.5 --jsonl /tmp/step.jsonl
 //! ```
 //!
 //! Everything printed is measured from the run; nothing is hard-coded.
@@ -40,6 +40,11 @@ fn main() {
     let hz: f64 = arg(&args, "--hz", 500.0);
     let seconds: f64 = arg(&args, "--seconds", 2.0);
     let target: f64 = arg(&args, "--target", 1.0);
+    let jsonl: Option<String> = args
+        .iter()
+        .position(|a| a == "--jsonl")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
     let step_at = 0.2; // seconds after the loop starts
 
     let plant = shared_plant::<1>(0.02, 0.05);
@@ -140,6 +145,9 @@ fn main() {
 
     println!("\nLoop timing and safety (this machine, normal scheduler):");
     println!("{}", report.summary);
+    report
+        .publish("step_response", jsonl.as_deref(), cfg.period())
+        .expect("write --jsonl");
     println!(
         "achieved rate     : {:.2} Hz   deadline misses: {}   clamped cycles: {}",
         report.achieved_hz, report.deadline_misses, report.clamps

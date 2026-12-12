@@ -1,21 +1,22 @@
+# host: Intel(R) Xeon(R) Processor, 8 cores, load 4.91, git 1d3a2a3
 jitter soak: 500 Hz for 30 s, spin tail 100 us
 cycles            : 15000
-wake jitter  (us) : min 0.0  p50 0.1  p99 3973.9  p99.9 5922.7  max 9917.7
-cycle exec   (us) : p50 0.4  p99 1.7  max 498.9
-overruns          : 2021   late starts (>= 1 period): 2021
-achieved rate     : 500.002 Hz   deadline misses: 2021   safety: Running
+wake jitter  (us) : min 0.0  p50 0.1  p99 5302.2  p99.9 9319.3  max 34632.8
+cycle exec   (us) : p50 0.2  p99 1.7  max 15.5
+overruns          : 1123   late starts (>= 1 period): 1123
+achieved rate     : 500.033 Hz   deadline misses: 1123   safety: Estopped
 
 wake-up jitter histogram (15000 cycles):
-  <= 1 us          10011   66.740 %
-  <= 10 us            65    0.433 %
-  <= 100 us          172    1.147 %
-  <= 1 ms            665    4.433 %
-  <= 1 period       2066   13.773 %
-  > 1 period        2021   13.473 %
+  <= 1 us          12672   84.480 %
+  <= 10 us            37    0.247 %
+  <= 100 us           34    0.227 %
+  <= 1 ms            265    1.767 %
+  <= 1 period        869    5.793 %
+  > 1 period        1123    7.487 %
 
 worst 5 cycles (time into run, jitter):
-  t =    0.002 s     10031.9 us
-  t =   12.770 s      9917.7 us
-  t =    2.618 s      9906.1 us
-  t =    0.004 s      8035.8 us
-  t =   12.772 s      7919.9 us
+  t =    8.326 s     34632.8 us
+  t =    8.328 s     32636.5 us
+  t =    8.330 s     30637.0 us
+  t =    8.332 s     28637.4 us
+  t =    8.334 s     26637.7 us

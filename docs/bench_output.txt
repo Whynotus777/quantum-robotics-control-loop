@@ -1,7 +1,32 @@
+# host: Intel(R) Xeon(R) Processor, 8 cores, load 4.91, git 1d3a2a3
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running unittests src/lib.rs (target/release/deps/quantum_control_core-984485bd565d97d4)
+
+running 10 tests
+test alerts::tests::alert_line_is_valid_json ... ignored
+test alerts::tests::deadline_miss_rate_fires ... ignored
+test alerts::tests::exec_p99_fires ... ignored
+test alerts::tests::jitter_p99_fires ... ignored
+test alerts::tests::period_rules_scale_with_the_period ... ignored
+test alerts::tests::values_at_their_limits_raise_nothing ... ignored
+test report::tests::host_files_parse ... ignored
+test report::tests::line_round_trips_every_field ... ignored
+test report::tests::no_estop_and_no_loadavg_are_null ... ignored
+test report::tests::publish_appends_one_valid_line_per_call ... ignored
+
+test result: ok. 0 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/control_loop_demo.rs (target/release/deps/control_loop_demo-03c0610046fa0a24)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running benches/hot_path.rs (target/release/deps/hot_path-bb7e86526ca6f56c)
 hot-path micro-benchmarks (3 joints unless noted)
 
-PdController::step                         median      1.5 ns/iter   (min 1.4, max 1.5)
-Watchdog::filter (alternating clamp)       median      9.9 ns/iter   (min 9.9, max 10.4)
-Watchdog::check_sensor + record_cycle      median      1.3 ns/iter   (min 1.2, max 1.5)
-LoopStats::record (pre-sized Vecs)         median     10.8 ns/iter   (min 9.5, max 11.4)
-one full cycle: read+PD+filter+write (sim) median    162.1 ns/iter   (min 158.2, max 181.2)
+PdController::step                         median      1.5 ns/iter   (min 1.5, max 1.6)
+Watchdog::filter (alternating clamp)       median     10.0 ns/iter   (min 10.0, max 10.0)
+Watchdog::check_sensor + record_cycle      median      1.1 ns/iter   (min 1.0, max 1.1)
+LoopStats::record (pre-sized Vecs)         median     10.1 ns/iter   (min 8.8, max 11.0)
+one full cycle: read+PD+filter+write (sim) median    159.2 ns/iter   (min 158.9, max 161.3)

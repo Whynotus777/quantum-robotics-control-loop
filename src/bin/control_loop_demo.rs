@@ -1,7 +1,7 @@
 //! Command-line demo that runs the real loop on a simulated 3-joint plant and prints rate, jitter and e-stop results for quick checks on a given machine.
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
-//!                          [--freeze-sensor-at 2.0] [--rt]
+//!                          [--freeze-sensor-at 2.0] [--rt] [--jsonl PATH]
 
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ fn main() {
     let freeze_at: Option<f64> =
         arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
     let want_telemetry = args.iter().any(|a| a == "--telemetry");
+    let jsonl = arg(&args, "--jsonl");
     let want_rt = args.iter().any(|a| a == "--rt");
 
     if want_rt {
@@ -94,6 +95,9 @@ fn main() {
         cfg.period().as_secs_f64() * 1e6
     );
     println!("{}", report.summary);
+    report
+        .publish("demo", jsonl.as_deref(), cfg.period())
+        .expect("write --jsonl");
     println!(
         "deadline misses   : {}   clamped cycles: {}",
         report.deadline_misses, report.clamps

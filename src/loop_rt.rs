@@ -186,8 +186,8 @@ where
                 let _ = tx.try_send(crate::telemetry::TelemetrySample {
                     cycle: k,
                     jitter_ns: jitter.as_nanos() as u64,
-                    position: s.values[0],
-                    command: command[0],
+                    position_rad: s.values[0],
+                    command_nm: command[0],
                     estop: watchdog.state() == SafetyState::Estopped,
                 });
             }

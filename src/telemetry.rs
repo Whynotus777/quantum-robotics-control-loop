@@ -2,12 +2,13 @@
 
 use tokio::sync::mpsc;
 
+/// One cycle of joint 0. Units are in the field names: radians, newton-metres, nanoseconds.
 #[derive(Debug, Clone, Copy)]
 pub struct TelemetrySample {
     pub cycle: u64,
     pub jitter_ns: u64,
-    pub position: f64,
-    pub command: f64,
+    pub position_rad: f64,
+    pub command_nm: f64,
     pub estop: bool,
 }
 

@@ -1,7 +1,7 @@
 //! Long-run soak of the real loop that histograms wake-up jitter and lists the worst cycles, showing whether timing holds over minutes and when outliers occur.
 //!
 //! ```text
-//! cargo run --release --example jitter_soak -- --seconds 60 [--hz 500] [--spin-us 100]
+//! cargo run --release --example jitter_soak -- --seconds 60 [--hz 500] [--spin-us 100] [--jsonl PATH]
 //! ```
 //!
 //! Runs 3 simulated joints under PD control. Exits non-zero if the loop e-stopped.
@@ -24,6 +24,11 @@ fn main() {
     let hz: f64 = arg(&args, "--hz", 500.0);
     let seconds: f64 = arg(&args, "--seconds", 10.0);
     let spin_us: u64 = arg(&args, "--spin-us", 100);
+    let jsonl: Option<String> = args
+        .iter()
+        .position(|a| a == "--jsonl")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
 
     let plant = shared_plant::<3>(0.02, 0.05);
     let mut motor = SharedMotor(plant.clone());
@@ -52,6 +57,9 @@ fn main() {
         &StopFlag::new(),
     );
     println!("{}", report.summary);
+    report
+        .publish("soak", jsonl.as_deref(), cfg.period())
+        .expect("write --jsonl");
     println!(
         "achieved rate     : {:.3} Hz   deadline misses: {}   safety: {:?}",
         report.achieved_hz, report.deadline_misses, report.final_safety

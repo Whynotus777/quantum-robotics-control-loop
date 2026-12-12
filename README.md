@@ -9,10 +9,10 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 52 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 62 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
-cargo run --release --example jitter_soak -- --seconds 60
+cargo run --release --example jitter_soak -- --seconds 60 --jsonl run.jsonl   # --jsonl works on all three runners
 cargo bench                                        # per-cycle micro-benchmarks
 scripts/run_5090.sh                                # everything above, with a summary
 ```
@@ -84,7 +84,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-52 tests, all passing locally and in CI:
+62 tests, all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -93,6 +93,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/properties.rs` | 12 | `proptest` properties: limits always hold, latching, stale threshold, deadline-miss reference model, reset, PD formula, stats ordering. |
 | `tests/boundaries.rs` | 4 | Exact `>` vs `>=` boundaries. A manual mutation check on a scratch copy showed two comparison flips going undetected; these tests kill them. |
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
+| `src/report.rs`, `src/alerts.rs` | 10 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, and one test per alert rule. |
 | doctest | 1 | The quickstart in the crate docs. |
 
 **Arm scenarios** (plant J = 0.02, b = 0.05, PD kp = 4, kd = 0.4 at 500 Hz: simulation assumptions). Expectations are analytic, not tuned:
@@ -106,7 +107,13 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 The loop tests use a config that never e-stops on late cycles, so they stay valid on a busy host; the deadline-miss e-stop has its own tests.
 
+## Reports and alerts
+
+`control_loop_demo`, `step_response` and `jitter_soak` take `--jsonl <path>` and append one fsync'd line of schema `qr.control.loop_report/1`: timestamp, event, git sha (`GIT_SHA` at build time), CPU, cores, 1-minute load average, achieved rate, jitter p50/p99/max, execution p99, deadline misses and e-stop reason. Stdout stays human-readable. After each run, `alerts::evaluate` warns on stderr (JSON lines) when jitter p99, execution p99 or the deadline-miss rate pass `AlertRules`; this is separate from the fatal consecutive-overrun e-stop. `TelemetrySample` fields carry units (`position_rad`, `command_nm`).
+
 ## Results
+
+`docs/*_output.txt` and `docs/loop_reports.jsonl` are the latest `OUT=docs scripts/run_5090.sh` run, each headed by its host, load and git sha; the blocks below are from an earlier run.
 
 Measured on a shared 8-vCPU cloud VM (Intel Xeon, Linux 6.12, normal scheduler, rustc 1.85.1) that other jobs were using heavily, so wake-up jitter here reflects contention, not the loop. Re-run on your hardware; no real-time guarantee is claimed.
 
@@ -220,10 +227,10 @@ On the 5090 host (only Rust is needed here):
 
 ```bash
 git clone https://github.com/Whynotus777/quantum-robotics-control-loop && cd quantum-robotics-control-loop
-scripts/run_5090.sh          # env: JOBS=<cargo jobs> SOAK_SECS=<soak seconds, default 10>
+scripts/run_5090.sh          # env: JOBS=<cargo jobs> SOAK_SECS=<soak seconds, default 10> OUT=<capture dir, default target/run_5090>
 ```
 
-It builds release, runs fmt, clippy, all tests, the demos, the soak and the benchmarks, then prints the test totals and soak result; logs go to `target/run_5090/`. For meaningful jitter numbers, run it on an otherwise idle machine.
+It builds release, runs fmt, clippy, all tests, the demos, the soak and the benchmarks, then prints the test totals and soak result; test logs go to `target/run_5090/`; captures and `loop_reports.jsonl` go to `$OUT`. For meaningful jitter numbers, run it on an otherwise idle machine.
 
 ## Status and next steps
 

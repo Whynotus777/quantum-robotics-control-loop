@@ -1,3 +1,4 @@
+# host: Intel(R) Xeon(R) Processor, 8 cores, load 4.91, git 1d3a2a3
 Step response: 1 joint, PD kp=4.0 kd=0.4, plant J=0.02 b=0.05
 loop 500 Hz for 2 s; target steps 0 -> 1 at t = 0.2 s
 
@@ -5,10 +6,10 @@ loop 500 Hz for 2 s; target steps 0 -> 1 at t = 0.2 s
    0.00     0.0000    0.000
    0.10     0.0000    0.000
    0.20     0.0000    1.000
-   0.30     0.4564    1.000
-   0.40     0.8762    1.000
-   0.50     1.0038    1.000
-   0.60     1.0137    1.000
+   0.30     0.4539    1.000
+   0.40     0.8833    1.000
+   0.50     1.0040    1.000
+   0.60     1.0138    1.000
    0.70     1.0054    1.000
    0.80     1.0008    1.000
    0.90     0.9998    1.000
@@ -40,14 +41,14 @@ position (top = 1.02), time 0..2.0 s, '-' = target:
 
 Response metrics (from 1000 recorded samples):
   rise time 10-90%   : 172 ms
-  peak overshoot     : 1.54 %
-  settling time (2%) : 264 ms
+  peak overshoot     : 1.55 %
+  settling time (2%) : 262 ms
   final value        : 1.0000  (steady-state error 0.0000)
 
 Loop timing and safety (this machine, normal scheduler):
 cycles            : 1000
-wake jitter  (us) : min 0.0  p50 0.1  p99 5950.9  p99.9 7960.4  max 7961.7
-cycle exec   (us) : p50 0.4  p99 1.4  max 8.1
-overruns          : 77   late starts (>= 1 period): 76
-achieved rate     : 500.01 Hz   deadline misses: 77   clamped cycles: 3
+wake jitter  (us) : min 0.0  p50 0.1  p99 4344.1  p99.9 6295.0  max 6297.1
+cycle exec   (us) : p50 0.3  p99 1.8  max 9.0
+overruns          : 215   late starts (>= 1 period): 215
+achieved rate     : 500.50 Hz   deadline misses: 215   clamped cycles: 3
 safety state      : Running
