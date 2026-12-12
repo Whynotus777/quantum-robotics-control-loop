@@ -1,0 +1,96 @@
+//! Loop timing statistics: wake-up jitter, cycle execution time, overruns.
+
+use std::time::Duration;
+
+#[derive(Debug, Clone, Default)]
+pub struct LoopStats {
+    /// Wake-up latency relative to the scheduled release time (ns).
+    pub jitter_ns: Vec<u64>,
+    /// Time spent doing sensor->control->motor work (ns).
+    pub exec_ns: Vec<u64>,
+    /// Cycles whose work finished after the next release time (deadline miss).
+    pub overruns: u64,
+    /// Cycles that started more than one period late (skipped releases).
+    pub late_starts: u64,
+    pub cycles: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatsSummary {
+    pub cycles: u64,
+    pub jitter_min_us: f64,
+    pub jitter_p50_us: f64,
+    pub jitter_p99_us: f64,
+    pub jitter_p999_us: f64,
+    pub jitter_max_us: f64,
+    pub exec_p50_us: f64,
+    pub exec_p99_us: f64,
+    pub exec_max_us: f64,
+    pub overruns: u64,
+    pub late_starts: u64,
+}
+
+fn pct(sorted: &[u64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx] as f64 / 1000.0
+}
+
+impl LoopStats {
+    pub fn with_capacity(n: usize) -> Self {
+        Self { jitter_ns: Vec::with_capacity(n), exec_ns: Vec::with_capacity(n), ..Default::default() }
+    }
+
+    pub fn record(&mut self, jitter: Duration, exec: Duration, period: Duration) {
+        self.cycles += 1;
+        self.jitter_ns.push(jitter.as_nanos() as u64);
+        self.exec_ns.push(exec.as_nanos() as u64);
+        if jitter + exec > period {
+            self.overruns += 1;
+        }
+        if jitter >= period {
+            self.late_starts += 1;
+        }
+    }
+
+    /// Skip the first `warmup` samples (cold caches / first-touch page faults).
+    pub fn summary(&self, warmup: usize) -> StatsSummary {
+        let w = warmup.min(self.jitter_ns.len());
+        let mut j = self.jitter_ns[w..].to_vec();
+        let mut e = self.exec_ns[w..].to_vec();
+        j.sort_unstable();
+        e.sort_unstable();
+        StatsSummary {
+            cycles: self.cycles,
+            jitter_min_us: j.first().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
+            jitter_p50_us: pct(&j, 0.50),
+            jitter_p99_us: pct(&j, 0.99),
+            jitter_p999_us: pct(&j, 0.999),
+            jitter_max_us: j.last().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
+            exec_p50_us: pct(&e, 0.50),
+            exec_p99_us: pct(&e, 0.99),
+            exec_max_us: e.last().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
+            overruns: self.overruns,
+            late_starts: self.late_starts,
+        }
+    }
+}
+
+impl std::fmt::Display for StatsSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "cycles            : {}", self.cycles)?;
+        writeln!(
+            f,
+            "wake jitter  (us) : min {:.1}  p50 {:.1}  p99 {:.1}  p99.9 {:.1}  max {:.1}",
+            self.jitter_min_us, self.jitter_p50_us, self.jitter_p99_us, self.jitter_p999_us, self.jitter_max_us
+        )?;
+        writeln!(
+            f,
+            "cycle exec   (us) : p50 {:.1}  p99 {:.1}  max {:.1}",
+            self.exec_p50_us, self.exec_p99_us, self.exec_max_us
+        )?;
+        write!(f, "overruns          : {}   late starts (>= 1 period): {}", self.overruns, self.late_starts)
+    }
+}

@@ -1,0 +1,73 @@
+$ cargo run --release --bin control_loop_demo -- --seconds 5 --telemetry
+quantum-control-core demo: 500 Hz for 5 s, 3 joints, spin tail 100 us
+elapsed           : 4.998 s   achieved rate: 500.20 Hz (period 2000 us)
+cycles            : 2500
+wake jitter  (us) : min 0.0  p50 0.1  p99 0.3  p99.9 244.2  max 288.9
+cycle exec   (us) : p50 2.0  p99 5.8  max 26.6
+overruns          : 0   late starts (>= 1 period): 0
+deadline misses   : 0   clamped cycles: 3
+safety            : Running
+final position    : [1.0, -0.5, 0.25]
+last command      : [-0.0, 0.0, -0.0]
+telemetry (tokio) : received 2500 samples, max jitter 288.9 us, estop seen false
+
+$ ... --hz 1000 --seconds 5
+quantum-control-core demo: 1000 Hz for 5 s, 3 joints, spin tail 100 us
+elapsed           : 4.999 s   achieved rate: 1000.20 Hz (period 1000 us)
+cycles            : 5000
+wake jitter  (us) : min 0.0  p50 0.1  p99 5.3  p99.9 84.6  max 211.9
+cycle exec   (us) : p50 0.3  p99 1.4  max 18.3
+overruns          : 0   late starts (>= 1 period): 0
+deadline misses   : 0   clamped cycles: 3
+safety            : Running
+final position    : [1.0, -0.5, 0.25]
+last command      : [-0.0, 0.0, -0.0]
+
+$ ... --hz 50 --seconds 3
+quantum-control-core demo: 50 Hz for 3 s, 3 joints, spin tail 100 us
+elapsed           : 2.980 s   achieved rate: 50.34 Hz (period 20000 us)
+cycles            : 150
+wake jitter  (us) : min 0.1  p50 0.4  p99 1.9  p99.9 10.8  max 10.8
+cycle exec   (us) : p50 2.1  p99 3.3  max 5.7
+overruns          : 0   late starts (>= 1 period): 0
+deadline misses   : 0   clamped cycles: 5
+safety            : Running
+final position    : [1.0, -0.5, 0.25]
+last command      : [-0.0, 0.0, -0.0]
+
+$ ... --hz 500 --seconds 3 --freeze-sensor-at 1.5
+quantum-control-core demo: 500 Hz for 3 s, 3 joints, spin tail 100 us
+elapsed           : 2.998 s   achieved rate: 500.33 Hz (period 2000 us)
+cycles            : 1500
+wake jitter  (us) : min 0.0  p50 0.1  p99 0.6  p99.9 14.0  max 49.3
+cycle exec   (us) : p50 0.3  p99 1.4  max 9.2
+overruns          : 0   late starts (>= 1 period): 0
+deadline misses   : 0   clamped cycles: 3
+safety            : Estopped (StaleSensor at cycle 755)
+final position    : [1.0, -0.5, 0.25]
+last command      : [0.0, 0.0, 0.0]
+
+$ ... --rt
+rt            : could not set SCHED_FIFO (Operation not permitted (os error 1)); running with default scheduling
+quantum-control-core demo: 500 Hz for 3 s, 3 joints, spin tail 100 us
+elapsed           : 2.998 s   achieved rate: 500.33 Hz (period 2000 us)
+cycles            : 1500
+wake jitter  (us) : min 0.0  p50 0.1  p99 0.5  p99.9 78.5  max 1765.7
+cycle exec   (us) : p50 0.4  p99 1.6  max 11.3
+overruns          : 0   late starts (>= 1 period): 0
+deadline misses   : 0   clamped cycles: 3
+safety            : Running
+final position    : [1.0, -0.5, 0.25]
+last command      : [0.0, -0.0, 0.0]
+
+$ ... --spin-us 0 (pure sleep)
+quantum-control-core demo: 500 Hz for 3 s, 3 joints, spin tail 0 us
+elapsed           : 2.998 s   achieved rate: 500.32 Hz (period 2000 us)
+cycles            : 1500
+wake jitter  (us) : min 53.6  p50 57.6  p99 88.2  p99.9 168.0  max 790.8
+cycle exec   (us) : p50 0.4  p99 1.7  max 3.5
+overruns          : 0   late starts (>= 1 period): 0
+deadline misses   : 0   clamped cycles: 3
+safety            : Running
+final position    : [1.0, -0.5, 0.25]
+last command      : [0.0, -0.0, 0.0]

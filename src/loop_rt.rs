@@ -1,0 +1,227 @@
+//! Fixed-rate control loop on a dedicated `std` thread with absolute-deadline sleeping.
+//!
+//! Each cycle k is released at `start + k * period` (absolute deadlines), so
+//! sleep error does not accumulate. The thread sleeps until `deadline - spin_tail`
+//! and then busy-waits the remaining tail for tighter wake-ups.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::controller::Controller;
+use crate::safety::{EstopReason, SafetyState, Watchdog};
+use crate::stats::{LoopStats, StatsSummary};
+use crate::traits::{MotorOutput, SensorInput};
+
+/// Cooperative stop flag shared with other threads (e.g. a signal handler or UI).
+#[derive(Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Supplies the target (setpoint) for each cycle. In production this reads the
+/// latest target from the layer above (L1 / policy) through a lock-free slot.
+pub trait SetpointSource<const N: usize> {
+    fn target(&mut self, t: Duration) -> [f64; N];
+}
+
+impl<const N: usize, F: FnMut(Duration) -> [f64; N]> SetpointSource<N> for F {
+    fn target(&mut self, t: Duration) -> [f64; N] {
+        self(t)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopConfig {
+    pub hz: f64,
+    pub duration: Duration,
+    /// Busy-wait tail before each deadline (0 = pure sleep).
+    pub spin_tail: Duration,
+    /// Continue running after an e-stop (output held safe) until duration ends.
+    pub run_after_estop: bool,
+    /// Optional telemetry sender (non-real-time side); drops samples if full.
+    pub telemetry: Option<tokio::sync::mpsc::Sender<crate::telemetry::TelemetrySample>>,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            hz: 500.0,
+            duration: Duration::from_secs(5),
+            spin_tail: Duration::from_micros(100),
+            run_after_estop: true,
+            telemetry: None,
+        }
+    }
+}
+
+impl LoopConfig {
+    pub fn period(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.hz)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopReport {
+    pub stats: LoopStats,
+    pub summary: StatsSummary,
+    pub elapsed: Duration,
+    pub achieved_hz: f64,
+    pub final_safety: SafetyState,
+    pub estop_reason: Option<EstopReason>,
+    pub estop_cycle: Option<u64>,
+    pub deadline_misses: u64,
+    pub clamps: u64,
+}
+
+/// Sleep until `deadline`, spinning for the last `spin_tail`.
+#[inline]
+pub fn sleep_until(deadline: Instant, spin_tail: Duration) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let sleep_until = deadline.checked_sub(spin_tail).unwrap_or(now);
+    if now < sleep_until {
+        thread::sleep(sleep_until - now);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// Run the fixed-rate loop on the current thread. Returns timing + safety report.
+pub fn run_loop<const N: usize, S, M, C, T>(
+    cfg: &LoopConfig,
+    sensor: &mut S,
+    motor: &mut M,
+    controller: &mut C,
+    watchdog: &mut Watchdog<N>,
+    setpoints: &mut T,
+    stop: &StopFlag,
+) -> (LoopReport, [f64; N], Option<[f64; N]>)
+where
+    S: SensorInput<N>,
+    M: MotorOutput<N>,
+    C: Controller<N>,
+    T: SetpointSource<N>,
+{
+    let period = cfg.period();
+    let dt = period.as_secs_f64();
+    let total_cycles = (cfg.duration.as_secs_f64() * cfg.hz).round() as u64;
+    let mut stats = LoopStats::with_capacity(total_cycles as usize + 1);
+    let start = Instant::now();
+    let mut last_command = [0.0; N];
+    let mut last_measured: Option<[f64; N]> = None;
+    let mut estop_cycle = None;
+    let mut estop_sent = false;
+    let mut last_sequence: Option<u64> = None;
+    let mut last_fresh_at = start;
+
+    for k in 0..total_cycles {
+        if stop.is_stopped() {
+            break;
+        }
+        let release = start + period * (k as u32);
+        sleep_until(release, cfg.spin_tail);
+        let wake = Instant::now();
+        let jitter = wake.saturating_duration_since(release);
+
+        // 1. Sense
+        let sample = match sensor.read() {
+            Ok(s) => Some(s),
+            Err(_) => {
+                watchdog.trip(EstopReason::SensorError);
+                None
+            }
+        };
+
+        if let Some(s) = sample {
+            // A repeated sequence number means no new data arrived.
+            if last_sequence != Some(s.sequence) {
+                last_sequence = Some(s.sequence);
+                last_fresh_at = s.captured_at;
+            }
+            let age = wake.saturating_duration_since(last_fresh_at);
+            watchdog.check_sensor(age);
+            last_measured = Some(s.values);
+
+            // 2. Control
+            let mut command = if watchdog.state() == SafetyState::Running {
+                let target = setpoints.target(wake.duration_since(start));
+                controller.step(&s.values, &s.velocities, &target, dt)
+            } else {
+                [0.0; N]
+            };
+
+            // 3. Safety filter
+            watchdog.filter(&mut command);
+
+            // 4. Actuate
+            if watchdog.state() == SafetyState::Estopped {
+                if !estop_sent {
+                    let _ = motor.emergency_stop();
+                    estop_sent = true;
+                    estop_cycle = Some(k);
+                }
+            } else if motor.write(&command).is_err() {
+                watchdog.trip(EstopReason::MotorError);
+                let _ = motor.emergency_stop();
+                estop_sent = true;
+                estop_cycle = Some(k);
+            }
+            last_command = command;
+
+            if let Some(tx) = &cfg.telemetry {
+                let _ = tx.try_send(crate::telemetry::TelemetrySample {
+                    cycle: k,
+                    jitter_ns: jitter.as_nanos() as u64,
+                    position: s.values[0],
+                    command: command[0],
+                    estop: watchdog.state() == SafetyState::Estopped,
+                });
+            }
+        } else if !estop_sent {
+            let _ = motor.emergency_stop();
+            estop_sent = true;
+            estop_cycle = Some(k);
+        }
+
+        // 5. Timing accounting: deadline = next release.
+        let done = Instant::now();
+        let exec = done.saturating_duration_since(wake);
+        stats.record(jitter, exec, period);
+        watchdog.record_cycle(jitter + exec > period);
+
+        if watchdog.state() == SafetyState::Estopped && !cfg.run_after_estop {
+            break;
+        }
+    }
+
+    let elapsed = start.elapsed();
+    let achieved_hz = if elapsed.as_secs_f64() > 0.0 { stats.cycles as f64 / elapsed.as_secs_f64() } else { 0.0 };
+    let summary = stats.summary(50);
+    let report = LoopReport {
+        stats,
+        summary,
+        elapsed,
+        achieved_hz,
+        final_safety: watchdog.state(),
+        estop_reason: watchdog.reason(),
+        estop_cycle,
+        deadline_misses: watchdog.deadline_misses,
+        clamps: watchdog.clamps,
+    };
+    (report, last_command, last_measured)
+}

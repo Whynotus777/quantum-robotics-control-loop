@@ -1,0 +1,141 @@
+//! Simulated hardware: a 1-DOF plant per joint driven by the motor command,
+//! plus a simulated encoder/IMU-style sensor reading the plant state.
+
+use std::time::Instant;
+
+use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
+
+/// Simulated motor driver + plant. Each joint is a damped mass:
+/// `J * a = u - b * v`, integrated with the wall-clock time since the last write.
+#[derive(Debug, Clone)]
+pub struct SimMotor<const N: usize> {
+    position: [f64; N],
+    velocity: [f64; N],
+    last_command: [f64; N],
+    last_update: Instant,
+    inertia: f64,
+    damping: f64,
+    sequence: u64,
+    pub writes: u64,
+    pub estopped: bool,
+    /// Inject a write failure (for tests).
+    pub fail_writes: bool,
+}
+
+impl<const N: usize> SimMotor<N> {
+    pub fn new(inertia: f64, damping: f64) -> Self {
+        Self {
+            position: [0.0; N],
+            velocity: [0.0; N],
+            last_command: [0.0; N],
+            last_update: Instant::now(),
+            inertia,
+            damping,
+            sequence: 0,
+            writes: 0,
+            estopped: false,
+            fail_writes: false,
+        }
+    }
+
+    fn integrate(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.last_update).as_secs_f64();
+        self.last_update = now;
+        // Sub-step to keep the simple Euler integration stable.
+        let steps = ((dt / 0.0005).ceil() as usize).max(1);
+        let h = dt / steps as f64;
+        for _ in 0..steps {
+            for i in 0..N {
+                let u = if self.estopped { 0.0 } else { self.last_command[i] };
+                let a = (u - self.damping * self.velocity[i]) / self.inertia;
+                self.velocity[i] += a * h;
+                self.position[i] += self.velocity[i] * h;
+            }
+        }
+    }
+
+    pub fn position(&self) -> [f64; N] {
+        self.position
+    }
+}
+
+impl<const N: usize> MotorOutput<N> for SimMotor<N> {
+    fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
+        if self.fail_writes {
+            return Err(IoError { kind: "simulated write failure" });
+        }
+        self.integrate(Instant::now());
+        self.last_command = *command;
+        self.writes += 1;
+        Ok(())
+    }
+
+    fn emergency_stop(&mut self) -> Result<(), IoError> {
+        self.estopped = true;
+        self.last_command = [0.0; N];
+        Ok(())
+    }
+}
+
+/// Simulated sensor (encoder + velocity) reading a shared plant.
+/// `SimSensor::read` advances the plant to "now" and returns its state.
+#[derive(Debug)]
+pub struct SimSensor<const N: usize> {
+    plant: std::sync::Arc<std::sync::Mutex<SimMotor<N>>>,
+    /// If set, the sensor stops producing new samples after this instant (stale-data test).
+    pub freeze_after: Option<Instant>,
+    pub fail_reads: bool,
+    frozen: Option<Sample<N>>,
+}
+
+impl<const N: usize> SimSensor<N> {
+    pub fn new(plant: std::sync::Arc<std::sync::Mutex<SimMotor<N>>>) -> Self {
+        Self { plant, freeze_after: None, fail_reads: false, frozen: None }
+    }
+}
+
+impl<const N: usize> SensorInput<N> for SimSensor<N> {
+    fn read(&mut self) -> Result<Sample<N>, IoError> {
+        if self.fail_reads {
+            return Err(IoError { kind: "simulated read failure" });
+        }
+        let now = Instant::now();
+        if let (Some(t), Some(s)) = (self.freeze_after, self.frozen) {
+            if now >= t {
+                return Ok(s); // same sequence + old timestamp => stale
+            }
+        }
+        let mut p = self.plant.lock().map_err(|_| IoError { kind: "plant poisoned" })?;
+        p.integrate(now);
+        p.sequence += 1;
+        let s = Sample {
+            values: p.position,
+            velocities: p.velocity,
+            captured_at: now,
+            sequence: p.sequence,
+        };
+        self.frozen = Some(s);
+        Ok(s)
+    }
+}
+
+/// Convenience: share a plant between a simulated motor and sensor.
+pub fn shared_plant<const N: usize>(
+    inertia: f64,
+    damping: f64,
+) -> std::sync::Arc<std::sync::Mutex<SimMotor<N>>> {
+    std::sync::Arc::new(std::sync::Mutex::new(SimMotor::new(inertia, damping)))
+}
+
+/// Proxy so the loop can own a `MotorOutput` while the sensor reads the same plant.
+#[derive(Debug, Clone)]
+pub struct SharedMotor<const N: usize>(pub std::sync::Arc<std::sync::Mutex<SimMotor<N>>>);
+
+impl<const N: usize> MotorOutput<N> for SharedMotor<N> {
+    fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
+        self.0.lock().map_err(|_| IoError { kind: "plant poisoned" })?.write(command)
+    }
+    fn emergency_stop(&mut self) -> Result<(), IoError> {
+        self.0.lock().map_err(|_| IoError { kind: "plant poisoned" })?.emergency_stop()
+    }
+}

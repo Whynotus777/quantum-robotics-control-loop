@@ -1,0 +1,169 @@
+//! Safety watchdog: command clamping, stale-sensor e-stop, deadline-miss tracking.
+
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SafetyConfig {
+    /// Absolute command limit per channel (e.g. max torque).
+    pub max_command: f64,
+    /// Max change in command per cycle (slew-rate limit).
+    pub max_delta_per_cycle: f64,
+    /// Sensor data older than this triggers an e-stop.
+    pub sensor_timeout: Duration,
+    /// Consecutive deadline misses allowed before an e-stop.
+    pub max_consecutive_overruns: u64,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            max_command: 5.0,
+            max_delta_per_cycle: 1.0,
+            sensor_timeout: Duration::from_millis(10),
+            max_consecutive_overruns: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyState {
+    Running,
+    Estopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstopReason {
+    StaleSensor,
+    SensorError,
+    MotorError,
+    DeadlineMisses,
+    NonFiniteCommand,
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyAction {
+    /// Command passed (possibly clamped).
+    Ok,
+    /// Command was clamped to limits.
+    Clamped,
+    /// E-stop engaged; output must be the safe command.
+    Estop(EstopReason),
+}
+
+#[derive(Debug, Clone)]
+pub struct Watchdog<const N: usize> {
+    cfg: SafetyConfig,
+    state: SafetyState,
+    reason: Option<EstopReason>,
+    last_command: [f64; N],
+    consecutive_overruns: u64,
+    pub deadline_misses: u64,
+    pub clamps: u64,
+}
+
+impl<const N: usize> Watchdog<N> {
+    pub fn new(cfg: SafetyConfig) -> Self {
+        Self {
+            cfg,
+            state: SafetyState::Running,
+            reason: None,
+            last_command: [0.0; N],
+            consecutive_overruns: 0,
+            deadline_misses: 0,
+            clamps: 0,
+        }
+    }
+
+    pub fn state(&self) -> SafetyState {
+        self.state
+    }
+    pub fn reason(&self) -> Option<EstopReason> {
+        self.reason
+    }
+    pub fn config(&self) -> &SafetyConfig {
+        &self.cfg
+    }
+
+    /// Latch an e-stop. Once latched it stays latched until `reset`.
+    pub fn trip(&mut self, reason: EstopReason) {
+        if self.state == SafetyState::Running {
+            self.state = SafetyState::Estopped;
+            self.reason = Some(reason);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = SafetyState::Running;
+        self.reason = None;
+        self.last_command = [0.0; N];
+        self.consecutive_overruns = 0;
+    }
+
+    /// Check sensor freshness.
+    pub fn check_sensor(&mut self, age: Duration) -> SafetyAction {
+        if self.state == SafetyState::Estopped {
+            return SafetyAction::Estop(self.reason.unwrap_or(EstopReason::External));
+        }
+        if age > self.cfg.sensor_timeout {
+            self.trip(EstopReason::StaleSensor);
+            return SafetyAction::Estop(EstopReason::StaleSensor);
+        }
+        SafetyAction::Ok
+    }
+
+    /// Record whether this cycle finished before its deadline.
+    pub fn record_cycle(&mut self, missed_deadline: bool) {
+        if missed_deadline {
+            self.deadline_misses += 1;
+            self.consecutive_overruns += 1;
+            if self.consecutive_overruns > self.cfg.max_consecutive_overruns {
+                self.trip(EstopReason::DeadlineMisses);
+            }
+        } else {
+            self.consecutive_overruns = 0;
+        }
+    }
+
+    /// Clamp command magnitude and slew rate; reject non-finite values.
+    pub fn filter(&mut self, command: &mut [f64; N]) -> SafetyAction {
+        if self.state == SafetyState::Estopped {
+            *command = [0.0; N];
+            return SafetyAction::Estop(self.reason.unwrap_or(EstopReason::External));
+        }
+        if command.iter().any(|v| !v.is_finite()) {
+            self.trip(EstopReason::NonFiniteCommand);
+            *command = [0.0; N];
+            return SafetyAction::Estop(EstopReason::NonFiniteCommand);
+        }
+        let mut clamped = false;
+        for i in 0..N {
+            let mut v = command[i];
+            let lim = self.cfg.max_command;
+            if v > lim {
+                v = lim;
+                clamped = true;
+            } else if v < -lim {
+                v = -lim;
+                clamped = true;
+            }
+            let prev = self.last_command[i];
+            let d = self.cfg.max_delta_per_cycle;
+            if v - prev > d {
+                v = prev + d;
+                clamped = true;
+            } else if prev - v > d {
+                v = prev - d;
+                clamped = true;
+            }
+            command[i] = v;
+        }
+        self.last_command = *command;
+        if clamped {
+            self.clamps += 1;
+            SafetyAction::Clamped
+        } else {
+            SafetyAction::Ok
+        }
+    }
+}

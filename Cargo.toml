@@ -1,0 +1,14 @@
+[package]
+name = "quantum-control-core"
+version = "0.1.0"
+edition = "2021"
+description = "Quantum Robotics hard real-time control-loop core (skeleton, simulated I/O)"
+license = "LicenseRef-Proprietary"
+
+[dependencies]
+# Only used by the optional non-real-time telemetry side task (--telemetry).
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
