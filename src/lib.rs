@@ -1,15 +1,46 @@
-//! Quantum Robotics hard real-time control-loop core (skeleton).
+//! Quantum Robotics fixed-rate control-loop core (skeleton, simulated I/O).
 //!
-//! Layers (top = slow / non-real-time, bottom = hard real-time):
+//! The loop runs `sense -> control -> safety filter -> actuate` at a fixed
+//! rate (default 500 Hz) on a dedicated thread. Hardware sits behind the
+//! [`SensorInput`] and [`MotorOutput`] traits, so simulated and real drivers
+//! are interchangeable. A [`Watchdog`] clamps commands and latches an e-stop on
+//! stale sensor data, I/O errors, non-finite commands or repeated deadline
+//! misses.
+//!
+//! Where it sits (top = slow / non-real-time, bottom = fastest):
 //!
 //! ```text
-//!  VLM / VLA / mission logic (Python: quantum-drone-ai ai/physical_ai/*)   ~1-200 Hz
-//!            |  semantic skills / action targets (never raw motor commands)
-//!  Operator gateway + safety ownership (operator_gateway/*)               event driven
+//!  Policy / mission logic (planning, models)                    ~1-200 Hz
+//!            |  semantic skills / action targets
+//!  Command gateway (ownership, heartbeat, e-stop requests)      event driven
 //!            |  setpoints: joint targets, force/torque targets
-//!  THIS CRATE: fixed-rate loop  Sensor -> PD -> watchdog -> Motor          50-1000 Hz
+//!  THIS CRATE: fixed-rate loop  Sensor -> PD -> watchdog -> Motor
 //!            |  MotorOutput trait  (CAN / EtherCAT / serial drivers later)
-//!  Motor controllers / servos                                             drive firmware
+//!  Motor controllers / servos                                   drive firmware
+//! ```
+//!
+//! # Example
+//!
+//! A simulated 1-joint plant under PD control for a quarter of a second:
+//!
+//! ```
+//! use std::time::Duration;
+//! use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
+//! use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
+//!
+//! let plant = shared_plant::<1>(0.02, 0.05);
+//! let mut motor = SharedMotor(plant.clone());
+//! let mut sensor = SimSensor::new(plant);
+//! let mut controller = PdController::<1>::uniform(4.0, 0.4);
+//! let mut watchdog = Watchdog::<1>::new(SafetyConfig::default());
+//! let mut setpoint = |_t: Duration| [1.0];
+//! let cfg = LoopConfig { hz: 200.0, duration: Duration::from_millis(250), ..Default::default() };
+//!
+//! let (report, _last_command, last_position) =
+//!     run_loop(&cfg, &mut sensor, &mut motor, &mut controller, &mut watchdog, &mut setpoint, &StopFlag::new());
+//!
+//! assert_eq!(report.stats.cycles, 50);
+//! assert!(last_position.unwrap()[0] > 0.0, "the joint moved toward the target");
 //! ```
 //!
 //! Everything here is `std`-only apart from the optional tokio telemetry task.

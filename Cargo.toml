@@ -2,7 +2,7 @@
 name = "quantum-control-core"
 version = "0.1.0"
 edition = "2021"
-description = "Quantum Robotics hard real-time control-loop core (skeleton, simulated I/O)"
+description = "Quantum Robotics fixed-rate robot control-loop core (skeleton, simulated I/O)"
 license = "LicenseRef-Proprietary"
 
 [dependencies]
