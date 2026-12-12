@@ -1,8 +1,4 @@
-//! Optional non-real-time telemetry side task (tokio).
-//!
-//! The control thread never awaits: it `try_send`s into a bounded channel and
-//! drops the sample if the consumer is behind. tokio is fine here because
-//! telemetry has no hard deadline.
+//! Non-blocking telemetry hand-off to a tokio consumer thread, so observability can never stall the control thread (samples are dropped instead).
 
 use tokio::sync::mpsc;
 
@@ -19,7 +15,6 @@ pub struct TelemetrySample {
 pub struct TelemetrySummary {
     pub received: u64,
     pub max_jitter_us: f64,
-    pub final_position: f64,
     pub estop_seen: bool,
 }
 
@@ -41,7 +36,6 @@ pub fn spawn_collector() -> (
                 while let Some(sample) = rx.recv().await {
                     s.received += 1;
                     s.max_jitter_us = s.max_jitter_us.max(sample.jitter_ns as f64 / 1000.0);
-                    s.final_position = sample.position;
                     s.estop_seen |= sample.estop;
                 }
                 s

@@ -1,5 +1,4 @@
-//! Controllers. The loop is generic over `Controller`, so a learned policy
-//! (via a lock-free hand-off from Python) can replace the PD law later.
+//! The `Controller` trait plus a PD law: a statically dispatched seam, so a learned policy can replace PD without changing the loop or adding per-cycle overhead.
 
 pub trait Controller<const N: usize> {
     /// Compute a command from the latest measurement and the target.

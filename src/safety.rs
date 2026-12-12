@@ -1,4 +1,4 @@
-//! Safety watchdog: command clamping, stale-sensor e-stop, deadline-miss tracking.
+//! Watchdog that clamps and slew-limits every command and latches an e-stop on stale data, I/O faults, NaN/inf or repeated deadline misses, so no unsafe value reaches an actuator.
 
 use std::time::Duration;
 
@@ -80,9 +80,6 @@ impl<const N: usize> Watchdog<N> {
     }
     pub fn reason(&self) -> Option<EstopReason> {
         self.reason
-    }
-    pub fn config(&self) -> &SafetyConfig {
-        &self.cfg
     }
 
     /// Latch an e-stop. Once latched it stays latched until `reset`.

@@ -1,4 +1,4 @@
-//! Property tests for the pure (non-timing) parts of the control loop.
+//! Property tests of the watchdog, PD law and stats over random inputs, covering input combinations hand-written cases miss.
 
 use std::time::Duration;
 

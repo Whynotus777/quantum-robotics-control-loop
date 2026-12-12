@@ -1,8 +1,7 @@
-//! Fixed-rate control loop on a dedicated `std` thread with absolute-deadline sleeping.
+//! Fixed-rate loop on a dedicated thread with absolute deadlines (sleep, then spin the tail), so timing error never accumulates and wake-up jitter stays low.
 //!
-//! Each cycle k is released at `start + k * period` (absolute deadlines), so
-//! sleep error does not accumulate. The thread sleeps until `deadline - spin_tail`
-//! and then busy-waits the remaining tail for tighter wake-ups.
+//! Cycle `k` is released at `start + k * period`; the thread sleeps until `deadline - spin_tail`
+//! and busy-waits the rest.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

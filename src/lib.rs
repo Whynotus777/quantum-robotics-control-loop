@@ -1,4 +1,4 @@
-//! Quantum Robotics fixed-rate control-loop core (skeleton, simulated I/O).
+//! Fixed-rate sense, control, safety, actuate loop behind hardware traits, so one allocation-free hot path serves simulated and real robots alike.
 //!
 //! The loop runs `sense -> control -> safety filter -> actuate` at a fixed
 //! rate (default 500 Hz) on a dedicated thread. Hardware sits behind the

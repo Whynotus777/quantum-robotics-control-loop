@@ -1,4 +1,4 @@
-//! Loop timing statistics: wake-up jitter, cycle execution time, overruns.
+//! Per-cycle jitter, execution-time and overrun accounting into pre-sized buffers, so the loop measures its own timing without allocating.
 
 use std::time::Duration;
 

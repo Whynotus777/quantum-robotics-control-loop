@@ -1,3 +1,5 @@
+//! End-to-end tests of the loop on the simulated plant (convergence, rate, e-stop on frozen or failing sensor), catching integration regressions unit tests cannot.
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

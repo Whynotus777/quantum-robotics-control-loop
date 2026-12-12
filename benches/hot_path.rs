@@ -1,13 +1,8 @@
-//! Cheap micro-benchmarks of the per-cycle work (no external bench framework).
+//! Std-only micro-benchmarks of each per-cycle stage, showing the hot path costs nanoseconds against a millisecond-scale period.
 //!
-//! ```text
-//! cargo bench
-//! ```
-//!
-//! Each case runs a warm-up, then 11 timed batches; the median ns/iteration is
-//! reported with the min and max batch. These time the *computation* of one
-//! cycle's stages, not the loop's wake-up timing (see `examples/step_response.rs`
-//! for that). Numbers depend on the machine and are only a rough guide.
+//! Run with `cargo bench`: warm-up, then 11 timed batches per case, reporting the median ns/iteration
+//! with the min and max batch. This times computation only, not wake-up timing (see the step_response
+//! example and the soak example for that).
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};

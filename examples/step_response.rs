@@ -1,9 +1,4 @@
-//! Closed-loop step response of a simulated 1-joint plant under PD control.
-//!
-//! Runs the real fixed-rate loop (`run_loop`) against the simulated plant,
-//! records every sensor sample, then prints a step-response table, an ASCII
-//! plot, response metrics measured from the recorded trace, and the loop's own
-//! timing statistics.
+//! Runs the real loop on a simulated joint and measures rise time, overshoot and settling from the recorded trace, giving a quantitative check of controller gains.
 //!
 //! ```text
 //! cargo run --release --example step_response

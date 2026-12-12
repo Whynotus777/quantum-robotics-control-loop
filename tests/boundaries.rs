@@ -1,4 +1,4 @@
-//! Exact-boundary behaviour: the comparisons the safety logic depends on.
+//! Pins the exact comparison boundaries (`>` vs `>=`) of the safety and stats logic, so an off-by-one regression fails loudly.
 
 use std::time::Duration;
 

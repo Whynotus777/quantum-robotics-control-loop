@@ -1,12 +1,11 @@
-//! Simulated hardware: a 1-DOF plant per joint driven by the motor command,
-//! plus a simulated encoder/IMU-style sensor reading the plant state.
+//! Simulated damped-mass joints with a sensor and injectable faults and disturbances, so the loop and safety logic are tested end-to-end without hardware.
 
 use std::time::Instant;
 
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Simulated motor driver + plant. Each joint is a damped mass:
-/// `J * a = u - b * v`, integrated with the wall-clock time since the last write.
+/// `J * a = u + d - b * v`, integrated with the wall-clock time since the last write.
 #[derive(Debug, Clone)]
 pub struct SimMotor<const N: usize> {
     position: [f64; N],
@@ -20,6 +19,8 @@ pub struct SimMotor<const N: usize> {
     pub estopped: bool,
     /// Inject a write failure (for tests).
     pub fail_writes: bool,
+    /// External torque per joint (e.g. gravity or a push), applied even after an e-stop.
+    pub disturbance: [f64; N],
 }
 
 impl<const N: usize> SimMotor<N> {
@@ -35,6 +36,7 @@ impl<const N: usize> SimMotor<N> {
             writes: 0,
             estopped: false,
             fail_writes: false,
+            disturbance: [0.0; N],
         }
     }
 
@@ -53,7 +55,7 @@ impl<const N: usize> SimMotor<N> {
                 } else {
                     self.last_command[i]
                 };
-                let a = (u - self.damping * self.velocity[i]) / self.inertia;
+                let a = (u + self.disturbance[i] - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
             }

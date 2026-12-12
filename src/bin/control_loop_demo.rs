@@ -1,5 +1,4 @@
-//! Demo: fixed-rate loop with a simulated encoder + simulated motor, PD control,
-//! safety watchdog, and timing stats.
+//! Command-line demo that runs the real loop on a simulated 3-joint plant and prints rate, jitter and e-stop results for quick checks on a given machine.
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
 //!                          [--freeze-sensor-at 2.0] [--rt]

@@ -1,7 +1,8 @@
-//! Hardware abstraction traits. Real drivers (CAN, EtherCAT, serial, SPI) and
-//! simulators implement the same traits, so the loop never depends on hardware.
+//! Hardware-abstraction traits with fixed-size samples, so one loop drives simulated or real devices with no heap traffic or dynamic dispatch per cycle.
+//!
+//! Real drivers (CAN, EtherCAT, serial, SPI) and the simulator implement the same traits.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// One sensor reading with a capture timestamp (monotonic clock).
 #[derive(Debug, Clone, Copy)]
@@ -14,12 +15,6 @@ pub struct Sample<const N: usize> {
     pub captured_at: Instant,
     /// Monotonic sequence number from the sensor; unchanged means "no new data".
     pub sequence: u64,
-}
-
-impl<const N: usize> Sample<N> {
-    pub fn age(&self, now: Instant) -> Duration {
-        now.saturating_duration_since(self.captured_at)
-    }
 }
 
 /// A source of sensor data: encoders, IMU, tactile arrays, ...
