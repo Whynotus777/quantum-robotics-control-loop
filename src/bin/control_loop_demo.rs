@@ -2,7 +2,11 @@
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
 //!                          [--freeze-sensor-at 2.0] [--rt] [--jsonl PATH]
-//!                          [--can IFACE]   (real CAN path; needs --features socketcan and a drive, e.g. examples/can_sim_drive)
+//!                          [--can IFACE [--odrive N0,N1,N2 [--odrive-arm]]] [--max-torque NM]
+//!
+//! `--can` runs the loop over SocketCAN (build with `--features socketcan`): against `examples/can_sim_drive`, or
+//! with `--odrive` against three ODrive axes with those node ids (see ODRIVE.md). `--odrive-arm` first puts each
+//! axis in torque control and closed loop. `--max-torque` lowers the command clamp (default 5.0 N*m).
 
 use std::time::Duration;
 
@@ -16,31 +20,74 @@ const JOINTS: usize = 3;
 
 type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
 
+fn parse_nodes(list: &str) -> [u8; JOINTS] {
+    let nodes: Vec<u8> = list
+        .split(',')
+        .map(|n| n.trim().parse().expect("--odrive node id"))
+        .collect();
+    nodes
+        .try_into()
+        .unwrap_or_else(|_| panic!("--odrive needs {JOINTS} comma-separated node ids"))
+}
+
 /// The same loop over SocketCAN: feedback must arrive within a quarter period, or the watchdog e-stops.
 #[cfg(feature = "socketcan")]
 fn run_can(
     ifname: &str,
+    odrive: Option<[u8; JOINTS]>,
+    arm: bool,
+    cfg: &LoopConfig,
+    controller: &mut PdController<JOINTS>,
+    watchdog: &mut Watchdog<JOINTS>,
+    setpoints: &mut impl SetpointSource<JOINTS>,
+) -> Run {
+    use quantum_control_core::can::odrive::AxisState;
+    use quantum_control_core::can::socket::SocketBus;
+    use quantum_control_core::can::{ControlMode, FrameBus, GenericV1, ODrive};
+
+    let Some(nodes) = odrive else {
+        return run_over(ifname, GenericV1, cfg, controller, watchdog, setpoints);
+    };
+    let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
+    if arm {
+        let mut bus = SocketBus::open(ifname, &[]).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
+        for joint in 0..JOINTS {
+            for frame in [
+                codec.set_controller_mode(joint, ControlMode::Torque),
+                codec.set_axis_state(joint, AxisState::ClosedLoopControl),
+            ] {
+                bus.send(&frame).expect("send arm frame");
+            }
+        }
+        // Let each axis's next heartbeat report the new state before the loop starts judging it.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    run_over(ifname, codec, cfg, controller, watchdog, setpoints)
+}
+
+#[cfg(feature = "socketcan")]
+fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
+    ifname: &str,
+    codec: C,
     cfg: &LoopConfig,
     controller: &mut PdController<JOINTS>,
     watchdog: &mut Watchdog<JOINTS>,
     setpoints: &mut impl SetpointSource<JOINTS>,
 ) -> Run {
     use quantum_control_core::can::socket::{RxFilter, SocketBus};
-    use quantum_control_core::can::{CanMotor, CanSensor, GenericV1};
+    use quantum_control_core::can::{CanMotor, CanSensor};
 
     let open = |filters: &[RxFilter]| {
         SocketBus::open(ifname, filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"))
     };
-    // Feedback frames (layout 1, kind 1) in; the motor socket only transmits.
-    let mut sensor = CanSensor::<_, _, JOINTS>::new(
-        open(&[RxFilter {
-            id: 0x140,
-            mask: 0x7C0,
-        }]),
-        GenericV1,
-        cfg.period() / 4,
-    );
-    let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), GenericV1);
+    let filters: Vec<RxFilter> = codec
+        .feedback_filters()
+        .into_iter()
+        .map(|(id, mask)| RxFilter { id, mask })
+        .collect();
+    // The motor socket only transmits.
+    let mut sensor = CanSensor::<_, _, JOINTS>::new(open(&filters), codec, cfg.period() / 4);
+    let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), codec);
     run_loop(
         cfg,
         &mut sensor,
@@ -55,6 +102,8 @@ fn run_can(
 #[cfg(not(feature = "socketcan"))]
 fn run_can(
     _: &str,
+    _: Option<[u8; JOINTS]>,
+    _: bool,
     _: &LoopConfig,
     _: &mut PdController<JOINTS>,
     _: &mut Watchdog<JOINTS>,
@@ -86,6 +135,16 @@ fn main() {
     let want_telemetry = args.iter().any(|a| a == "--telemetry");
     let jsonl = arg(&args, "--jsonl");
     let can_if = arg(&args, "--can");
+    let odrive = arg(&args, "--odrive").map(|v| parse_nodes(&v));
+    let odrive_arm = args.iter().any(|a| a == "--odrive-arm");
+    let safety = arg(&args, "--max-torque").map_or_else(SafetyConfig::default, |v| {
+        let max_command = v.parse().expect("--max-torque");
+        SafetyConfig {
+            max_command,
+            max_delta_per_cycle: max_command / 5.0,
+            ..Default::default()
+        }
+    });
     let want_rt = args.iter().any(|a| a == "--rt");
 
     if want_rt {
@@ -106,7 +165,7 @@ fn main() {
         sensor.freeze_after = Some(t0 + Duration::from_secs_f64(f));
     }
     let mut controller = PdController::<JOINTS>::uniform(4.0, 0.4);
-    let mut watchdog = Watchdog::<JOINTS>::new(SafetyConfig::default());
+    let mut watchdog = Watchdog::<JOINTS>::new(safety);
 
     // Step target: joints move to [1.0, -0.5, 0.25] rad after 0.2 s.
     let mut setpoints = |t: Duration| {
@@ -134,6 +193,8 @@ fn main() {
     let (report, last_cmd, last_pos) = match can_if {
         Some(ifname) => run_can(
             &ifname,
+            odrive,
+            odrive_arm,
             &cfg,
             &mut controller,
             &mut watchdog,

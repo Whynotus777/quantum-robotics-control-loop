@@ -59,7 +59,6 @@ fn main() {
                 position_rad: s.values[j],
                 velocity_rad_s: s.velocities[j],
                 torque_nm,
-                fault: false,
             };
             bus.send(&GenericV1.encode_feedback(j, &fb))
                 .expect("send feedback");

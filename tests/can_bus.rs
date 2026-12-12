@@ -3,11 +3,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quantum_control_core::can::generic::{DriveMsg, GenericV1};
 use quantum_control_core::can::mem::{MemBus, MemHub};
-use quantum_control_core::can::{CanMotor, CanSensor, FrameBus, JointFeedback};
+use quantum_control_core::can::{
+    CanMotor, CanSensor, Frame, FrameBus, JointCodec, JointFeedback, ODrive,
+};
 use quantum_control_core::safety::EstopReason;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
@@ -15,19 +17,18 @@ use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, Sto
 const N: usize = 3;
 const POSITIONS: [f64; N] = [0.5, -0.25, 1.0];
 
-fn feedback(joint: usize, fault: bool) -> quantum_control_core::can::Frame {
+fn feedback(joint: usize) -> Frame {
     let fb = JointFeedback {
         position_rad: POSITIONS[joint],
         velocity_rad_s: 0.1 * joint as f64,
         torque_nm: 0.0,
-        fault,
     };
     GenericV1.encode_feedback(joint, &fb)
 }
 
 fn send_all(drive: &mut MemBus, skip: Option<usize>) {
     for j in (0..N).filter(|&j| Some(j) != skip) {
-        drive.send(&feedback(j, false)).unwrap();
+        drive.send(&feedback(j)).unwrap();
     }
 }
 
@@ -75,7 +76,7 @@ fn a_missing_joint_keeps_the_previous_sample_stale_and_never_blocks_past_the_tim
         (stale.sequence, stale.captured_at),
         (first.sequence, first.captured_at)
     );
-    drive.send(&feedback(1, false)).unwrap();
+    drive.send(&feedback(1)).unwrap();
     assert_eq!(
         sensor.read().unwrap().sequence,
         2,
@@ -92,7 +93,7 @@ fn no_feedback_yet_is_an_error_not_a_sample() {
 #[test]
 fn a_drive_fault_is_a_read_error() {
     let (mut sensor, _motor, mut drive, _hub) = rig();
-    drive.send(&feedback(0, true)).unwrap();
+    drive.send(&GenericV1.encode_fault(0)).unwrap();
     assert_eq!(sensor.read().unwrap_err().kind, "drive fault");
 }
 
@@ -157,10 +158,10 @@ fn lenient_watchdog() -> Watchdog<N> {
     })
 }
 
-fn run(
+fn run<C: JointCodec>(
     duration_ms: u64,
-    sensor: &mut CanSensor<MemBus, GenericV1, N>,
-    motor: &mut CanMotor<MemBus, GenericV1, N>,
+    sensor: &mut CanSensor<MemBus, C, N>,
+    motor: &mut CanMotor<MemBus, C, N>,
 ) -> (quantum_control_core::LoopReport, Option<[f64; N]>) {
     let cfg = LoopConfig {
         hz: 200.0,
@@ -216,4 +217,66 @@ fn feedback_that_stops_trips_the_stale_sensor_estop_and_sends_the_estop_frames_o
         .filter(|m| matches!(m, DriveMsg::Estop(_)))
         .count();
     assert_eq!(estops, N);
+}
+
+/// ODrive frames as an axis sends them: heartbeat `error | state` and a zeroed encoder estimate.
+fn odrive_frames(node: u32, error: u32) -> [Frame; 2] {
+    let mut heartbeat = Frame {
+        id: (node << 5) | 0x01,
+        len: 8,
+        data: [0; 8],
+    };
+    heartbeat.data[..4].copy_from_slice(&error.to_le_bytes());
+    heartbeat.data[4] = 8; // CLOSED_LOOP_CONTROL
+    [
+        heartbeat,
+        Frame {
+            id: (node << 5) | 0x09,
+            len: 8,
+            data: [0; 8],
+        },
+    ]
+}
+
+#[test]
+fn an_odrive_axis_error_trips_the_loop_estop_and_sends_one_odrive_estop_per_node() {
+    const ESTOP_REQUESTED: u32 = 0x0200_0000;
+    let codec = ODrive::new([0, 1, 2]).unwrap();
+    let hub = MemHub::new();
+    let mut sensor = CanSensor::<_, _, N>::new(hub.endpoint(), codec, Duration::from_millis(5));
+    let mut motor = CanMotor::<_, _, N>::new(hub.endpoint(), codec);
+    let mut drive = hub.endpoint();
+    let mut axes = hub.endpoint();
+    let feeder = thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            // Axis 1 reports the error after 200 ms of healthy operation.
+            let error = |node| {
+                if node == 1 && start.elapsed() > Duration::from_millis(200) {
+                    ESTOP_REQUESTED
+                } else {
+                    0
+                }
+            };
+            for node in 0..N as u32 {
+                odrive_frames(node, error(node))
+                    .iter()
+                    .for_each(|f| axes.send(f).unwrap());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let (report, _) = run(600, &mut sensor, &mut motor);
+    feeder.join().unwrap();
+    assert_eq!(report.estop_reason, Some(EstopReason::SensorError));
+    assert!(
+        report.estop_cycle.unwrap() >= 20,
+        "healthy until the axis reported its error"
+    );
+    let mut estops: Vec<u32> = std::iter::from_fn(|| drive.recv(Duration::ZERO).unwrap())
+        .filter(|f| f.id & 0x1F == 0x02 && f.len == 0)
+        .map(|f| f.id)
+        .collect();
+    estops.sort_unstable();
+    assert_eq!(estops, [0x002, 0x022, 0x042]);
 }

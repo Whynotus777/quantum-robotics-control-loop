@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{FrameBus, JointCodec, JointCommand, MAX_JOINTS};
+use super::{FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Frames absorbed per read per joint, so a flooding bus cannot stretch a cycle.
@@ -56,15 +56,18 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             let Some(frame) = self.bus.recv(wait)? else {
                 break;
             };
-            if let Some((joint, fb)) = self.codec.decode_feedback(&frame).filter(|&(j, _)| j < N) {
-                if fb.fault {
+            match self.codec.decode(&frame) {
+                Some(Rx::Fault(joint)) if joint < N => {
                     return Err(IoError {
                         kind: "drive fault",
-                    });
+                    })
                 }
-                self.position[joint] = fb.position_rad;
-                self.velocity[joint] = fb.velocity_rad_s;
-                self.fresh |= 1 << joint;
+                Some(Rx::Feedback(joint, fb)) if joint < N => {
+                    self.position[joint] = fb.position_rad;
+                    self.velocity[joint] = fb.velocity_rad_s;
+                    self.fresh |= 1 << joint;
+                }
+                _ => {}
             }
         }
         if self.fresh == Self::ALL {

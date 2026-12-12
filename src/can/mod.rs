@@ -7,6 +7,7 @@
 pub mod driver;
 pub mod generic;
 pub mod mem;
+pub mod odrive;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socket;
 
@@ -16,6 +17,7 @@ use crate::traits::IoError;
 
 pub use driver::{CanMotor, CanSensor};
 pub use generic::GenericV1;
+pub use odrive::ODrive;
 
 /// Most joints one bus carries: the joint index is a 6-bit field in the frame id.
 pub const MAX_JOINTS: usize = 64;
@@ -40,8 +42,10 @@ pub enum ControlMode {
     /// The drive applies `torque_nm` only and ignores the position and velocity targets.
     #[default]
     Torque,
-    /// The drive tracks the position and velocity targets with its own gains and adds `torque_nm` as feed-forward.
-    Hybrid,
+    /// The drive tracks `velocity_rad_s` with its own gains and adds `torque_nm` as feed-forward.
+    Velocity,
+    /// The drive tracks `position_rad` with its own gains, with `velocity_rad_s` and `torque_nm` as feed-forward.
+    Position,
 }
 
 /// Host-to-drive setpoint for one joint (SI units).
@@ -68,8 +72,14 @@ pub struct JointFeedback {
     pub position_rad: f64,
     pub velocity_rad_s: f64,
     pub torque_nm: f64,
-    /// The drive reports an internal fault; the host treats it as a sensor error.
-    pub fault: bool,
+}
+
+/// One decoded drive-to-host frame that matters to the loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rx {
+    Feedback(usize, JointFeedback),
+    /// The drive reports a fault (error flags, or not in its closed-loop state); the host treats it as a sensor error.
+    Fault(usize),
 }
 
 /// Maps joints to wire frames. Implement it for a vendor layout; the loop and drivers stay unchanged.
@@ -77,6 +87,8 @@ pub trait JointCodec {
     fn encode_command(&self, joint: usize, cmd: &JointCommand) -> Frame;
     /// Frame telling the drive to cut torque and latch; the drive must treat repeats as no-ops.
     fn encode_estop(&self, joint: usize) -> Frame;
-    /// `(joint, feedback)` for a feedback frame of this layout; `None` for anything else.
-    fn decode_feedback(&self, frame: &Frame) -> Option<(usize, JointFeedback)>;
+    /// Feedback or fault for a drive-to-host frame of this layout; `None` for anything else.
+    fn decode(&self, frame: &Frame) -> Option<Rx>;
+    /// `(id, mask)` receive filters covering every frame `decode` understands, so unrelated bus traffic never reaches the loop.
+    fn feedback_filters(&self) -> Vec<(u32, u32)>;
 }

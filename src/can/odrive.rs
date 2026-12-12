@@ -1,0 +1,358 @@
+//! ODrive CANSimple codec (ODrive Pro, S1 and Micro, firmware 0.6.x) mapping joints to node ids, so the loop drives real ODrive axes in torque, velocity or position mode and treats any axis error as a sensor fault.
+//!
+//! Frame ids are `node_id << 5 | cmd_id` (11 bit), payloads little-endian, from the public CANSimple protocol
+//! page (docs.odriverobotics.com, "CAN Protocol"). ODrive works in turns, so radians are converted at this boundary.
+//!
+//! ```text
+//! cmd  name                   dir   payload
+//! 0x01 Heartbeat             rx    Axis_Error u32 | Axis_State u8 | Procedure_Result u8 | Trajectory_Done u8
+//! 0x02 Estop                 tx    empty; the axis disarms with ESTOP_REQUESTED
+//! 0x07 Set_Axis_State        tx    Axis_Requested_State u32
+//! 0x09 Get_Encoder_Estimates rx    Pos_Estimate f32 [turn] | Vel_Estimate f32 [turn/s]
+//! 0x0b Set_Controller_Mode   tx    Control_Mode u32 | Input_Mode u32
+//! 0x0c Set_Input_Pos         tx    Input_Pos f32 [turn] | Vel_FF i16 [mturn/s] | Torque_FF i16 [mN*m]
+//! 0x0d Set_Input_Vel         tx    Input_Vel f32 [turn/s] | Input_Torque_FF f32 [N*m]
+//! 0x0e Set_Input_Torque      tx    Input_Torque f32 [N*m]
+//! ```
+//!
+//! A heartbeat is a fault when `Axis_Error` is non-zero or the axis is not in `CLOSED_LOOP_CONTROL`: either way the
+//! commands no longer move the motor, so the loop must stop. A non-finite encoder estimate is a fault too.
+
+use std::f64::consts::TAU;
+
+use super::{ControlMode, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS};
+
+const CMD_HEARTBEAT: u32 = 0x01;
+const CMD_ESTOP: u32 = 0x02;
+const CMD_SET_AXIS_STATE: u32 = 0x07;
+const CMD_ENCODER_ESTIMATES: u32 = 0x09;
+const CMD_SET_CONTROLLER_MODE: u32 = 0x0b;
+const CMD_SET_INPUT_POS: u32 = 0x0c;
+const CMD_SET_INPUT_VEL: u32 = 0x0d;
+const CMD_SET_INPUT_TORQUE: u32 = 0x0e;
+
+/// Node id 0x3f is the unaddressed/broadcast id; a node on it sends no cyclic messages.
+pub const UNADDRESSED: u8 = 0x3f;
+
+/// `ODrive.Axis.AxisState` values this crate requests or expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisState {
+    Idle = 1,
+    ClosedLoopControl = 8,
+}
+
+/// `ODrive.Controller.InputMode.PASSTHROUGH`: setpoints are applied as sent, with no ramp or filter.
+const INPUT_MODE_PASSTHROUGH: u32 = 1;
+
+fn id(node: u8, cmd: u32) -> u32 {
+    (u32::from(node) << 5) | cmd
+}
+
+/// The same value as signed thousandths, saturating, for the 0.001-scaled feed-forward fields.
+fn milli(v: f64) -> [u8; 2] {
+    ((v * 1e3).round() as i16).to_le_bytes()
+}
+
+fn frame(id: u32, data: &[u8]) -> Frame {
+    let mut f = Frame {
+        id,
+        len: data.len() as u8,
+        data: [0; 8],
+    };
+    f.data[..data.len()].copy_from_slice(data);
+    f
+}
+
+fn f32_at(d: &[u8; 8], at: usize) -> f32 {
+    f32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
+}
+
+/// Joint `j` is the ODrive with node id `nodes[j]`.
+#[derive(Debug, Clone, Copy)]
+pub struct ODrive<const N: usize> {
+    nodes: [u8; N],
+}
+
+impl<const N: usize> ODrive<N> {
+    /// Rejects the unaddressed id `0x3f`, ids above it, and duplicates.
+    pub fn new(nodes: [u8; N]) -> Result<Self, &'static str> {
+        const { assert!(N > 0 && N <= MAX_JOINTS) };
+        for (i, &n) in nodes.iter().enumerate() {
+            if n >= UNADDRESSED {
+                return Err("node ids must be below 0x3f");
+            }
+            if nodes[..i].contains(&n) {
+                return Err("duplicate node id");
+            }
+        }
+        Ok(Self { nodes })
+    }
+
+    /// Set_Axis_State, e.g. `ClosedLoopControl` to arm and `Idle` to disarm.
+    pub fn set_axis_state(&self, joint: usize, state: AxisState) -> Frame {
+        frame(
+            id(self.nodes[joint], CMD_SET_AXIS_STATE),
+            &(state as u32).to_le_bytes(),
+        )
+    }
+
+    /// Set_Controller_Mode matching the `ControlMode` the loop will command, with pass-through input.
+    pub fn set_controller_mode(&self, joint: usize, mode: ControlMode) -> Frame {
+        let control_mode: u32 = match mode {
+            ControlMode::Torque => 1,
+            ControlMode::Velocity => 2,
+            ControlMode::Position => 3,
+        };
+        let mut data = [0; 8];
+        data[..4].copy_from_slice(&control_mode.to_le_bytes());
+        data[4..].copy_from_slice(&INPUT_MODE_PASSTHROUGH.to_le_bytes());
+        frame(id(self.nodes[joint], CMD_SET_CONTROLLER_MODE), &data)
+    }
+}
+
+impl<const N: usize> JointCodec for ODrive<N> {
+    fn encode_command(&self, joint: usize, c: &JointCommand) -> Frame {
+        let node = self.nodes[joint];
+        let (pos, vel) = (c.position_rad / TAU, c.velocity_rad_s / TAU);
+        let mut d = [0; 8];
+        match c.mode {
+            ControlMode::Torque => {
+                d[..4].copy_from_slice(&(c.torque_nm as f32).to_le_bytes());
+                frame(id(node, CMD_SET_INPUT_TORQUE), &d[..4])
+            }
+            ControlMode::Velocity => {
+                d[..4].copy_from_slice(&(vel as f32).to_le_bytes());
+                d[4..].copy_from_slice(&(c.torque_nm as f32).to_le_bytes());
+                frame(id(node, CMD_SET_INPUT_VEL), &d)
+            }
+            ControlMode::Position => {
+                d[..4].copy_from_slice(&(pos as f32).to_le_bytes());
+                d[4..6].copy_from_slice(&milli(vel));
+                d[6..].copy_from_slice(&milli(c.torque_nm));
+                frame(id(node, CMD_SET_INPUT_POS), &d)
+            }
+        }
+    }
+
+    fn encode_estop(&self, joint: usize) -> Frame {
+        frame(id(self.nodes[joint], CMD_ESTOP), &[])
+    }
+
+    fn decode(&self, f: &Frame) -> Option<Rx> {
+        if f.id > 0x7FF {
+            return None; // extended, remote or error frame
+        }
+        let joint = self.nodes.iter().position(|&n| u32::from(n) == f.id >> 5)?;
+        match (f.id & 0x1F, f.len) {
+            (CMD_HEARTBEAT, 5..) => {
+                let error = u32::from_le_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]);
+                (error != 0 || f.data[4] != AxisState::ClosedLoopControl as u8)
+                    .then_some(Rx::Fault(joint))
+            }
+            (CMD_ENCODER_ESTIMATES, 8) => {
+                let (pos, vel) = (f64::from(f32_at(&f.data, 0)), f64::from(f32_at(&f.data, 4)));
+                Some(if pos.is_finite() && vel.is_finite() {
+                    Rx::Feedback(
+                        joint,
+                        JointFeedback {
+                            position_rad: pos * TAU,
+                            velocity_rad_s: vel * TAU,
+                            torque_nm: 0.0,
+                        },
+                    )
+                } else {
+                    Rx::Fault(joint)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn feedback_filters(&self) -> Vec<(u32, u32)> {
+        self.nodes
+            .iter()
+            .flat_map(|&n| {
+                [
+                    (id(n, CMD_HEARTBEAT), 0x7FF),
+                    (id(n, CMD_ENCODER_ESTIMATES), 0x7FF),
+                ]
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rig() -> ODrive<3> {
+        ODrive::new([0, 1, 2]).unwrap()
+    }
+
+    fn rx(id: u32, data: &[u8]) -> Frame {
+        frame(id, data)
+    }
+
+    // Golden frames. "docs" = bytes shown on the ODrive CAN pages; "table" = built from the documented
+    // field table (IEEE 754: 1.0 = 3f800000, 2.5 = 40200000, -0.5 = bf000000).
+
+    #[test]
+    fn set_axis_state_closed_loop_matches_the_docs_example() {
+        // docs: arbitration_id=(node_id << 5 | 0x07), data=struct.pack('<I', 8)
+        assert_eq!(
+            rig().set_axis_state(0, AxisState::ClosedLoopControl),
+            rx(0x007, &[8, 0, 0, 0])
+        );
+        assert_eq!(
+            rig().set_axis_state(1, AxisState::ClosedLoopControl),
+            rx(0x027, &[8, 0, 0, 0])
+        );
+        assert_eq!(
+            rig().set_axis_state(2, AxisState::Idle),
+            rx(0x047, &[1, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn set_input_vel_matches_the_docs_example() {
+        // docs: arbitration_id=(node_id << 5 | 0x0d), data=struct.pack('<ff', 1.0, 0.0) for 1 turn/s
+        let cmd = JointCommand {
+            velocity_rad_s: TAU,
+            mode: ControlMode::Velocity,
+            ..Default::default()
+        };
+        assert_eq!(
+            rig().encode_command(0, &cmd),
+            rx(0x00D, &[0, 0, 0x80, 0x3F, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn set_input_torque_follows_the_table() {
+        assert_eq!(
+            rig().encode_command(2, &JointCommand::torque(2.5)),
+            rx(0x04E, &[0, 0, 0x20, 0x40])
+        );
+    }
+
+    #[test]
+    fn set_input_pos_follows_the_table() {
+        // 1 turn, 0.5 turn/s feed-forward (500 mturn/s = 0x01F4), 0.25 N*m feed-forward (250 mN*m = 0x00FA)
+        let cmd = JointCommand {
+            position_rad: TAU,
+            velocity_rad_s: TAU / 2.0,
+            torque_nm: 0.25,
+            mode: ControlMode::Position,
+        };
+        assert_eq!(
+            rig().encode_command(0, &cmd),
+            rx(0x00C, &[0, 0, 0x80, 0x3F, 0xF4, 0x01, 0xFA, 0x00])
+        );
+    }
+
+    #[test]
+    fn estop_is_an_empty_frame_per_node() {
+        assert_eq!(rig().encode_estop(1), rx(0x022, &[]));
+        assert_eq!(rig().encode_estop(2), rx(0x042, &[]));
+    }
+
+    #[test]
+    fn set_controller_mode_selects_torque_control_with_passthrough() {
+        assert_eq!(
+            rig().set_controller_mode(0, ControlMode::Torque),
+            rx(0x00B, &[1, 0, 0, 0, 1, 0, 0, 0])
+        );
+        assert_eq!(
+            rig().set_controller_mode(1, ControlMode::Position),
+            rx(0x02B, &[3, 0, 0, 0, 1, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn encoder_estimates_decode_to_radians() {
+        // table: Pos_Estimate 1.0 turn, Vel_Estimate -0.5 turn/s
+        let Some(Rx::Feedback(j, fb)) =
+            rig().decode(&rx(0x029, &[0, 0, 0x80, 0x3F, 0, 0, 0, 0xBF]))
+        else {
+            panic!()
+        };
+        assert_eq!(j, 1);
+        assert!(
+            (fb.position_rad - TAU).abs() < 1e-9 && (fb.velocity_rad_s + TAU / 2.0).abs() < 1e-9
+        );
+    }
+
+    #[test]
+    fn heartbeats_from_the_docs_candump() {
+        // docs: "001 [8] 00 00 00 00 01 00 00 00" is node 0 in IDLE; "021 [8] 00 00 00 00 08 00 00 00" is node 1 in CLOSED_LOOP_CONTROL
+        let odrive = ODrive::new([0, 1]).unwrap();
+        assert_eq!(
+            odrive.decode(&rx(0x001, &[0, 0, 0, 0, 1, 0, 0, 0])),
+            Some(Rx::Fault(0)),
+            "idle axis cannot hold torque"
+        );
+        assert_eq!(
+            odrive.decode(&rx(0x021, &[0, 0, 0, 0, 8, 0, 0, 0])),
+            None,
+            "healthy: nothing to report"
+        );
+    }
+
+    #[test]
+    fn an_axis_error_in_a_closed_loop_heartbeat_is_a_fault() {
+        // ODrive.Error.ESTOP_REQUESTED = 0x2000000, WATCHDOG_TIMER_EXPIRED = 0x1000000 (little-endian on the wire)
+        assert_eq!(
+            rig().decode(&rx(0x021, &[0, 0, 0, 0x02, 8, 0, 0, 0])),
+            Some(Rx::Fault(1))
+        );
+        assert_eq!(
+            rig().decode(&rx(0x041, &[0, 0, 0, 0x01, 8, 0, 0, 0])),
+            Some(Rx::Fault(2))
+        );
+    }
+
+    #[test]
+    fn non_finite_estimates_are_faults() {
+        let nan = f32::NAN.to_le_bytes();
+        assert_eq!(
+            rig().decode(&rx(0x009, &[nan[0], nan[1], nan[2], nan[3], 0, 0, 0, 0])),
+            Some(Rx::Fault(0))
+        );
+    }
+
+    #[test]
+    fn other_nodes_other_messages_and_odd_frames_are_ignored() {
+        let node3 = 3 << 5;
+        assert_eq!(
+            rig().decode(&rx(node3 | 0x09, &[0; 8])),
+            None,
+            "node not in this robot"
+        );
+        assert_eq!(
+            rig().decode(&rx(0x014, &[0; 8])),
+            None,
+            "Get_Iq is not used"
+        );
+        assert_eq!(rig().decode(&rx(0x009, &[0; 7])), None, "short estimate");
+        assert_eq!(rig().decode(&rx(0x001, &[0; 4])), None, "short heartbeat");
+        assert_eq!(
+            rig().decode(&rx(0x8000_0009, &[0; 8])),
+            None,
+            "extended-id flag"
+        );
+    }
+
+    #[test]
+    fn node_ids_are_validated() {
+        assert!(ODrive::new([0, 0]).is_err());
+        assert!(ODrive::new([0, UNADDRESSED]).is_err());
+        assert!(ODrive::new([0, 62]).is_ok());
+    }
+
+    #[test]
+    fn filters_cover_exactly_heartbeat_and_estimates_of_each_node() {
+        let filters = rig().feedback_filters();
+        assert_eq!(filters.len(), 6);
+        assert!(filters.contains(&(0x041, 0x7FF)) && filters.contains(&(0x049, 0x7FF)));
+    }
+}

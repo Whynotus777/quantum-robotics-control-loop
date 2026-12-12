@@ -9,7 +9,7 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 76 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 92 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
 cargo run --release --example jitter_soak -- --seconds 60 --jsonl run.jsonl   # --jsonl works on all three runners
@@ -62,12 +62,14 @@ run_loop --> CanSensor / CanMotor --> JointCodec (GenericV1 | vendor module) -->
 The loop is unchanged: `CanSensor` implements `SensorInput` and `CanMotor` implements `MotorOutput`. Build with `--features socketcan` (Linux only; the default build and CI stay portable).
 
 - **Wire format** `can.joint_frame/1`: one classic frame per joint per direction, 11-bit id = layout major (3 bits) | kind (command, feedback, e-stop) | joint (6 bits, up to 64). Command and feedback carry position, velocity and torque as little-endian `i16` counts (1 mrad, 10 mrad/s, 1 mN·m) plus a mode or status byte. All scaling lives in `can/generic.rs`; readers reject any other layout major. The full byte table is in that file's docs.
-- **New drive protocol** (CubeMars, ODrive, ...): add a module implementing `JointCodec` (command, e-stop and feedback frames). Nothing else changes.
+- **Vendor codecs** implement `JointCodec` (command, e-stop and decode); nothing else changes. `can/odrive.rs` is the first: ODrive CANSimple (Set_Input_Torque, Set_Input_Vel, Set_Input_Pos, Get_Encoder_Estimates, Heartbeat, Estop), with radians converted to turns. A heartbeat with a non-zero `Axis_Error`, or an axis that is not in closed-loop control, becomes a drive fault, so the loop e-stops with `SensorError`. Bring-up is in [ODRIVE.md](ODRIVE.md); try it with `control_loop_demo --can can0 --odrive 0,1,2 --odrive-arm --max-torque 0.2`.
 - **Feedback timeout.** `CanSensor::read` waits at most its `timeout` (the demo uses a quarter period) for every joint to report. If one is silent it returns the previous sample unchanged, so the watchdog's sensor timeout trips `StaleSensor`; before any feedback it returns an error (`SensorError`). A drive fault flag is also a read error.
 - **E-stop.** `CanMotor::emergency_stop` sends one e-stop frame per joint; further calls do nothing, and `write` refuses until `rearm()`. Drives must latch the e-stop and treat repeats as no-ops.
 - **Hot path.** Frames are `Copy` arrays, `SocketBus` uses nonblocking `write` and `ppoll`/`read` on stack buffers, and a read absorbs at most 4 frames per joint. Opening the socket allocates, so it happens before the loop.
 
 ### Hardware bring-up
+
+ODrive axes: follow [ODRIVE.md](ODRIVE.md). For any other drive:
 
 1. Wire the drives, set each drive's CAN id from its joint number (`0x100 | kind << 6 | joint`, see the table above) and its bitrate.
 2. Bring the interface up: `sudo ip link set can0 up type can bitrate 1000000` (add `txqueuelen 1000`).
@@ -113,7 +115,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-76 tests (plus 1 ignored vcan test), all passing locally and in CI:
+92 tests (plus 1 ignored vcan test), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -122,8 +124,9 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/properties.rs` | 12 | `proptest` properties: limits always hold, latching, stale threshold, deadline-miss reference model, reset, PD formula, stats ordering. |
 | `tests/boundaries.rs` | 4 | Exact `>` vs `>=` boundaries. A manual mutation check on a scratch copy showed two comparison flips going undetected; these tests kill them. |
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
-| `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 15 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
-| `tests/can_bus.rs` | 9 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint. |
+| `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 17 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
+| `src/can/odrive.rs` | 13 | ODrive golden frames: Set_Axis_State and Set_Input_Vel bytes from the ODrive docs, Set_Input_Torque, Set_Input_Pos, Estop and Set_Controller_Mode from the documented field tables, the docs' candump heartbeats, error-bit heartbeats, non-finite estimates, ignored foreign frames, node-id validation. |
+| `tests/can_bus.rs` | 10 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint, and an ODrive axis error in a heartbeat tripping the same e-stop. |
 | `tests/can_vcan.rs` | 1 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
 | doctest | 1 | The quickstart in the crate docs. |
 
