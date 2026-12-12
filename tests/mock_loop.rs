@@ -25,6 +25,8 @@ struct ScriptSensor {
     fail_always: bool,
     /// Read indices during which the sensor repeats its last sample (no new data).
     stall: Option<std::ops::Range<u64>>,
+    /// How old each fresh sample already is when it is read (acquisition latency).
+    latency: Duration,
     frozen: Option<Sample<1>>,
 }
 
@@ -35,6 +37,7 @@ impl ScriptSensor {
             freeze_after: None,
             fail_always: false,
             stall: None,
+            latency: Duration::ZERO,
             frozen: None,
         }
     }
@@ -75,7 +78,7 @@ impl SensorInput<1> for ScriptSensor {
         let s = Sample {
             values: [0.0],
             velocities: [0.0],
-            captured_at: Instant::now(),
+            captured_at: Instant::now() - self.latency,
             sequence: self.reads,
         };
         self.frozen = Some(s);
@@ -529,5 +532,28 @@ proptest::proptest! {
         proptest::prop_assert!((freeze_after..=freeze_after + 12).contains(&at), "freeze {} stop {}", freeze_after, at);
         proptest::prop_assert_eq!(m.estops, 1);
         proptest::prop_assert_eq!(m.writes.len() as u64, at);
+    }
+}
+
+#[test]
+fn acquisition_latency_counts_against_sensor_freshness() {
+    // Every sample is already `latency` old when read, so latency above the 10 ms timeout is
+    // indistinguishable from a stale sensor, while latency below it is tolerated.
+    for (latency_ms, expect_estop) in [(4u64, false), (20, true)] {
+        let mut s = ScriptSensor::healthy();
+        s.latency = Duration::from_millis(latency_ms);
+        let (mut m, mut c) = (
+            RecordingMotor::default(),
+            ConstController {
+                value: 0.5,
+                calls: 0,
+            },
+        );
+        let r = run(&cfg(100), &mut s, &mut m, &mut c, tolerant());
+        assert_eq!(
+            r.estop_reason,
+            expect_estop.then_some(EstopReason::StaleSensor),
+            "latency {latency_ms} ms"
+        );
     }
 }

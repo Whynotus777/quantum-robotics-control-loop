@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use quantum_control_core::controller::Controller;
 use quantum_control_core::safety::{EstopReason, SafetyConfig, SafetyState, Watchdog};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use quantum_control_core::{run_loop, LoopConfig, LoopReport, PdController, StopFlag};
@@ -210,5 +211,58 @@ fn after_a_fault_reset_and_driver_recovery_the_arm_converges_again() {
     assert_eq!(second.final_safety, SafetyState::Running);
     for (p, t) in pos.unwrap().iter().zip(TARGETS) {
         assert!((p - t).abs() < 0.03, "joint at {p}, target {t}");
+    }
+}
+
+/// PD plus integral action: a stateful controller supplied through the `Controller` trait.
+struct PidController {
+    pd: PdController<ARM>,
+    ki: f64,
+    integral: [f64; ARM],
+}
+
+impl Controller<ARM> for PidController {
+    fn step(&mut self, x: &[f64; ARM], v: &[f64; ARM], t: &[f64; ARM], dt: f64) -> [f64; ARM] {
+        let mut u = self.pd.step(x, v, t, dt);
+        for i in 0..ARM {
+            self.integral[i] += (t[i] - x[i]) * dt;
+            u[i] += self.ki * self.integral[i];
+        }
+        u
+    }
+}
+
+#[test]
+fn a_custom_stateful_controller_removes_the_disturbance_offset() {
+    // Same disturbance as the PD-only test, which leaves an offset of d / kp.
+    // Integral action (ki = 8, stable for this plant) drives the offset to zero.
+    let d = [0.8, -0.4, 0.0, 0.2, -0.8, 0.0];
+    let plant = shared_plant::<ARM>(J, B);
+    plant.lock().unwrap().disturbance = d;
+    let mut sensor = SimSensor::new(plant.clone());
+    let mut motor = SharedMotor(plant);
+    let mut pid = PidController {
+        pd: PdController::uniform(KP, KD),
+        ki: 8.0,
+        integral: [0.0; ARM],
+    };
+    let mut wd = Watchdog::<ARM>::new(tolerant());
+    let cfg = LoopConfig {
+        hz: 500.0,
+        duration: Duration::from_secs(4),
+        ..Default::default()
+    };
+    let (report, _, pos) = run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut pid,
+        &mut wd,
+        &mut |_| TARGETS,
+        &StopFlag::new(),
+    );
+    assert_eq!(report.final_safety, SafetyState::Running);
+    for (p, t) in pos.unwrap().iter().zip(TARGETS) {
+        assert!((p - t).abs() < 0.02, "joint at {p}, target {t}");
     }
 }

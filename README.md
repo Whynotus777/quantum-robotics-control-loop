@@ -9,7 +9,7 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 51 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 53 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
 cargo run --release --example jitter_soak -- --seconds 60
@@ -84,15 +84,15 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-51 tests, all passing locally and in CI:
+53 tests, all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
 | `tests/control_loop.rs` | 11 | Unit and end-to-end tests on the simulated plant: PD law, clamping, e-stop triggers, convergence at 500 Hz. |
-| `tests/mock_loop.rs` | 15 | Scripted I/O with exact assertions: e-stop exactly once, writes stop afterwards, error paths, NaN/inf never written, stop flag, full telemetry channel never stalls the loop, sensor stall shorter vs longer than the timeout, and a property test over the freeze point. |
+| `tests/mock_loop.rs` | 16 | Scripted I/O with exact assertions: e-stop exactly once, writes stop afterwards, error paths, NaN/inf never written, stop flag, full telemetry channel never stalls the loop, sensor stall and acquisition latency shorter vs longer than the timeout, and a property test over the freeze point. |
 | `tests/properties.rs` | 12 | `proptest` properties: limits always hold, latching, stale threshold, deadline-miss reference model, reset, PD formula, stats ordering. |
 | `tests/boundaries.rs` | 4 | Exact `>` vs `>=` boundaries. A manual mutation check on a scratch copy showed two comparison flips going undetected; these tests kill them. |
-| `tests/scenarios.rs` | 8 | 6-joint arm with disturbance and fault injection (below). |
+| `tests/scenarios.rs` | 9 | 6-joint arm with disturbance and fault injection (below). |
 | doctest | 1 | The quickstart in the crate docs. |
 
 **Arm scenarios** (plant J = 0.02, b = 0.05, PD kp = 4, kd = 0.4 at 500 Hz: simulation assumptions). Expectations are analytic, not tuned:
@@ -101,6 +101,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 - A sinusoidal reference is tracked within the linear-model error bound `A·|1 − H(jω)|` (measured worst error 0.067 rad against an allowed 0.111 rad in one run).
 - A push mid-run is absorbed; a disturbance beyond the 5.0 command limit saturates without a fault.
 - A frozen sensor or a motor write fault stops the whole arm; after `Watchdog::reset()` and a driver reset the arm converges again.
+- A custom stateful PID controller, supplied through the `Controller` trait, removes the disturbance offset that PD alone leaves.
 
 The loop tests use a config that never e-stops on late cycles, so they stay valid on a busy host; the deadline-miss e-stop has its own tests.
 
