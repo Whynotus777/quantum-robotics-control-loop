@@ -1,35 +1,22 @@
-$ cargo run --release --bin control_loop_demo
+# $ cargo run --release --bin control_loop_demo -- --seconds 3          (500 Hz)
+# $ cargo run --release --bin control_loop_demo -- --seconds 3 --hz 1000
 quantum-control-core demo: 500 Hz for 3 s, 3 joints, spin tail 100 us
 elapsed           : 2.998 s   achieved rate: 500.33 Hz (period 2000 us)
 cycles            : 1500
-wake jitter  (us) : min 0.0  p50 0.1  p99 1261.5  p99.9 3929.7  max 4018.6
-cycle exec   (us) : p50 0.4  p99 1.7  max 3.4
-overruns          : 8   late starts (>= 1 period): 8
-deadline misses   : 8   clamped cycles: 3
+wake jitter  (us) : min 0.0  p50 0.2  p99 3858.7  p99.9 5424.0  max 5426.9
+cycle exec   (us) : p50 0.3  p99 1.3  max 5.0
+overruns          : 315   late starts (>= 1 period): 315
+deadline misses   : 315   clamped cycles: 3
 safety            : Running
 final position    : [1.0, -0.5, 0.25]
 last command      : [0.0, -0.0, 0.0]
-
-$ cargo run --release --bin control_loop_demo -- --hz 1000 --seconds 3
 quantum-control-core demo: 1000 Hz for 3 s, 3 joints, spin tail 100 us
-elapsed           : 2.999 s   achieved rate: 1000.33 Hz (period 1000 us)
+elapsed           : 3.001 s   achieved rate: 999.68 Hz (period 1000 us)
 cycles            : 3000
-wake jitter  (us) : min 0.0  p50 0.1  p99 0.5  p99.9 1307.8  max 3016.5
-cycle exec   (us) : p50 0.3  p99 1.5  max 5.2
-overruns          : 6   late starts (>= 1 period): 6
-deadline misses   : 6   clamped cycles: 3
-safety            : Running
-final position    : [1.0, -0.5, 0.25]
-last command      : [0.0, -0.0, 0.0]
-
-$ cargo run --release --bin control_loop_demo -- --seconds 3 --freeze-sensor-at 1.5
-quantum-control-core demo: 500 Hz for 3 s, 3 joints, spin tail 100 us
-elapsed           : 2.998 s   achieved rate: 500.33 Hz (period 2000 us)
-cycles            : 1500
-wake jitter  (us) : min 0.0  p50 0.1  p99 0.9  p99.9 3680.0  max 5678.4
-cycle exec   (us) : p50 0.3  p99 1.5  max 1.9
-overruns          : 2   late starts (>= 1 period): 2
-deadline misses   : 2   clamped cycles: 3
-safety            : Estopped (StaleSensor at cycle 755)
-final position    : [1.0, -0.5, 0.25]
+wake jitter  (us) : min 0.0  p50 959.4  p99 4962.9  p99.9 5973.2  max 6987.1
+cycle exec   (us) : p50 0.2  p99 1.0  max 1.1
+overruns          : 1268   late starts (>= 1 period): 1268
+deadline misses   : 1268   clamped cycles: 0
+safety            : Estopped (DeadlineMisses at cycle 7)
+final position    : [0.0, 0.0, 0.0]
 last command      : [0.0, 0.0, 0.0]

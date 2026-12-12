@@ -1,21 +1,21 @@
-jitter soak: 500 Hz for 20 s, spin tail 100 us
-cycles            : 10000
-wake jitter  (us) : min 0.0  p50 844.4  p99 3984.9  p99.9 5311.0  max 7296.7
-cycle exec   (us) : p50 0.4  p99 1.9  max 375.0
-overruns          : 2546   late starts (>= 1 period): 2546
-achieved rate     : 500.050 Hz   deadline misses: 2546   safety: Running
+jitter soak: 500 Hz for 30 s, spin tail 100 us
+cycles            : 15000
+wake jitter  (us) : min 0.0  p50 0.1  p99 3973.9  p99.9 5922.7  max 9917.7
+cycle exec   (us) : p50 0.4  p99 1.7  max 498.9
+overruns          : 2021   late starts (>= 1 period): 2021
+achieved rate     : 500.002 Hz   deadline misses: 2021   safety: Running
 
-wake-up jitter histogram (10000 cycles):
-  <= 1 us           4579   45.790 %
-  <= 10 us            18    0.180 %
-  <= 100 us           72    0.720 %
-  <= 1 ms            427    4.270 %
-  <= 1 period       2358   23.580 %
-  > 1 period        2546   25.460 %
+wake-up jitter histogram (15000 cycles):
+  <= 1 us          10011   66.740 %
+  <= 10 us            65    0.433 %
+  <= 100 us          172    1.147 %
+  <= 1 ms            665    4.433 %
+  <= 1 period       2066   13.773 %
+  > 1 period        2021   13.473 %
 
 worst 5 cycles (time into run, jitter):
-  t =    5.912 s      7296.7 us
-  t =   17.706 s      6190.6 us
-  t =   18.840 s      6132.2 us
-  t =   19.150 s      5512.7 us
-  t =   10.922 s      5322.5 us
+  t =    0.002 s     10031.9 us
+  t =   12.770 s      9917.7 us
+  t =    2.618 s      9906.1 us
+  t =    0.004 s      8035.8 us
+  t =   12.772 s      7919.9 us

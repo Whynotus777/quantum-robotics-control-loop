@@ -130,59 +130,70 @@ position (top = 1.02), time 0..2.0 s, '-' = target:
 
 Response metrics (from 1000 recorded samples):
   rise time 10-90%   : 172 ms
-  peak overshoot     : 1.55 %
+  peak overshoot     : 1.54 %
   settling time (2%) : 264 ms
   final value        : 1.0000  (steady-state error 0.0000)
 
 Loop timing and safety (this machine, normal scheduler):
 cycles            : 1000
-wake jitter  (us) : min 0.0  p50 0.1  p99 0.4  p99.9 2609.7  max 3106.2
-cycle exec   (us) : p50 0.5  p99 2.1  max 11.0
-overruns          : 2   late starts (>= 1 period): 2
-achieved rate     : 500.50 Hz   deadline misses: 2   clamped cycles: 3
+wake jitter  (us) : min 0.0  p50 0.1  p99 5950.9  p99.9 7960.4  max 7961.7
+cycle exec   (us) : p50 0.4  p99 1.4  max 8.1
+overruns          : 77   late starts (>= 1 period): 76
+achieved rate     : 500.01 Hz   deadline misses: 77   clamped cycles: 3
 safety state      : Running
 ```
 
 ### Soak (`examples/jitter_soak.rs`)
 
 ```
-jitter soak: 500 Hz for 20 s, spin tail 100 us
-cycles            : 10000
-wake jitter  (us) : min 0.0  p50 844.4  p99 3984.9  p99.9 5311.0  max 7296.7
-cycle exec   (us) : p50 0.4  p99 1.9  max 375.0
-overruns          : 2546   late starts (>= 1 period): 2546
-achieved rate     : 500.050 Hz   deadline misses: 2546   safety: Running
+jitter soak: 500 Hz for 30 s, spin tail 100 us
+cycles            : 15000
+wake jitter  (us) : min 0.0  p50 0.1  p99 3973.9  p99.9 5922.7  max 9917.7
+cycle exec   (us) : p50 0.4  p99 1.7  max 498.9
+overruns          : 2021   late starts (>= 1 period): 2021
+achieved rate     : 500.002 Hz   deadline misses: 2021   safety: Running
 
-wake-up jitter histogram (10000 cycles):
-  <= 1 us           4579   45.790 %
-  <= 10 us            18    0.180 %
-  <= 100 us           72    0.720 %
-  <= 1 ms            427    4.270 %
-  <= 1 period       2358   23.580 %
-  > 1 period        2546   25.460 %
+wake-up jitter histogram (15000 cycles):
+  <= 1 us          10011   66.740 %
+  <= 10 us            65    0.433 %
+  <= 100 us          172    1.147 %
+  <= 1 ms            665    4.433 %
+  <= 1 period       2066   13.773 %
+  > 1 period        2021   13.473 %
 
 worst 5 cycles (time into run, jitter):
-  t =    5.912 s      7296.7 us
-  t =   17.706 s      6190.6 us
-  t =   18.840 s      6132.2 us
-  t =   19.150 s      5512.7 us
-  t =   10.922 s      5322.5 us
+  t =    0.002 s     10031.9 us
+  t =   12.770 s      9917.7 us
+  t =    2.618 s      9906.1 us
+  t =    0.004 s      8035.8 us
+  t =   12.772 s      7919.9 us
 ```
 
 ### Demo (`control_loop_demo`)
 
 ```
-$ cargo run --release --bin control_loop_demo
+# $ cargo run --release --bin control_loop_demo -- --seconds 3          (500 Hz)
+# $ cargo run --release --bin control_loop_demo -- --seconds 3 --hz 1000
 quantum-control-core demo: 500 Hz for 3 s, 3 joints, spin tail 100 us
 elapsed           : 2.998 s   achieved rate: 500.33 Hz (period 2000 us)
 cycles            : 1500
-wake jitter  (us) : min 0.0  p50 0.1  p99 1261.5  p99.9 3929.7  max 4018.6
-cycle exec   (us) : p50 0.4  p99 1.7  max 3.4
-overruns          : 8   late starts (>= 1 period): 8
-deadline misses   : 8   clamped cycles: 3
+wake jitter  (us) : min 0.0  p50 0.2  p99 3858.7  p99.9 5424.0  max 5426.9
+cycle exec   (us) : p50 0.3  p99 1.3  max 5.0
+overruns          : 315   late starts (>= 1 period): 315
+deadline misses   : 315   clamped cycles: 3
 safety            : Running
 final position    : [1.0, -0.5, 0.25]
 last command      : [0.0, -0.0, 0.0]
+quantum-control-core demo: 1000 Hz for 3 s, 3 joints, spin tail 100 us
+elapsed           : 3.001 s   achieved rate: 999.68 Hz (period 1000 us)
+cycles            : 3000
+wake jitter  (us) : min 0.0  p50 959.4  p99 4962.9  p99.9 5973.2  max 6987.1
+cycle exec   (us) : p50 0.2  p99 1.0  max 1.1
+overruns          : 1268   late starts (>= 1 period): 1268
+deadline misses   : 1268   clamped cycles: 0
+safety            : Estopped (DeadlineMisses at cycle 7)
+final position    : [0.0, 0.0, 0.0]
+last command      : [0.0, 0.0, 0.0]
 ```
 
 On a loaded host the watchdog does its job: when wake-ups are late enough, consecutive deadline misses e-stop the loop (`Estopped (DeadlineMisses ...)`). For real use run on a PREEMPT_RT kernel with `SCHED_FIFO` (`--rt`, needs rtprio), isolated CPUs and locked memory, then measure again.
@@ -198,6 +209,8 @@ Watchdog::check_sensor + record_cycle      median      1.3 ns/iter   (min 1.2, m
 LoopStats::record (pre-sized Vecs)         median     10.8 ns/iter   (min 9.5, max 11.4)
 one full cycle: read+PD+filter+write (sim) median    162.1 ns/iter   (min 158.2, max 181.2)
 ```
+
+This block is from a quieter moment on the shared VM. The same benchmarks run again at a load average of about 100 on 8 vCPUs came out roughly 10x slower (for example one full simulated cycle at 1937 ns instead of 162 ns), so treat all timings here as contention-dependent. For scale, even the loaded figure is about 0.1% of a 2 ms period.
 
 ## Run on RTX 5090
 
