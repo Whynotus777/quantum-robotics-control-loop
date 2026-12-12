@@ -39,6 +39,12 @@ fn bench(name: &str, iters: u64, mut f: impl FnMut()) {
 }
 
 fn main() {
+    // `cargo test --all-targets` also runs bench binaries (without `--bench`);
+    // only do the timing work under `cargo bench`.
+    if !std::env::args().any(|a| a == "--bench") {
+        println!("hot_path: skipped (run `cargo bench` to benchmark)");
+        return;
+    }
     println!("hot-path micro-benchmarks (3 joints unless noted)\n");
 
     let mut pd = PdController::<3>::uniform(4.0, 0.4);
