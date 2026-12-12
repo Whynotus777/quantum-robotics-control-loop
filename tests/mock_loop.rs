@@ -510,3 +510,24 @@ fn a_sensor_stall_shorter_than_the_timeout_is_tolerated_and_a_longer_one_is_not(
         }
     }
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+    /// Wherever the sensor freezes, the loop e-stops exactly once, shortly afterwards, and
+    /// the motor sees no write at or after the e-stop cycle.
+    #[test]
+    fn freezing_at_any_point_estops_once_and_cleanly(freeze_after in 5u64..40) {
+        let (mut s, mut m, mut c) = (
+            ScriptSensor::freezing_after(freeze_after),
+            RecordingMotor::default(),
+            ConstController { value: 0.5, calls: 0 },
+        );
+        let r = run(&cfg(500), &mut s, &mut m, &mut c, tolerant());
+        let at = r.estop_cycle.expect("sensor froze, loop must e-stop");
+        proptest::prop_assert_eq!(r.estop_reason, Some(EstopReason::StaleSensor));
+        proptest::prop_assert!((freeze_after..=freeze_after + 12).contains(&at), "freeze {} stop {}", freeze_after, at);
+        proptest::prop_assert_eq!(m.estops, 1);
+        proptest::prop_assert_eq!(m.writes.len() as u64, at);
+    }
+}
