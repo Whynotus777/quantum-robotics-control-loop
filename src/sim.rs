@@ -95,6 +95,8 @@ pub struct SimSensor<const N: usize> {
     /// If set, the sensor stops producing new samples after this instant (stale-data test).
     pub freeze_after: Option<Instant>,
     pub fail_reads: bool,
+    /// Encoder resolution in rad; positions are rounded to a multiple of it when set.
+    pub resolution: Option<f64>,
     frozen: Option<Sample<N>>,
 }
 
@@ -104,6 +106,7 @@ impl<const N: usize> SimSensor<N> {
             plant,
             freeze_after: None,
             fail_reads: false,
+            resolution: None,
             frozen: None,
         }
     }
@@ -128,7 +131,9 @@ impl<const N: usize> SensorInput<N> for SimSensor<N> {
         p.integrate(now);
         p.sequence += 1;
         let s = Sample {
-            values: p.position,
+            values: p
+                .position
+                .map(|x| self.resolution.map_or(x, |r| (x / r).round() * r)),
             velocities: p.velocity,
             captured_at: now,
             sequence: p.sequence,

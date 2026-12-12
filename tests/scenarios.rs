@@ -266,3 +266,24 @@ fn a_custom_stateful_controller_removes_the_disturbance_offset() {
         assert!((p - t).abs() < 0.02, "joint at {p}, target {t}");
     }
 }
+
+#[test]
+fn a_coarse_encoder_costs_at_most_its_resolution() {
+    // With 0.01 rad quantisation the loop sees the target to within half a step, and the
+    // exact velocity keeps the damping term from chattering.
+    let res = 0.01;
+    let mut rig = Rig::new();
+    rig.sensor.resolution = Some(res);
+    let (report, _, measured) = rig.run(1.5, |_| TARGETS);
+    assert_eq!(report.final_safety, SafetyState::Running);
+    for m in measured.unwrap() {
+        assert!(
+            (m / res - (m / res).round()).abs() < 1e-9,
+            "{m} is not a multiple of {res}"
+        );
+    }
+    let truth = rig.plant.lock().unwrap().position();
+    for (x, t) in truth.iter().zip(TARGETS) {
+        assert!((x - t).abs() <= res, "true position {x}, target {t}");
+    }
+}
