@@ -9,7 +9,7 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 53 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 50 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
 cargo run --release --example jitter_soak -- --seconds 60
@@ -84,11 +84,11 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-53 tests, all passing locally and in CI:
+50 tests, all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
-| `tests/control_loop.rs` | 11 | Unit and end-to-end tests on the simulated plant: PD law, clamping, e-stop triggers, convergence at 500 Hz. |
+| `tests/control_loop.rs` | 8 | Worked examples and end-to-end runs on the simulated plant: PD law, clamping, e-stop latching, stats percentiles, convergence at 500 Hz, e-stop on a frozen or failing sensor. |
 | `tests/mock_loop.rs` | 16 | Scripted I/O with exact assertions: e-stop exactly once, writes stop afterwards, error paths, NaN/inf never written, stop flag, full telemetry channel never stalls the loop, sensor stall and acquisition latency shorter vs longer than the timeout, and a property test over the freeze point. |
 | `tests/properties.rs` | 12 | `proptest` properties: limits always hold, latching, stale threshold, deadline-miss reference model, reset, PD formula, stats ordering. |
 | `tests/boundaries.rs` | 4 | Exact `>` vs `>=` boundaries. A manual mutation check on a scratch copy showed two comparison flips going undetected; these tests kill them. |

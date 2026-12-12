@@ -53,54 +53,6 @@ fn watchdog_clamps_magnitude_and_slew() {
 }
 
 #[test]
-fn watchdog_trips_on_nan() {
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
-    let mut c = [f64::NAN];
-    assert_eq!(
-        wd.filter(&mut c),
-        SafetyAction::Estop(EstopReason::NonFiniteCommand)
-    );
-    assert_eq!(c, [0.0]);
-    assert_eq!(wd.state(), SafetyState::Estopped);
-}
-
-#[test]
-fn watchdog_trips_on_stale_sensor() {
-    let cfg = SafetyConfig {
-        sensor_timeout: Duration::from_millis(10),
-        ..tolerant()
-    };
-    let mut wd = Watchdog::<1>::new(cfg);
-    assert_eq!(wd.check_sensor(Duration::from_millis(5)), SafetyAction::Ok);
-    assert_eq!(
-        wd.check_sensor(Duration::from_millis(11)),
-        SafetyAction::Estop(EstopReason::StaleSensor)
-    );
-}
-
-#[test]
-fn watchdog_trips_after_consecutive_deadline_misses() {
-    let cfg = SafetyConfig {
-        max_consecutive_overruns: 3,
-        ..tolerant()
-    };
-    let mut wd = Watchdog::<1>::new(cfg);
-    for _ in 0..3 {
-        wd.record_cycle(true);
-    }
-    assert_eq!(wd.state(), SafetyState::Running);
-    wd.record_cycle(false); // resets the consecutive counter
-    for _ in 0..3 {
-        wd.record_cycle(true);
-    }
-    assert_eq!(wd.state(), SafetyState::Running);
-    wd.record_cycle(true);
-    assert_eq!(wd.state(), SafetyState::Estopped);
-    assert_eq!(wd.reason(), Some(EstopReason::DeadlineMisses));
-    assert_eq!(wd.deadline_misses, 7);
-}
-
-#[test]
 fn estop_latches_and_zeroes_output() {
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     wd.trip(EstopReason::External);
