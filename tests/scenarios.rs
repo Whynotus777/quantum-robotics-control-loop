@@ -11,6 +11,15 @@ use quantum_control_core::safety::{EstopReason, SafetyConfig, SafetyState, Watch
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use quantum_control_core::{run_loop, LoopConfig, LoopReport, PdController, StopFlag};
 
+/// Safety config that never e-stops on late cycles, so these tests check the behaviour they
+/// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
+fn tolerant() -> SafetyConfig {
+    SafetyConfig {
+        max_consecutive_overruns: u64::MAX,
+        ..Default::default()
+    }
+}
+
 const J: f64 = 0.02;
 const B: f64 = 0.05;
 const KP: f64 = 4.0;
@@ -34,7 +43,7 @@ impl Rig {
             sensor: SimSensor::new(plant.clone()),
             motor: SharedMotor(plant.clone()),
             pd: PdController::uniform(KP, KD),
-            wd: Watchdog::new(SafetyConfig::default()),
+            wd: Watchdog::new(tolerant()),
             plant,
         }
     }

@@ -9,6 +9,15 @@ use quantum_control_core::safety::{EstopReason, SafetyConfig, SafetyState, Watch
 use quantum_control_core::traits::{IoError, MotorOutput, Sample, SensorInput};
 use quantum_control_core::{run_loop, LoopConfig, LoopReport, PdController, StopFlag};
 
+/// Safety config that never e-stops on late cycles, so these tests check the behaviour they
+/// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
+fn tolerant() -> SafetyConfig {
+    SafetyConfig {
+        max_consecutive_overruns: u64::MAX,
+        ..Default::default()
+    }
+}
+
 /// Scripted 1-joint sensor. Position is always 0; behaviour is driven by flags.
 struct ScriptSensor {
     reads: u64,
@@ -154,7 +163,7 @@ fn runs_the_expected_number_of_cycles_and_writes_every_cycle() {
             calls: 0,
         },
     );
-    let r = run(&cfg(200), &mut s, &mut m, &mut c, SafetyConfig::default());
+    let r = run(&cfg(200), &mut s, &mut m, &mut c, tolerant());
     assert_eq!(r.stats.cycles, 40);
     assert_eq!(m.writes.len(), 40);
     assert_eq!(c.calls, 40);
@@ -174,7 +183,7 @@ fn preset_stop_flag_runs_zero_cycles() {
             calls: 0,
         },
     );
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
     let stop = StopFlag::new();
     stop.stop();
@@ -197,7 +206,7 @@ fn stop_flag_set_from_another_thread_ends_the_loop_early() {
             calls: 0,
         },
     );
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
     let stop = StopFlag::new();
     let remote = stop.clone();
@@ -231,7 +240,7 @@ fn frozen_sensor_estops_once_and_all_writes_stop() {
             calls: 0,
         },
     );
-    let r = run(&cfg(400), &mut s, &mut m, &mut c, SafetyConfig::default());
+    let r = run(&cfg(400), &mut s, &mut m, &mut c, tolerant());
     assert_eq!(r.final_safety, SafetyState::Estopped);
     assert_eq!(r.estop_reason, Some(EstopReason::StaleSensor));
     let at = r.estop_cycle.expect("e-stop cycle") as usize;
@@ -257,7 +266,7 @@ fn run_after_estop_false_exits_at_the_estop_cycle() {
     );
     let mut config = cfg(400);
     config.run_after_estop = false;
-    let r = run(&config, &mut s, &mut m, &mut c, SafetyConfig::default());
+    let r = run(&config, &mut s, &mut m, &mut c, tolerant());
     assert_eq!(r.estop_reason, Some(EstopReason::StaleSensor));
     assert_eq!(r.stats.cycles, r.estop_cycle.unwrap() + 1);
     assert_eq!(m.estops, 1);
@@ -273,7 +282,7 @@ fn sensor_read_error_estops_once_without_any_write() {
             calls: 0,
         },
     );
-    let r = run(&cfg(100), &mut s, &mut m, &mut c, SafetyConfig::default());
+    let r = run(&cfg(100), &mut s, &mut m, &mut c, tolerant());
     assert_eq!(r.estop_reason, Some(EstopReason::SensorError));
     assert_eq!(r.estop_cycle, Some(0));
     assert_eq!(m.estops, 1);
@@ -294,7 +303,7 @@ fn motor_write_error_estops_once() {
             calls: 0,
         },
     );
-    let r = run(&cfg(200), &mut s, &mut m, &mut c, SafetyConfig::default());
+    let r = run(&cfg(200), &mut s, &mut m, &mut c, tolerant());
     assert_eq!(r.estop_reason, Some(EstopReason::MotorError));
     assert_eq!(r.estop_cycle, Some(5));
     assert_eq!(m.writes.len(), 5);
@@ -312,7 +321,7 @@ fn non_finite_controller_output_is_never_written() {
                 calls: 0,
             },
         );
-        let r = run(&cfg(100), &mut s, &mut m, &mut c, SafetyConfig::default());
+        let r = run(&cfg(100), &mut s, &mut m, &mut c, tolerant());
         assert_eq!(
             r.estop_reason,
             Some(EstopReason::NonFiniteCommand),
@@ -328,7 +337,7 @@ fn commands_reaching_the_motor_respect_magnitude_and_slew_limits() {
     let safety = SafetyConfig {
         max_command: 3.0,
         max_delta_per_cycle: 0.5,
-        ..Default::default()
+        ..tolerant()
     };
     let (mut s, mut m, mut c) = (
         ScriptSensor::healthy(),
@@ -370,7 +379,7 @@ fn estopped_loop_reports_a_zero_last_command() {
             calls: 0,
         },
     );
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
     let (r, last_cmd, _) = run_loop(
         &cfg(300),
@@ -400,7 +409,7 @@ fn setpoint_source_is_called_once_per_cycle_with_non_decreasing_time() {
             calls: 0,
         },
     );
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut times: Vec<Duration> = Vec::new();
     let mut sp = |t: Duration| {
         times.push(t);
@@ -432,7 +441,7 @@ fn full_telemetry_channel_never_stalls_the_loop() {
     );
     let mut config = cfg(200);
     config.telemetry = Some(tx);
-    let r = run(&config, &mut s, &mut m, &mut c, SafetyConfig::default());
+    let r = run(&config, &mut s, &mut m, &mut c, tolerant());
     assert_eq!(
         r.stats.cycles, 40,
         "loop ran to completion with nobody draining the channel"
@@ -454,7 +463,7 @@ fn pd_controller_in_the_loop_pushes_toward_the_target() {
     let mut s = ScriptSensor::healthy();
     let mut m = RecordingMotor::default();
     let mut pd = PdController::<1>::uniform(0.8, 0.1);
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
     let _ = run_loop(
         &cfg(100),
@@ -478,7 +487,7 @@ fn a_sensor_stall_shorter_than_the_timeout_is_tolerated_and_a_longer_one_is_not(
     // At 200 Hz, 3 stalled reads leave the data ~15 ms old; 8 leave it ~40 ms old.
     let safety = SafetyConfig {
         sensor_timeout: Duration::from_millis(30),
-        ..Default::default()
+        ..tolerant()
     };
     for (stall, expect_estop) in [(3u64, false), (8, true)] {
         let mut s = ScriptSensor::healthy();

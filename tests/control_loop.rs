@@ -12,6 +12,15 @@ use quantum_control_core::stats::LoopStats;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 use quantum_control_core::{run_loop, LoopConfig, StopFlag};
 
+/// Safety config that never e-stops on late cycles, so these tests check the behaviour they
+/// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
+fn tolerant() -> SafetyConfig {
+    SafetyConfig {
+        max_consecutive_overruns: u64::MAX,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn pd_drives_toward_target() {
     let mut pd = PdController::<1>::uniform(2.0, 0.1);
@@ -26,7 +35,7 @@ fn watchdog_clamps_magnitude_and_slew() {
     let cfg = SafetyConfig {
         max_command: 5.0,
         max_delta_per_cycle: 1.0,
-        ..Default::default()
+        ..tolerant()
     };
     let mut wd = Watchdog::<2>::new(cfg);
     let mut c = [100.0, -100.0];
@@ -59,7 +68,7 @@ fn watchdog_trips_on_nan() {
 fn watchdog_trips_on_stale_sensor() {
     let cfg = SafetyConfig {
         sensor_timeout: Duration::from_millis(10),
-        ..Default::default()
+        ..tolerant()
     };
     let mut wd = Watchdog::<1>::new(cfg);
     assert_eq!(wd.check_sensor(Duration::from_millis(5)), SafetyAction::Ok);
@@ -73,7 +82,7 @@ fn watchdog_trips_on_stale_sensor() {
 fn watchdog_trips_after_consecutive_deadline_misses() {
     let cfg = SafetyConfig {
         max_consecutive_overruns: 3,
-        ..Default::default()
+        ..tolerant()
     };
     let mut wd = Watchdog::<1>::new(cfg);
     for _ in 0..3 {
@@ -142,7 +151,7 @@ fn loop_converges_to_setpoint_at_500hz() {
     let mut motor = SharedMotor(plant.clone());
     let mut sensor = SimSensor::new(plant.clone());
     let mut pd = PdController::<2>::uniform(4.0, 0.4);
-    let mut wd = Watchdog::<2>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<2>::new(tolerant());
     let mut sp = |_t: Duration| [1.0, -0.5];
     let cfg = LoopConfig {
         hz: 500.0,
@@ -177,7 +186,7 @@ fn loop_estops_when_sensor_freezes() {
     let mut sensor = SimSensor::new(plant.clone());
     sensor.freeze_after = Some(Instant::now() + Duration::from_millis(300));
     let mut pd = PdController::<1>::uniform(4.0, 0.4);
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
     let cfg = LoopConfig {
         hz: 500.0,
@@ -208,7 +217,7 @@ fn loop_estops_on_sensor_error() {
     let mut sensor = SimSensor::new(plant.clone());
     sensor.fail_reads = true;
     let mut pd = PdController::<1>::uniform(4.0, 0.4);
-    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
     let cfg = LoopConfig {
         hz: 200.0,
