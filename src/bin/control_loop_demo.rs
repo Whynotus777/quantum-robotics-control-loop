@@ -7,6 +7,9 @@
 //! `--can` runs the loop over SocketCAN (build with `--features socketcan`): against `examples/can_sim_drive`, or
 //! with `--odrive` against three ODrive axes with those node ids (see ODRIVE.md). `--odrive-arm` first puts each
 //! axis in torque control and closed loop. `--max-torque` lowers the command clamp (default 5.0 N*m).
+//!
+//! `--sim-odrive step|soak|heartbeat|axis-error` instead runs one end-to-end scenario through the ODrive codec against
+//! a simulated drive on an in-memory bus (`soak` takes `--sim-seconds S` and `--k COMPRESSION`, default 3600 and 6).
 
 use std::time::Duration;
 
@@ -41,34 +44,35 @@ fn run_can(
     watchdog: &mut Watchdog<JOINTS>,
     setpoints: &mut impl SetpointSource<JOINTS>,
 ) -> Run {
-    use quantum_control_core::can::odrive::AxisState;
     use quantum_control_core::can::socket::SocketBus;
     use quantum_control_core::can::{ControlMode, FrameBus, GenericV1, ODrive};
 
     let Some(nodes) = odrive else {
-        return run_over(ifname, GenericV1, cfg, controller, watchdog, setpoints);
+        return run_over(
+            ifname, GenericV1, None, cfg, controller, watchdog, setpoints,
+        );
     };
     let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
     if arm {
         let mut bus = SocketBus::open(ifname, &[]).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
         for joint in 0..JOINTS {
-            for frame in [
-                codec.set_controller_mode(joint, ControlMode::Torque),
-                codec.set_axis_state(joint, AxisState::ClosedLoopControl),
-            ] {
+            for frame in codec.arm_frames(joint, ControlMode::Torque) {
                 bus.send(&frame).expect("send arm frame");
             }
         }
         // Let each axis's next heartbeat report the new state before the loop starts judging it.
         std::thread::sleep(Duration::from_millis(500));
     }
-    run_over(ifname, codec, cfg, controller, watchdog, setpoints)
+    // Three and a half default heartbeat periods: a silent drive e-stops even while its estimates keep coming.
+    let health = Some(Duration::from_millis(350));
+    run_over(ifname, codec, health, cfg, controller, watchdog, setpoints)
 }
 
 #[cfg(feature = "socketcan")]
 fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     ifname: &str,
     codec: C,
+    health_timeout: Option<Duration>,
     cfg: &LoopConfig,
     controller: &mut PdController<JOINTS>,
     watchdog: &mut Watchdog<JOINTS>,
@@ -87,6 +91,9 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
         .collect();
     // The motor socket only transmits.
     let mut sensor = CanSensor::<_, _, JOINTS>::new(open(&filters), codec, cfg.period() / 4);
+    if let Some(timeout) = health_timeout {
+        sensor = sensor.with_health_timeout(timeout);
+    }
     let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), codec);
     run_loop(
         cfg,
@@ -113,6 +120,54 @@ fn run_can(
     std::process::exit(2)
 }
 
+/// One ODrive-simulator scenario (see `can::scenarios`); a safety scenario that fails to e-stop exits non-zero.
+fn sim_odrive(mode: &str, args: &[String]) {
+    use quantum_control_core::can::scenarios::{
+        axis_error, heartbeat_loss, soak, step_comparison, LOOP_HZ,
+    };
+
+    let jsonl = arg(args, "--jsonl");
+    let publish = |event: &str, report: &LoopReport, k: f64| {
+        let period = Duration::from_secs_f64(1.0 / (LOOP_HZ * k));
+        report
+            .publish(event, jsonl.as_deref(), period)
+            .expect("write --jsonl");
+    };
+    match mode {
+        "step" => println!("{}", step_comparison(1.0, 2.0)),
+        "soak" => {
+            let secs =
+                arg(args, "--sim-seconds").map_or(3600.0, |v| v.parse().expect("--sim-seconds"));
+            let k = arg(args, "--k").map_or(6.0, |v| v.parse().expect("--k"));
+            let run = soak(secs, k);
+            println!(
+                "{run}
+{}",
+                run.report.summary
+            );
+            publish("soak", &run.report, k);
+        }
+        "heartbeat" | "axis-error" => {
+            let run = if mode == "heartbeat" {
+                heartbeat_loss()
+            } else {
+                axis_error()
+            };
+            println!("{run}");
+            publish("demo", &run.report, 1.0);
+            if run.latency.is_none() {
+                std::process::exit(1);
+            }
+        }
+        other => {
+            eprintln!(
+                "--sim-odrive: unknown scenario {other:?} (step, soak, heartbeat, axis-error)"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -121,6 +176,9 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(mode) = arg(&args, "--sim-odrive") {
+        return sim_odrive(&mode, &args);
+    }
     let hz: f64 = arg(&args, "--hz")
         .map(|v| v.parse().expect("--hz"))
         .unwrap_or(500.0);

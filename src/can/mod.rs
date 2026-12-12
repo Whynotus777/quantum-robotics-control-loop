@@ -8,6 +8,8 @@ pub mod driver;
 pub mod generic;
 pub mod mem;
 pub mod odrive;
+pub mod scenarios;
+pub mod sim_odrive;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socket;
 
@@ -78,6 +80,8 @@ pub struct JointFeedback {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Rx {
     Feedback(usize, JointFeedback),
+    /// A heartbeat from a healthy drive: proof that its fault channel is alive (see `CanSensor::with_health_timeout`).
+    Health(usize),
     /// The drive reports a fault (error flags, or not in its closed-loop state); the host treats it as a sensor error.
     Fault(usize),
 }

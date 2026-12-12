@@ -25,6 +25,7 @@ use super::{ControlMode, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX
 const CMD_HEARTBEAT: u32 = 0x01;
 const CMD_ESTOP: u32 = 0x02;
 const CMD_SET_AXIS_STATE: u32 = 0x07;
+const CMD_CLEAR_ERRORS: u32 = 0x18;
 const CMD_ENCODER_ESTIMATES: u32 = 0x09;
 const CMD_SET_CONTROLLER_MODE: u32 = 0x0b;
 const CMD_SET_INPUT_POS: u32 = 0x0c;
@@ -33,6 +34,10 @@ const CMD_SET_INPUT_TORQUE: u32 = 0x0e;
 
 /// Node id 0x3f is the unaddressed/broadcast id; a node on it sends no cyclic messages.
 pub const UNADDRESSED: u8 = 0x3f;
+
+/// `ODrive.Error` bits the codec and simulator name.
+pub const ESTOP_REQUESTED: u32 = 0x0200_0000;
+pub const WATCHDOG_TIMER_EXPIRED: u32 = 0x0100_0000;
 
 /// `ODrive.Axis.AxisState` values this crate requests or expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +101,19 @@ impl<const N: usize> ODrive<N> {
         )
     }
 
+    /// Clear_Errors, the host's way to recover an axis after a fault (the loop never sends it by itself).
+    pub fn clear_errors(&self, joint: usize) -> Frame {
+        frame(id(self.nodes[joint], CMD_CLEAR_ERRORS), &[0])
+    }
+
+    /// The two frames that arm an axis for `mode`: Set_Controller_Mode, then Set_Axis_State closed loop.
+    pub fn arm_frames(&self, joint: usize, mode: ControlMode) -> [Frame; 2] {
+        [
+            self.set_controller_mode(joint, mode),
+            self.set_axis_state(joint, AxisState::ClosedLoopControl),
+        ]
+    }
+
     /// Set_Controller_Mode matching the `ControlMode` the loop will command, with pass-through input.
     pub fn set_controller_mode(&self, joint: usize, mode: ControlMode) -> Frame {
         let control_mode: u32 = match mode {
@@ -146,8 +164,13 @@ impl<const N: usize> JointCodec for ODrive<N> {
         match (f.id & 0x1F, f.len) {
             (CMD_HEARTBEAT, 5..) => {
                 let error = u32::from_le_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]);
-                (error != 0 || f.data[4] != AxisState::ClosedLoopControl as u8)
-                    .then_some(Rx::Fault(joint))
+                Some(
+                    if error != 0 || f.data[4] != AxisState::ClosedLoopControl as u8 {
+                        Rx::Fault(joint)
+                    } else {
+                        Rx::Health(joint)
+                    },
+                )
             }
             (CMD_ENCODER_ESTIMATES, 8) => {
                 let (pos, vel) = (f64::from(f32_at(&f.data, 0)), f64::from(f32_at(&f.data, 4)));
@@ -179,6 +202,80 @@ impl<const N: usize> JointCodec for ODrive<N> {
             })
             .collect()
     }
+}
+
+/// A host-to-drive message, for simulated drives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostMsg {
+    /// Set_Input_Torque, N*m.
+    Torque(f64),
+    /// Set_Input_Vel, turn/s and N*m feed-forward.
+    Velocity {
+        turns_per_s: f64,
+        torque_ff_nm: f64,
+    },
+    /// Set_Input_Pos, turn, turn/s and N*m feed-forward.
+    Position {
+        turns: f64,
+        velocity_ff_turns_per_s: f64,
+        torque_ff_nm: f64,
+    },
+    Estop,
+    SetAxisState(u32),
+    SetControllerMode {
+        control_mode: u32,
+        input_mode: u32,
+    },
+    ClearErrors,
+}
+
+/// Drive side: `(node id, message)` for a host frame this crate encodes; `None` for anything else.
+pub fn decode_host(f: &Frame) -> Option<(u8, HostMsg)> {
+    if f.id > 0x7FF {
+        return None;
+    }
+    let node = (f.id >> 5) as u8;
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([f.data[at], f.data[at + 1], f.data[at + 2], f.data[at + 3]])
+    };
+    let milli_at = |at: usize| f64::from(i16::from_le_bytes([f.data[at], f.data[at + 1]])) / 1e3;
+    let msg = match (f.id & 0x1F, f.len) {
+        (CMD_ESTOP, 0) => HostMsg::Estop,
+        (CMD_SET_AXIS_STATE, 4..) => HostMsg::SetAxisState(u32_at(0)),
+        (CMD_SET_CONTROLLER_MODE, 8) => HostMsg::SetControllerMode {
+            control_mode: u32_at(0),
+            input_mode: u32_at(4),
+        },
+        (CMD_SET_INPUT_TORQUE, 4..) => HostMsg::Torque(f64::from(f32_at(&f.data, 0))),
+        (CMD_SET_INPUT_VEL, 8) => HostMsg::Velocity {
+            turns_per_s: f64::from(f32_at(&f.data, 0)),
+            torque_ff_nm: f64::from(f32_at(&f.data, 4)),
+        },
+        (CMD_SET_INPUT_POS, 8) => HostMsg::Position {
+            turns: f64::from(f32_at(&f.data, 0)),
+            velocity_ff_turns_per_s: milli_at(4),
+            torque_ff_nm: milli_at(6),
+        },
+        (CMD_CLEAR_ERRORS, _) => HostMsg::ClearErrors,
+        _ => return None,
+    };
+    Some((node, msg))
+}
+
+/// Drive side: a node's Heartbeat frame.
+pub fn encode_heartbeat(node: u8, axis_error: u32, state: AxisState) -> Frame {
+    let mut data = [0; 8];
+    data[..4].copy_from_slice(&axis_error.to_le_bytes());
+    data[4] = state as u8;
+    frame(id(node, CMD_HEARTBEAT), &data)
+}
+
+/// Drive side: a node's Get_Encoder_Estimates frame (turns, turns/s).
+pub fn encode_estimates(node: u8, position_turns: f32, velocity_turns_per_s: f32) -> Frame {
+    let mut data = [0; 8];
+    data[..4].copy_from_slice(&position_turns.to_le_bytes());
+    data[4..].copy_from_slice(&velocity_turns_per_s.to_le_bytes());
+    frame(id(node, CMD_ENCODER_ESTIMATES), &data)
 }
 
 #[cfg(test)]
@@ -293,8 +390,8 @@ mod tests {
         );
         assert_eq!(
             odrive.decode(&rx(0x021, &[0, 0, 0, 0, 8, 0, 0, 0])),
-            None,
-            "healthy: nothing to report"
+            Some(Rx::Health(1)),
+            "healthy closed-loop heartbeat"
         );
     }
 
@@ -354,5 +451,96 @@ mod tests {
         let filters = rig().feedback_filters();
         assert_eq!(filters.len(), 6);
         assert!(filters.contains(&(0x041, 0x7FF)) && filters.contains(&(0x049, 0x7FF)));
+    }
+
+    #[test]
+    fn clear_errors_and_arm_frames_follow_the_docs() {
+        assert_eq!(rig().clear_errors(1), rx(0x038, &[0]));
+        let [mode, state] = rig().arm_frames(2, ControlMode::Torque);
+        assert_eq!(
+            (mode, state),
+            (
+                rx(0x04B, &[1, 0, 0, 0, 1, 0, 0, 0]),
+                rx(0x047, &[8, 0, 0, 0])
+            )
+        );
+    }
+
+    #[test]
+    fn the_drive_side_decodes_what_the_host_side_encodes() {
+        let host = rig();
+        let cmd = |mode| JointCommand {
+            position_rad: TAU,
+            velocity_rad_s: TAU / 2.0,
+            torque_nm: 0.25,
+            mode,
+        };
+        assert_eq!(
+            decode_host(&host.encode_command(1, &cmd(ControlMode::Torque))),
+            Some((1, HostMsg::Torque(0.25)))
+        );
+        assert_eq!(
+            decode_host(&host.encode_command(1, &cmd(ControlMode::Velocity))),
+            Some((
+                1,
+                HostMsg::Velocity {
+                    turns_per_s: 0.5,
+                    torque_ff_nm: 0.25
+                }
+            ))
+        );
+        assert_eq!(
+            decode_host(&host.encode_command(2, &cmd(ControlMode::Position))),
+            Some((
+                2,
+                HostMsg::Position {
+                    turns: 1.0,
+                    velocity_ff_turns_per_s: 0.5,
+                    torque_ff_nm: 0.25
+                }
+            ))
+        );
+        assert_eq!(
+            decode_host(&host.encode_estop(2)),
+            Some((2, HostMsg::Estop))
+        );
+        assert_eq!(
+            decode_host(&host.set_axis_state(0, AxisState::ClosedLoopControl)),
+            Some((0, HostMsg::SetAxisState(8)))
+        );
+        assert_eq!(
+            decode_host(&host.set_controller_mode(0, ControlMode::Torque)),
+            Some((
+                0,
+                HostMsg::SetControllerMode {
+                    control_mode: 1,
+                    input_mode: 1
+                }
+            ))
+        );
+        assert_eq!(
+            decode_host(&host.clear_errors(0)),
+            Some((0, HostMsg::ClearErrors))
+        );
+        assert_eq!(decode_host(&encode_heartbeat(0, 0, AxisState::Idle)), None);
+    }
+
+    #[test]
+    fn drive_side_frames_decode_on_the_host_side() {
+        let host = rig();
+        assert_eq!(
+            host.decode(&encode_heartbeat(1, ESTOP_REQUESTED, AxisState::Idle)),
+            Some(Rx::Fault(1))
+        );
+        assert_eq!(
+            host.decode(&encode_heartbeat(1, 0, AxisState::ClosedLoopControl)),
+            Some(Rx::Health(1))
+        );
+        let Some(Rx::Feedback(2, fb)) = host.decode(&encode_estimates(2, 0.5, -1.0)) else {
+            panic!()
+        };
+        assert!(
+            (fb.position_rad - TAU / 2.0).abs() < 1e-6 && (fb.velocity_rad_s + TAU).abs() < 1e-6
+        );
     }
 }

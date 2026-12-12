@@ -20,6 +20,8 @@ pub struct CanSensor<B, C, const N: usize> {
     fresh: u64,
     sequence: u64,
     last: Option<Sample<N>>,
+    health_timeout: Option<Duration>,
+    last_health: [Instant; N],
 }
 
 impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
@@ -40,7 +42,16 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             fresh: 0,
             sequence: 0,
             last: None,
+            health_timeout: None,
+            last_health: [Instant::now(); N],
         }
+    }
+
+    /// Also require a healthy heartbeat ([`Rx::Health`]) from every joint at least this often, counted from
+    /// construction; a drive that falls silent makes reads fail like a drive fault, so the loop e-stops.
+    pub fn with_health_timeout(mut self, timeout: Duration) -> Self {
+        self.health_timeout = Some(timeout);
+        self
     }
 }
 
@@ -67,7 +78,20 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                     self.velocity[joint] = fb.velocity_rad_s;
                     self.fresh |= 1 << joint;
                 }
+                Some(Rx::Health(joint)) if joint < N => self.last_health[joint] = Instant::now(),
                 _ => {}
+            }
+        }
+        if let Some(limit) = self.health_timeout {
+            let now = Instant::now();
+            if self
+                .last_health
+                .iter()
+                .any(|&t| now.saturating_duration_since(t) > limit)
+            {
+                return Err(IoError {
+                    kind: "heartbeat lost",
+                });
             }
         }
         if self.fresh == Self::ALL {

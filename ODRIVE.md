@@ -91,10 +91,15 @@ target/release/control_loop_demo --can can0 --odrive 0,1,2 --max-torque 0 --seco
 
 - [ ] **Cable pull**: unplug CANH while the loop runs. Expect `Estopped (StaleSensor ...)` in the demo output and, within the watchdog timeout, the axes disarming.
 - [ ] **Axis error**: while running, `cansend can0 002#` (Estop to node 0). The heartbeat then carries `ESTOP_REQUESTED` (`00 00 00 02`), and the demo e-stops with `SensorError`.
+- [ ] **Heartbeat loss**: stop the heartbeat only, not the encoder estimates (for example set `odrv0.can.config.heartbeat_msg_rate_ms = 0` over USB while the loop runs). Expect `Estopped (SensorError ...)` about 350 ms later. The same drill runs without hardware as `control_loop_demo --sim-odrive heartbeat`.
 - [ ] **Process kill**: `kill -9` the demo. The ODrive watchdog disarms the axes within the configured timeout.
 - [ ] **Recovery**: `cansend can0 018#00` (Clear_Errors, node 0; `038#00` and `058#00` for the others), then arm again (step 5). The loop never clears errors or re-arms by itself.
 
-## 9. Before raising limits
+## 9. Rehearse without hardware
+
+- [ ] `control_loop_demo --sim-odrive step`, `heartbeat` and `axis-error` drive the same codec and loop against a simulated axis; `soak --sim-seconds 3600` repeats the run compressed. Compare their numbers with your first real run.
+
+## 10. Before raising limits
 
 - [ ] Run `cargo run --release --example jitter_soak -- --seconds 60` on the target computer (isolated CPUs, `--rt` for the demo) and read the `--jsonl` reports (`control.loop_report/1`) and stderr alerts.
 - [ ] Record the firmware version (`odrv0.fw_version_major`, `_minor`, `_revision`) and node-id mapping next to the report.

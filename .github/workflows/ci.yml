@@ -52,4 +52,9 @@ jobs:
         run: |
           cargo run --release --example step_response -- --seconds 1 --jsonl "$RUNNER_TEMP/r.jsonl"
           cargo run --release --bin control_loop_demo -- --seconds 1 --jsonl "$RUNNER_TEMP/r.jsonl"
+          cargo run --release --bin control_loop_demo -- --sim-odrive step
+          cargo run --release --bin control_loop_demo -- --sim-odrive heartbeat --jsonl "$RUNNER_TEMP/r.jsonl"
+          cargo run --release --bin control_loop_demo -- --sim-odrive axis-error --jsonl "$RUNNER_TEMP/r.jsonl"
+          cargo run --release --bin control_loop_demo -- --sim-odrive soak --sim-seconds 20 --k 4 --jsonl "$RUNNER_TEMP/r.jsonl"
           jq -e '.schema == "control.loop_report/1" and .cores' "$RUNNER_TEMP/r.jsonl"
+          jq -e 'select(.event == "demo" and .estop_reason == "SensorError")' "$RUNNER_TEMP/r.jsonl"

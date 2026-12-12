@@ -1,0 +1,352 @@
+//! End-to-end scenarios that run the real loop through the real ODrive codec against the simulated node (step response vs the direct-sim path, a time-compressed soak, and heartbeat-loss and axis-error e-stops with measured latency), so drive-integration regressions show up as numbers before any hardware exists.
+//!
+//! Time compression: the plant integrates wall-clock time, so a run is sped up by `k` by scaling everything
+//! that has a time constant. The loop rate and the node periods scale by `k`, inertia by 1/k^2, damping by 1/k
+//! and the derivative gain by 1/k, which makes one wall second at `k` behave like `k` simulated seconds.
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::driver::{CanMotor, CanSensor};
+use super::mem::{MemBus, MemHub};
+use super::odrive::{ODrive, ESTOP_REQUESTED};
+use super::sim_odrive::{SimOdrive, SimOdriveConfig, SimOdriveStats};
+use super::{ControlMode, FrameBus};
+use crate::safety::EstopReason;
+use crate::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
+use crate::step::{step_metrics, Recorder, StepMetrics};
+use crate::{run_loop, LoopConfig, LoopReport, PdController, SafetyConfig, StopFlag, Watchdog};
+
+const NODE: u8 = 3;
+const INERTIA: f64 = 0.02;
+const DAMPING: f64 = 0.05;
+const KP: f64 = 4.0;
+const KD: f64 = 0.4;
+/// Loop rate of every scenario at compression 1.
+pub const LOOP_HZ: f64 = 500.0;
+/// Step response timing shared by the direct and CAN runs.
+const STEP_AT: f64 = 0.2;
+/// Simulated-time limits: three missed estimates and three and a half missed heartbeats.
+const SENSOR_TIMEOUT: Duration = Duration::from_millis(35);
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(350);
+/// Wall-clock floor for the scaled timeouts, so a compressed run is not tripped by ordinary scheduler hiccups.
+const TIMEOUT_FLOOR: Duration = Duration::from_millis(250);
+/// Consecutive late cycles tolerated: scenarios measure misses instead of dying on a busy host.
+const LENIENT_OVERRUNS: u64 = 1_000_000;
+
+/// The loop, codec and simulated drive wired together over an in-memory bus, with the axis armed.
+pub struct Rig {
+    pub node: SimOdrive,
+    pub sensor: CanSensor<MemBus, ODrive<1>, 1>,
+    pub motor: CanMotor<MemBus, ODrive<1>, 1>,
+    pub k: f64,
+}
+
+impl Rig {
+    pub fn new(k: f64, node: SimOdriveConfig) -> Self {
+        let codec = ODrive::new([NODE]).expect("node id");
+        let hub = MemHub::new();
+        let plant: Arc<Mutex<SimMotor<1>>> = shared_plant(INERTIA / (k * k), DAMPING / k);
+        let (drive_bus, mut host) = (hub.endpoint(), hub.endpoint());
+        let period = Duration::from_secs_f64(1.0 / (LOOP_HZ * k));
+        // Both host endpoints exist before the drive starts talking, so none of its first frames is missed.
+        let sensor = CanSensor::new(hub.endpoint(), codec, period / 4)
+            .with_health_timeout(scaled(HEALTH_TIMEOUT, k));
+        let motor = CanMotor::new(hub.endpoint(), codec);
+        for frame in codec.arm_frames(0, ControlMode::Torque) {
+            host.send(&frame).expect("arm");
+        }
+        let node = SimOdrive::spawn(drive_bus, [NODE], plant, node.compressed(k));
+        // Like a real bring-up, start judging the drive only once it is talking.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while node.stats().estimates_sent == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_micros(100));
+        }
+        Self {
+            node,
+            sensor,
+            motor,
+            k,
+        }
+    }
+
+    /// A loop for `sim_seconds` of simulated time that returns at the first e-stop.
+    pub fn loop_config(&self, sim_seconds: f64) -> LoopConfig {
+        LoopConfig {
+            hz: LOOP_HZ * self.k,
+            duration: Duration::from_secs_f64(sim_seconds / self.k),
+            run_after_estop: false,
+            ..Default::default()
+        }
+    }
+
+    pub fn controller(&self) -> PdController<1> {
+        PdController::uniform(KP, KD / self.k)
+    }
+
+    pub fn watchdog(&self) -> Watchdog<1> {
+        watchdog(scaled(SENSOR_TIMEOUT, self.k))
+    }
+}
+
+fn scaled(timeout: Duration, k: f64) -> Duration {
+    timeout.div_f64(k).max(TIMEOUT_FLOOR.min(timeout))
+}
+
+fn watchdog(sensor_timeout: Duration) -> Watchdog<1> {
+    Watchdog::new(SafetyConfig {
+        sensor_timeout,
+        max_consecutive_overruns: LENIENT_OVERRUNS,
+        ..Default::default()
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StepComparison {
+    pub direct: StepMetrics,
+    pub over_can: StepMetrics,
+    pub node: SimOdriveStats,
+}
+
+/// The same 0 to `target` step through the direct simulated plant and through codec, bus and simulated drive.
+pub fn step_comparison(target: f64, sim_seconds: f64) -> StepComparison {
+    let setpoint = |t: Duration| {
+        [if t.as_secs_f64() < STEP_AT {
+            0.0
+        } else {
+            target
+        }]
+    };
+    let capacity = (LOOP_HZ * sim_seconds) as usize + 8;
+
+    let plant = shared_plant::<1>(INERTIA, DAMPING);
+    let mut sensor = Recorder::new(SimSensor::new(plant.clone()), capacity);
+    let cfg = LoopConfig {
+        hz: LOOP_HZ,
+        duration: Duration::from_secs_f64(sim_seconds),
+        run_after_estop: false,
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    run_loop(
+        &cfg,
+        &mut sensor,
+        &mut SharedMotor(plant),
+        &mut PdController::<1>::uniform(KP, KD),
+        &mut watchdog(SENSOR_TIMEOUT),
+        &mut { setpoint },
+        &StopFlag::new(),
+    );
+    let direct = step_metrics(&sensor.seconds_since(t0), target, STEP_AT);
+
+    let rig = Rig::new(1.0, SimOdriveConfig::default());
+    let (cfg, mut controller, mut guard) = (
+        rig.loop_config(sim_seconds),
+        rig.controller(),
+        rig.watchdog(),
+    );
+    let Rig {
+        node,
+        sensor,
+        mut motor,
+        ..
+    } = rig;
+    let mut recorder = Recorder::new(sensor, capacity);
+    let t0 = Instant::now();
+    run_loop(
+        &cfg,
+        &mut recorder,
+        &mut motor,
+        &mut controller,
+        &mut guard,
+        &mut { setpoint },
+        &StopFlag::new(),
+    );
+    let over_can = step_metrics(&recorder.seconds_since(t0), target, STEP_AT);
+    StepComparison {
+        direct,
+        over_can,
+        node: node.stats(),
+    }
+}
+
+impl fmt::Display for StepComparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (d, c) = (&self.direct, &self.over_can);
+        let ms = |t: Option<f64>| t.map_or(f64::NAN, |t| t * 1e3);
+        writeln!(f, "                       direct    via ODrive CAN")?;
+        writeln!(
+            f,
+            "  rise time 10-90%   {:7.0} ms   {:7.0} ms",
+            ms(d.rise_time_s),
+            ms(c.rise_time_s)
+        )?;
+        writeln!(
+            f,
+            "  peak overshoot     {:7.2} %    {:7.2} %",
+            d.overshoot_pct, c.overshoot_pct
+        )?;
+        writeln!(
+            f,
+            "  settling time (2%) {:7.0} ms   {:7.0} ms",
+            d.settling_time_s * 1e3,
+            c.settling_time_s * 1e3
+        )?;
+        write!(
+            f,
+            "  final value        {:7.4}      {:7.4}",
+            d.final_value, c.final_value
+        )
+    }
+}
+
+pub struct Soak {
+    pub sim_seconds: f64,
+    pub wall: Duration,
+    pub k: f64,
+    pub report: LoopReport,
+    pub node: SimOdriveStats,
+}
+
+/// A sinusoidal tracking run of `sim_seconds` simulated seconds in about `sim_seconds / k` wall seconds, over a
+/// bus with 2 ms of jitter and 1 % frame loss, counting deadline misses.
+pub fn soak(sim_seconds: f64, k: f64) -> Soak {
+    let node = SimOdriveConfig {
+        jitter: Duration::from_millis(2),
+        drop_probability: 0.01,
+        ..Default::default()
+    };
+    let mut rig = Rig::new(k, node);
+    let cfg = rig.loop_config(sim_seconds);
+    let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+    let mut setpoint = |t: Duration| [(std::f64::consts::TAU * 0.5 * k * t.as_secs_f64()).sin()];
+    let started = Instant::now();
+    let (report, ..) = run_loop(
+        &cfg,
+        &mut rig.sensor,
+        &mut rig.motor,
+        &mut controller,
+        &mut guard,
+        &mut setpoint,
+        &StopFlag::new(),
+    );
+    Soak {
+        sim_seconds,
+        wall: started.elapsed(),
+        k,
+        report,
+        node: rig.node.stats(),
+    }
+}
+
+impl fmt::Display for Soak {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let r = &self.report;
+        writeln!(
+            f,
+            "soak: {:.0} s simulated in {:.1} s wall (x{}), {} cycles at {:.0} Hz",
+            self.sim_seconds,
+            self.wall.as_secs_f64(),
+            self.k,
+            r.summary.cycles,
+            r.achieved_hz
+        )?;
+        writeln!(
+            f,
+            "  deadline misses : {} ({:.3} % of cycles)   e-stop: {:?}",
+            r.deadline_misses,
+            100.0 * r.deadline_misses as f64 / r.summary.cycles.max(1) as f64,
+            r.estop_reason
+        )?;
+        write!(
+            f,
+            "  drive           : {} estimates, {} heartbeats, {} frames dropped",
+            self.node.estimates_sent, self.node.heartbeats_sent, self.node.frames_dropped
+        )
+    }
+}
+
+pub struct EstopRun {
+    pub reason: Option<EstopReason>,
+    /// From the injection to the Estop frame reaching the drive; `None` if the loop never e-stopped.
+    pub latency: Option<Duration>,
+    pub report: LoopReport,
+}
+
+/// Runs the loop holding 1 rad, calls `inject` on the drive after `inject_at`, and measures how long the loop
+/// takes to get an Estop frame to the drive.
+fn estop_after(inject_at: Duration, inject: impl Fn(&SimOdrive) + Sync) -> EstopRun {
+    let mut rig = Rig::new(1.0, SimOdriveConfig::default());
+    let cfg = rig.loop_config(3.0);
+    let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+    let Rig {
+        node,
+        sensor,
+        motor,
+        ..
+    } = &mut rig;
+    let (report, injected_at) = thread::scope(|s| {
+        let injector = s.spawn(|| {
+            thread::sleep(inject_at);
+            let at = Instant::now();
+            inject(node);
+            at
+        });
+        let (report, ..) = run_loop(
+            &cfg,
+            sensor,
+            motor,
+            &mut controller,
+            &mut guard,
+            &mut |_| [1.0],
+            &StopFlag::new(),
+        );
+        // Let an injection that lands after a quiet loop still be timestamped, then join.
+        (report, injector.join().expect("injector"))
+    });
+    // The loop returns as it sends the Estop frame; give the drive thread a moment to receive it.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while node.estop_received_at().is_none()
+        && report.estop_reason.is_some()
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_micros(100));
+    }
+    EstopRun {
+        reason: report.estop_reason,
+        latency: node
+            .estop_received_at()
+            .map(|at| at.saturating_duration_since(injected_at)),
+        report,
+    }
+}
+
+/// Heartbeats stop while encoder estimates keep flowing.
+pub fn heartbeat_loss() -> EstopRun {
+    estop_after(Duration::from_millis(530), |node| {
+        node.mute_heartbeats(true)
+    })
+}
+
+/// The drive raises an axis error (ESTOP_REQUESTED bit) and idles; its next heartbeat reports it.
+pub fn axis_error() -> EstopRun {
+    estop_after(Duration::from_millis(530), |node| {
+        node.inject_axis_error(ESTOP_REQUESTED)
+    })
+}
+
+impl fmt::Display for EstopRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.reason, self.latency) {
+            (Some(reason), Some(latency)) => write!(
+                f,
+                "e-stop {reason:?} at cycle {}; injection to Estop frame at the drive: {:.1} ms",
+                self.report.estop_cycle.unwrap_or_default(),
+                latency.as_secs_f64() * 1e3
+            ),
+            _ => write!(f, "NO E-STOP (final state {:?})", self.report.final_safety),
+        }
+    }
+}

@@ -7,6 +7,9 @@ use std::time::Duration;
 use super::{Frame, FrameBus};
 use crate::traits::IoError;
 
+/// Frames a node buffers before dropping its oldest, like a kernel socket buffer, so an endpoint that never reads cannot grow without bound.
+const QUEUE_LIMIT: usize = 1024;
+
 type Queues = (Mutex<Vec<VecDeque<Frame>>>, Condvar);
 
 /// One participant on a [`MemHub`]; like a CAN node it never receives its own frames.
@@ -42,6 +45,9 @@ impl FrameBus for MemBus {
         let mut queues = self.hub.0.lock().map_err(|_| POISONED)?;
         for (i, q) in queues.iter_mut().enumerate() {
             if i != self.me {
+                if q.len() == QUEUE_LIMIT {
+                    q.pop_front();
+                }
                 q.push_back(*frame);
             }
         }

@@ -9,7 +9,7 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 92 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 105 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
 cargo run --release --example jitter_soak -- --seconds 60 --jsonl run.jsonl   # --jsonl works on all three runners
@@ -63,6 +63,8 @@ The loop is unchanged: `CanSensor` implements `SensorInput` and `CanMotor` imple
 
 - **Wire format** `can.joint_frame/1`: one classic frame per joint per direction, 11-bit id = layout major (3 bits) | kind (command, feedback, e-stop) | joint (6 bits, up to 64). Command and feedback carry position, velocity and torque as little-endian `i16` counts (1 mrad, 10 mrad/s, 1 mN·m) plus a mode or status byte. All scaling lives in `can/generic.rs`; readers reject any other layout major. The full byte table is in that file's docs.
 - **Vendor codecs** implement `JointCodec` (command, e-stop and decode); nothing else changes. `can/odrive.rs` is the first: ODrive CANSimple (Set_Input_Torque, Set_Input_Vel, Set_Input_Pos, Get_Encoder_Estimates, Heartbeat, Estop), with radians converted to turns. A heartbeat with a non-zero `Axis_Error`, or an axis that is not in closed-loop control, becomes a drive fault, so the loop e-stops with `SensorError`. Bring-up is in [ODRIVE.md](ODRIVE.md); try it with `control_loop_demo --can can0 --odrive 0,1,2 --odrive-arm --max-torque 0.2`.
+- **Heartbeat health.** `CanSensor::with_health_timeout` also requires a healthy heartbeat from every joint within the timeout; the ODrive demo uses 350 ms (3.5 default heartbeat periods). Without it a drive whose heartbeat producer dies while encoder estimates keep flowing would go unnoticed.
+- **Simulated drive.** `can/sim_odrive.rs` is an ODrive node on the in-memory bus: a thread around the sim plant that decodes the host's CANSimple frames and emits encoder estimates (10 ms) and heartbeats (100 ms) with optional jitter, dropped frames and an injectable axis error. It powers up idle, applies torque only in closed loop with torque control, idles on any error, and latches an e-stop until Clear_Errors. `can/scenarios.rs` runs the real loop through the real codec against it; `control_loop_demo --sim-odrive step|soak|heartbeat|axis-error` prints the numbers (`--sim-seconds` and `--k` set the soak length and time compression, default 3600 s and x4). Compression scales the loop rate and node periods by k, inertia by 1/k², damping and the derivative gain by 1/k; it is wall-clock based, so a busy host shows up as deadline misses.
 - **Feedback timeout.** `CanSensor::read` waits at most its `timeout` (the demo uses a quarter period) for every joint to report. If one is silent it returns the previous sample unchanged, so the watchdog's sensor timeout trips `StaleSensor`; before any feedback it returns an error (`SensorError`). A drive fault flag is also a read error.
 - **E-stop.** `CanMotor::emergency_stop` sends one e-stop frame per joint; further calls do nothing, and `write` refuses until `rearm()`. Drives must latch the e-stop and treat repeats as no-ops.
 - **Hot path.** Frames are `Copy` arrays, `SocketBus` uses nonblocking `write` and `ppoll`/`read` on stack buffers, and a read absorbs at most 4 frames per joint. Opening the socket allocates, so it happens before the loop.
@@ -115,7 +117,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-92 tests (plus 1 ignored vcan test), all passing locally and in CI:
+105 tests (plus 1 ignored vcan test), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -125,8 +127,10 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/boundaries.rs` | 4 | Exact `>` vs `>=` boundaries. A manual mutation check on a scratch copy showed two comparison flips going undetected; these tests kill them. |
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
 | `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 17 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
-| `src/can/odrive.rs` | 13 | ODrive golden frames: Set_Axis_State and Set_Input_Vel bytes from the ODrive docs, Set_Input_Torque, Set_Input_Pos, Estop and Set_Controller_Mode from the documented field tables, the docs' candump heartbeats, error-bit heartbeats, non-finite estimates, ignored foreign frames, node-id validation. |
+| `src/can/odrive.rs` | 16 | ODrive golden frames: Set_Axis_State and Set_Input_Vel bytes from the ODrive docs, Set_Input_Torque, Set_Input_Pos, Estop and Set_Controller_Mode from the documented field tables, the docs' candump heartbeats, error-bit heartbeats, non-finite estimates, ignored foreign frames, node-id validation, Clear_Errors and arm frames, and the drive-side decode and encode used by the simulator. |
+| `src/step.rs` | 2 | Rise, overshoot and settling metrics of a known trace, and no rise time for a response that never rises. |
 | `tests/can_bus.rs` | 10 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint, and an ODrive axis error in a heartbeat tripping the same e-stop. |
+| `tests/sim_odrive.rs` | 8 | The simulated drive (idle until armed, axis error and Clear_Errors, latched Estop, rates and drops), then the loop through the ODrive codec: step response against the direct-sim path, a compressed soak with jitter and lost frames, heartbeat-loss e-stop with latency, axis-error e-stop with latency. |
 | `tests/can_vcan.rs` | 1 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
 | doctest | 1 | The quickstart in the crate docs. |
 
@@ -268,7 +272,7 @@ It builds release, runs fmt, clippy, all tests, the demos, the soak and the benc
 
 ## Status and next steps
 
-Skeleton and simulation, plus a SocketCAN driver that has not met a real drive. Not done: a vendor codec, EtherCAT and serial drivers, transport to the layers above (e.g. Zenoh or shared memory), PREEMPT_RT tuning and `cyclictest` validation, and removing the `Mutex` from the sim path.
+Skeleton and simulation, a SocketCAN driver and an ODrive codec that have not met a real drive (they are exercised against a simulated one). Not done: EtherCAT and serial drivers, transport to the layers above (e.g. Zenoh or shared memory), PREEMPT_RT tuning and `cyclictest` validation, and removing the `Mutex` from the sim path.
 
 ## License
 
