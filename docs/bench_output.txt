@@ -1,0 +1,7 @@
+hot-path micro-benchmarks (3 joints unless noted)
+
+PdController::step                         median      1.5 ns/iter   (min 1.4, max 1.5)
+Watchdog::filter (alternating clamp)       median      9.9 ns/iter   (min 9.9, max 10.4)
+Watchdog::check_sensor + record_cycle      median      1.3 ns/iter   (min 1.2, max 1.5)
+LoopStats::record (pre-sized Vecs)         median     10.8 ns/iter   (min 9.5, max 11.4)
+one full cycle: read+PD+filter+write (sim) median    162.1 ns/iter   (min 158.2, max 181.2)
