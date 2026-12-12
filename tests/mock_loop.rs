@@ -557,3 +557,41 @@ fn acquisition_latency_counts_against_sensor_freshness() {
         );
     }
 }
+
+/// Controller whose work takes longer than the loop period.
+struct SlowController(Duration);
+
+impl Controller<1> for SlowController {
+    fn step(&mut self, _m: &[f64; 1], _v: &[f64; 1], _t: &[f64; 1], _dt: f64) -> [f64; 1] {
+        std::thread::sleep(self.0);
+        [0.5]
+    }
+}
+
+#[test]
+fn a_controller_slower_than_the_period_trips_the_deadline_miss_estop() {
+    // 8 ms of work in a 5 ms period: every cycle overruns, so the sixth consecutive miss
+    // (more than the default limit of 5) latches an e-stop; the next cycle acts on it.
+    let (mut s, mut m) = (ScriptSensor::healthy(), RecordingMotor::default());
+    let mut c = SlowController(Duration::from_millis(8));
+    let mut wd = Watchdog::<1>::new(SafetyConfig::default());
+    let mut sp = |_t: Duration| [1.0];
+    let (r, ..) = run_loop(
+        &cfg(300),
+        &mut s,
+        &mut m,
+        &mut c,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
+    assert_eq!(r.estop_reason, Some(EstopReason::DeadlineMisses));
+    assert_eq!(r.estop_cycle, Some(6));
+    assert_eq!(
+        m.writes.len(),
+        6,
+        "cycles 0..=5 actuated, nothing after the e-stop"
+    );
+    assert_eq!(m.estops, 1);
+    assert!(r.deadline_misses >= 6);
+}
