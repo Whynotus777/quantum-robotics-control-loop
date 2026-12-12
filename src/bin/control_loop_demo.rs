@@ -2,15 +2,67 @@
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
 //!                          [--freeze-sensor-at 2.0] [--rt] [--jsonl PATH]
+//!                          [--can IFACE]   (real CAN path; needs --features socketcan and a drive, e.g. examples/can_sim_drive)
 
 use std::time::Duration;
 
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::{
-    run_loop, telemetry, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog,
+    run_loop, telemetry, LoopConfig, LoopReport, PdController, SafetyConfig, SetpointSource,
+    StopFlag, Watchdog,
 };
 
 const JOINTS: usize = 3;
+
+type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
+
+/// The same loop over SocketCAN: feedback must arrive within a quarter period, or the watchdog e-stops.
+#[cfg(feature = "socketcan")]
+fn run_can(
+    ifname: &str,
+    cfg: &LoopConfig,
+    controller: &mut PdController<JOINTS>,
+    watchdog: &mut Watchdog<JOINTS>,
+    setpoints: &mut impl SetpointSource<JOINTS>,
+) -> Run {
+    use quantum_control_core::can::socket::{RxFilter, SocketBus};
+    use quantum_control_core::can::{CanMotor, CanSensor, GenericV1};
+
+    let open = |filters: &[RxFilter]| {
+        SocketBus::open(ifname, filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"))
+    };
+    // Feedback frames (layout 1, kind 1) in; the motor socket only transmits.
+    let mut sensor = CanSensor::<_, _, JOINTS>::new(
+        open(&[RxFilter {
+            id: 0x140,
+            mask: 0x7C0,
+        }]),
+        GenericV1,
+        cfg.period() / 4,
+    );
+    let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), GenericV1);
+    run_loop(
+        cfg,
+        &mut sensor,
+        &mut motor,
+        controller,
+        watchdog,
+        setpoints,
+        &StopFlag::new(),
+    )
+}
+
+#[cfg(not(feature = "socketcan"))]
+fn run_can(
+    _: &str,
+    _: &LoopConfig,
+    _: &mut PdController<JOINTS>,
+    _: &mut Watchdog<JOINTS>,
+    _: &mut impl SetpointSource<JOINTS>,
+) -> Run {
+    eprintln!("--can needs a build with --features socketcan");
+    std::process::exit(2)
+}
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -33,6 +85,7 @@ fn main() {
         arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
     let want_telemetry = args.iter().any(|a| a == "--telemetry");
     let jsonl = arg(&args, "--jsonl");
+    let can_if = arg(&args, "--can");
     let want_rt = args.iter().any(|a| a == "--rt");
 
     if want_rt {
@@ -78,15 +131,24 @@ fn main() {
     };
 
     println!("quantum-control-core demo: {hz} Hz for {seconds} s, {JOINTS} joints, spin tail {spin_us} us");
-    let (report, last_cmd, last_pos) = run_loop(
-        &cfg,
-        &mut sensor,
-        &mut motor,
-        &mut controller,
-        &mut watchdog,
-        &mut setpoints,
-        &StopFlag::new(),
-    );
+    let (report, last_cmd, last_pos) = match can_if {
+        Some(ifname) => run_can(
+            &ifname,
+            &cfg,
+            &mut controller,
+            &mut watchdog,
+            &mut setpoints,
+        ),
+        None => run_loop(
+            &cfg,
+            &mut sensor,
+            &mut motor,
+            &mut controller,
+            &mut watchdog,
+            &mut setpoints,
+            &StopFlag::new(),
+        ),
+    };
 
     println!(
         "elapsed           : {:.3} s   achieved rate: {:.2} Hz (period {:.0} us)",

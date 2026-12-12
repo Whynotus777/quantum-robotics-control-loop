@@ -1,0 +1,219 @@
+//! Drives the CAN sensor, motor and the real loop over the in-memory bus to prove feedback decoding, read timeouts, the stale-sensor e-stop and idempotent e-stop frames without hardware.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use quantum_control_core::can::generic::{DriveMsg, GenericV1};
+use quantum_control_core::can::mem::{MemBus, MemHub};
+use quantum_control_core::can::{CanMotor, CanSensor, FrameBus, JointFeedback};
+use quantum_control_core::safety::EstopReason;
+use quantum_control_core::traits::{MotorOutput, SensorInput};
+use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
+
+const N: usize = 3;
+const POSITIONS: [f64; N] = [0.5, -0.25, 1.0];
+
+fn feedback(joint: usize, fault: bool) -> quantum_control_core::can::Frame {
+    let fb = JointFeedback {
+        position_rad: POSITIONS[joint],
+        velocity_rad_s: 0.1 * joint as f64,
+        torque_nm: 0.0,
+        fault,
+    };
+    GenericV1.encode_feedback(joint, &fb)
+}
+
+fn send_all(drive: &mut MemBus, skip: Option<usize>) {
+    for j in (0..N).filter(|&j| Some(j) != skip) {
+        drive.send(&feedback(j, false)).unwrap();
+    }
+}
+
+fn rig() -> (
+    CanSensor<MemBus, GenericV1, N>,
+    CanMotor<MemBus, GenericV1, N>,
+    MemBus,
+    MemHub,
+) {
+    let hub = MemHub::new();
+    let sensor = CanSensor::new(hub.endpoint(), GenericV1, Duration::from_millis(5));
+    let motor = CanMotor::new(hub.endpoint(), GenericV1);
+    let drive = hub.endpoint();
+    (sensor, motor, drive, hub)
+}
+
+fn drain(drive: &mut MemBus) -> Vec<DriveMsg> {
+    std::iter::from_fn(|| drive.recv(Duration::ZERO).unwrap())
+        .filter_map(|f| GenericV1.decode_host(&f))
+        .collect()
+}
+
+#[test]
+fn a_full_set_of_feedback_frames_becomes_one_fresh_sample() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    send_all(&mut drive, None);
+    let s = sensor.read().unwrap();
+    assert_eq!(s.sequence, 1);
+    for (got, want) in s.values.iter().zip(POSITIONS) {
+        assert!((got - want).abs() < 1e-3);
+    }
+    assert!((s.velocities[2] - 0.2).abs() < 1e-2);
+}
+
+#[test]
+fn a_missing_joint_keeps_the_previous_sample_stale_and_never_blocks_past_the_timeout() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    send_all(&mut drive, None);
+    let first = sensor.read().unwrap();
+    send_all(&mut drive, Some(1));
+    let t = std::time::Instant::now();
+    let stale = sensor.read().unwrap();
+    assert!(t.elapsed() < Duration::from_millis(100));
+    assert_eq!(
+        (stale.sequence, stale.captured_at),
+        (first.sequence, first.captured_at)
+    );
+    drive.send(&feedback(1, false)).unwrap();
+    assert_eq!(
+        sensor.read().unwrap().sequence,
+        2,
+        "the late joint completes the set"
+    );
+}
+
+#[test]
+fn no_feedback_yet_is_an_error_not_a_sample() {
+    let (mut sensor, ..) = rig();
+    assert_eq!(sensor.read().unwrap_err().kind, "no CAN feedback yet");
+}
+
+#[test]
+fn a_drive_fault_is_a_read_error() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    drive.send(&feedback(0, true)).unwrap();
+    assert_eq!(sensor.read().unwrap_err().kind, "drive fault");
+}
+
+#[test]
+fn foreign_and_out_of_range_frames_are_ignored() {
+    let (mut sensor, mut motor, mut drive, _hub) = rig();
+    motor.write(&[0.0; N]).unwrap(); // command frames reach the sensor's queue too
+    drive
+        .send(&GenericV1.encode_feedback(N, &JointFeedback::default()))
+        .unwrap();
+    send_all(&mut drive, None);
+    assert_eq!(sensor.read().unwrap().sequence, 1);
+}
+
+#[test]
+fn write_sends_one_torque_frame_per_joint() {
+    let (_sensor, mut motor, mut drive, _hub) = rig();
+    motor.write(&[1.0, -2.0, 0.5]).unwrap();
+    let torques: Vec<_> = drain(&mut drive)
+        .into_iter()
+        .map(|m| match m {
+            DriveMsg::Command(j, c) => (j, c.torque_nm),
+            DriveMsg::Estop(_) => panic!("unexpected e-stop"),
+        })
+        .collect();
+    assert_eq!(torques, [(0, 1.0), (1, -2.0), (2, 0.5)]);
+}
+
+#[test]
+fn emergency_stop_is_idempotent_and_blocks_further_writes_until_rearmed() {
+    let (_sensor, mut motor, mut drive, _hub) = rig();
+    for _ in 0..3 {
+        motor.emergency_stop().unwrap();
+    }
+    assert_eq!(
+        drain(&mut drive),
+        [DriveMsg::Estop(0), DriveMsg::Estop(1), DriveMsg::Estop(2)]
+    );
+    assert_eq!(motor.write(&[0.0; N]).unwrap_err().kind, "e-stopped");
+    assert!(drain(&mut drive).is_empty());
+    motor.rearm();
+    motor.write(&[0.0; N]).unwrap();
+    assert_eq!(drain(&mut drive).len(), N);
+}
+
+/// A drive that answers every `period` until `alive` is cleared (a pulled cable).
+fn spawn_drive(mut bus: MemBus, alive: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while alive.load(Ordering::SeqCst) {
+            send_all(&mut bus, None);
+            thread::sleep(Duration::from_millis(1));
+        }
+    })
+}
+
+fn lenient_watchdog() -> Watchdog<N> {
+    // Late cycles on a busy host must not e-stop; only the 50 ms sensor timeout is under test.
+    Watchdog::new(SafetyConfig {
+        sensor_timeout: Duration::from_millis(50),
+        max_consecutive_overruns: 1_000_000,
+        ..Default::default()
+    })
+}
+
+fn run(
+    duration_ms: u64,
+    sensor: &mut CanSensor<MemBus, GenericV1, N>,
+    motor: &mut CanMotor<MemBus, GenericV1, N>,
+) -> (quantum_control_core::LoopReport, Option<[f64; N]>) {
+    let cfg = LoopConfig {
+        hz: 200.0,
+        duration: Duration::from_millis(duration_ms),
+        ..Default::default()
+    };
+    let (report, _, measured) = run_loop(
+        &cfg,
+        sensor,
+        motor,
+        &mut PdController::<N>::uniform(4.0, 0.4),
+        &mut lenient_watchdog(),
+        &mut |_| POSITIONS,
+        &StopFlag::new(),
+    );
+    (report, measured)
+}
+
+#[test]
+fn the_loop_runs_clean_while_feedback_keeps_arriving() {
+    let (mut sensor, mut motor, drive, _hub) = rig();
+    let alive = Arc::new(AtomicBool::new(true));
+    let feeder = spawn_drive(drive, alive.clone());
+    let (report, measured) = run(400, &mut sensor, &mut motor);
+    alive.store(false, Ordering::SeqCst);
+    feeder.join().unwrap();
+    assert_eq!(report.estop_reason, None);
+    assert!((measured.unwrap()[0] - POSITIONS[0]).abs() < 1e-3);
+}
+
+#[test]
+fn feedback_that_stops_trips_the_stale_sensor_estop_and_sends_the_estop_frames_once() {
+    let (mut sensor, mut motor, mut drive, hub) = rig();
+    let alive = Arc::new(AtomicBool::new(true));
+    let feeder = spawn_drive(hub.endpoint(), alive.clone());
+    let cut = thread::spawn({
+        let alive = alive.clone();
+        move || {
+            thread::sleep(Duration::from_millis(200));
+            alive.store(false, Ordering::SeqCst);
+        }
+    });
+    let (report, _) = run(800, &mut sensor, &mut motor);
+    feeder.join().unwrap();
+    cut.join().unwrap();
+    assert_eq!(report.estop_reason, Some(EstopReason::StaleSensor));
+    assert!(
+        report.estop_cycle.unwrap() >= 20,
+        "the loop ran healthy before the cable was cut"
+    );
+    let estops = drain(&mut drive)
+        .into_iter()
+        .filter(|m| matches!(m, DriveMsg::Estop(_)))
+        .count();
+    assert_eq!(estops, N);
+}

@@ -5,7 +5,12 @@ edition = "2021"
 description = "Quantum Robotics fixed-rate robot control-loop core (skeleton, simulated I/O)"
 license = "LicenseRef-Proprietary"
 
+[features]
+# Linux SocketCAN bus driver (src/can/socket.rs); off by default so the default build and CI stay portable.
+socketcan = ["dep:libc"]
+
 [dependencies]
+libc = { version = "0.2", optional = true }
 # Only used by the optional non-real-time telemetry side task (--telemetry).
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
@@ -16,6 +21,10 @@ codegen-units = 1
 [dev-dependencies]
 serde_json = "1"
 proptest = { version = "1.6", default-features = false, features = ["std"] }
+
+[[example]]
+name = "can_sim_drive"
+required-features = ["socketcan"]
 
 [[bench]]
 name = "hot_path"

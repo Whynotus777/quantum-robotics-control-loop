@@ -38,6 +38,11 @@ jobs:
       - name: cargo test
         run: cargo test --all-targets -- --test-threads=1
 
+      - name: socketcan feature (lint and build; the vcan test needs root and is skipped)
+        run: |
+          cargo clippy --all-targets --features socketcan -- -D warnings
+          cargo test --features socketcan --test can_vcan -- --test-threads=1
+
       - name: cargo test (doc tests)
         run: cargo test --doc
 

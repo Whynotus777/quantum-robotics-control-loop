@@ -109,6 +109,7 @@ dependencies = [
 name = "quantum-control-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "proptest",
  "serde_json",
  "tokio",

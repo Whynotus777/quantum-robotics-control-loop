@@ -9,12 +9,13 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 62 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 76 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
 cargo run --release --example jitter_soak -- --seconds 60 --jsonl run.jsonl   # --jsonl works on all three runners
 cargo bench                                        # per-cycle micro-benchmarks
 scripts/run_5090.sh                                # everything above, with a summary
+scripts/run_vcan.sh                                # SocketCAN driver over a virtual CAN bus (needs root; skips otherwise)
 ```
 
 Requires stable Rust (developed on 1.85; CI uses current stable).
@@ -41,6 +42,7 @@ The default rate is **500 Hz** (`LoopConfig::default()`, demo `--hz`); it is con
 | `safety` | `Watchdog`, `SafetyConfig`, `EstopReason`. |
 | `loop_rt` | `run_loop`, `LoopConfig`, `StopFlag`, `LoopReport`. |
 | `stats` | Jitter / execution-time percentiles, overruns, late starts. |
+| `can` | CAN joint I/O: `CanSensor`/`CanMotor` over a `FrameBus` and a `JointCodec`; `generic` is the vendor-neutral frame layout, `mem` the in-memory bus, `socket` (feature `socketcan`) the Linux driver. |
 | `sim` | Damped-mass joints, simulated sensor, fault and disturbance injection. |
 | `telemetry` | Optional tokio consumer fed by `try_send`; samples are dropped, never awaited. |
 
@@ -48,6 +50,33 @@ The default rate is **500 Hz** (`LoopConfig::default()`, demo `--hz`); it is con
 - **Compile-time ownership.** `run_loop` takes the sensor, motor, controller and watchdog as exclusive `&mut` borrows with static dispatch.
 - **A dedicated thread, not an async runtime**, for predictable wake-ups; tokio is used only for the non-real-time telemetry side task.
 - The simulated sensor and motor share the plant through an `Arc<Mutex<..>>`; a real driver would not.
+
+## Hardware path: CAN
+
+```text
+run_loop --> CanSensor / CanMotor --> JointCodec (GenericV1 | vendor module) --> FrameBus (SocketBus | MemBus)
+                                                                                      |
+                                                                                 can0 / vcan0 --> drives
+```
+
+The loop is unchanged: `CanSensor` implements `SensorInput` and `CanMotor` implements `MotorOutput`. Build with `--features socketcan` (Linux only; the default build and CI stay portable).
+
+- **Wire format** `qr.can.joint_frame/1`: one classic frame per joint per direction, 11-bit id = layout major (3 bits) | kind (command, feedback, e-stop) | joint (6 bits, up to 64). Command and feedback carry position, velocity and torque as little-endian `i16` counts (1 mrad, 10 mrad/s, 1 mN·m) plus a mode or status byte. All scaling lives in `can/generic.rs`; readers reject any other layout major. The full byte table is in that file's docs.
+- **New drive protocol** (CubeMars, ODrive, ...): add a module implementing `JointCodec` (command, e-stop and feedback frames). Nothing else changes.
+- **Feedback timeout.** `CanSensor::read` waits at most its `timeout` (the demo uses a quarter period) for every joint to report. If one is silent it returns the previous sample unchanged, so the watchdog's sensor timeout trips `StaleSensor`; before any feedback it returns an error (`SensorError`). A drive fault flag is also a read error.
+- **E-stop.** `CanMotor::emergency_stop` sends one e-stop frame per joint; further calls do nothing, and `write` refuses until `rearm()`. Drives must latch the e-stop and treat repeats as no-ops.
+- **Hot path.** Frames are `Copy` arrays, `SocketBus` uses nonblocking `write` and `ppoll`/`read` on stack buffers, and a read absorbs at most 4 frames per joint. Opening the socket allocates, so it happens before the loop.
+
+### Hardware bring-up
+
+1. Wire the drives, set each drive's CAN id from its joint number (`0x100 | kind << 6 | joint`, see the table above) and its bitrate.
+2. Bring the interface up: `sudo ip link set can0 up type can bitrate 1000000` (add `txqueuelen 1000`).
+3. Check traffic with `candump can0` (from `can-utils`); every joint should send feedback on `0x140 | joint`.
+4. Dry run with torque limits low: lower `SafetyConfig::max_command` and `max_delta_per_cycle`, keep the joint free to move, and keep the power cut within reach.
+5. Run `control_loop_demo --can can0 --hz 500`; confirm `safety : Running` and a low overrun count, then pull a CAN cable and confirm `Estopped (StaleSensor ...)`.
+6. Run with a real-time setup (`--rt`, isolated CPUs) and watch the `--jsonl` reports and alerts before raising limits.
+
+No real drive has been connected yet: the CAN path has been tested over an in-memory bus, and over `vcan0` only where the kernel provides it (`scripts/run_vcan.sh`).
 
 ## Plug in your own controller
 
@@ -84,7 +113,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-62 tests, all passing locally and in CI:
+76 tests (plus 1 ignored vcan test), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -93,7 +122,9 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/properties.rs` | 12 | `proptest` properties: limits always hold, latching, stale threshold, deadline-miss reference model, reset, PD formula, stats ordering. |
 | `tests/boundaries.rs` | 4 | Exact `>` vs `>=` boundaries. A manual mutation check on a scratch copy showed two comparison flips going undetected; these tests kill them. |
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
-| `src/report.rs`, `src/alerts.rs` | 10 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, and one test per alert rule. |
+| `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 15 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
+| `tests/can_bus.rs` | 9 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint. |
+| `tests/can_vcan.rs` | 1 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
 | doctest | 1 | The quickstart in the crate docs. |
 
 **Arm scenarios** (plant J = 0.02, b = 0.05, PD kp = 4, kd = 0.4 at 500 Hz: simulation assumptions). Expectations are analytic, not tuned:
@@ -234,7 +265,7 @@ It builds release, runs fmt, clippy, all tests, the demos, the soak and the benc
 
 ## Status and next steps
 
-Skeleton and simulation only. Not done: hardware drivers (CAN, EtherCAT, serial), transport to the layers above (e.g. Zenoh or shared memory), PREEMPT_RT tuning and `cyclictest` validation, and removing the `Mutex` from the sim path.
+Skeleton and simulation, plus a SocketCAN driver that has not met a real drive. Not done: a vendor codec, EtherCAT and serial drivers, transport to the layers above (e.g. Zenoh or shared memory), PREEMPT_RT tuning and `cyclictest` validation, and removing the `Mutex` from the sim path.
 
 ## License
 

@@ -15,7 +15,7 @@
 //!  Command gateway (ownership, heartbeat, e-stop requests)      event driven
 //!            |  setpoints: joint targets, force/torque targets
 //!  THIS CRATE: fixed-rate loop  Sensor -> PD -> watchdog -> Motor
-//!            |  MotorOutput trait  (CAN / EtherCAT / serial drivers later)
+//!            |  MotorOutput trait  (SocketCAN in `can`; EtherCAT / serial later)
 //!  Motor controllers / servos                                   drive firmware
 //! ```
 //!
@@ -46,6 +46,7 @@
 //! Everything here is `std`-only apart from the optional tokio telemetry task.
 
 pub mod alerts;
+pub mod can;
 pub mod controller;
 pub mod loop_rt;
 pub mod report;
