@@ -15,3 +15,7 @@ codegen-units = 1
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "hot_path"
+harness = false
