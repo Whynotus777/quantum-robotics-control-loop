@@ -1,8 +1,6 @@
-//! Deterministic loop-level tests using scripted mock I/O.
+//! Deterministic loop tests on scripted I/O with exact assertions on e-stop counts and writes, catching logic regressions that timing-based tests cannot.
 //!
-//! These check the loop's *logic* (when it e-stops, how many times it calls
-//! `emergency_stop`, what it writes) with exact assertions on counts, and only
-//! loose bounds on anything that depends on wall-clock timing.
+//! Only timing-independent quantities are asserted exactly; wall-clock-dependent ones use loose bounds.
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +14,8 @@ struct ScriptSensor {
     reads: u64,
     freeze_after: Option<u64>,
     fail_always: bool,
+    /// Read indices during which the sensor repeats its last sample (no new data).
+    stall: Option<std::ops::Range<u64>>,
     frozen: Option<Sample<1>>,
 }
 
@@ -25,6 +25,7 @@ impl ScriptSensor {
             reads: 0,
             freeze_after: None,
             fail_always: false,
+            stall: None,
             frozen: None,
         }
     }
@@ -53,6 +54,12 @@ impl SensorInput<1> for ScriptSensor {
             if self.reads >= n {
                 self.reads += 1;
                 return Ok(s); // same sequence number, old timestamp
+            }
+        }
+        if let (Some(range), Some(s)) = (&self.stall, self.frozen) {
+            if range.contains(&self.reads) {
+                self.reads += 1;
+                return Ok(s);
             }
         }
         self.reads += 1;
@@ -464,4 +471,33 @@ fn pd_controller_in_the_loop_pushes_toward_the_target() {
         "{:?}",
         &m.writes[..3]
     );
+}
+
+#[test]
+fn a_sensor_stall_shorter_than_the_timeout_is_tolerated_and_a_longer_one_is_not() {
+    // At 200 Hz, 3 stalled reads leave the data ~15 ms old; 8 leave it ~40 ms old.
+    let safety = SafetyConfig {
+        sensor_timeout: Duration::from_millis(30),
+        ..Default::default()
+    };
+    for (stall, expect_estop) in [(3u64, false), (8, true)] {
+        let mut s = ScriptSensor::healthy();
+        s.stall = Some(10..10 + stall);
+        let (mut m, mut c) = (
+            RecordingMotor::default(),
+            ConstController {
+                value: 0.5,
+                calls: 0,
+            },
+        );
+        let r = run(&cfg(300), &mut s, &mut m, &mut c, safety);
+        assert_eq!(
+            r.estop_reason.is_some(),
+            expect_estop,
+            "stall of {stall} reads"
+        );
+        if !expect_estop {
+            assert_eq!(m.writes.len(), 60, "loop kept actuating through the stall");
+        }
+    }
 }
