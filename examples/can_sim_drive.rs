@@ -1,4 +1,4 @@
-//! Simulated 3-joint CAN drive for a vcan or loopback bus that answers `qr.can.joint_frame/1` commands with feedback from the sim plant, so the real CAN path runs end to end with no hardware.
+//! Simulated 3-joint CAN drive for a vcan or loopback bus that answers `can.joint_frame/1` commands with feedback from the sim plant, so the real CAN path runs end to end with no hardware.
 //!
 //! ```text
 //! cargo run --release --features socketcan --example can_sim_drive -- --can vcan0 [--seconds 10]

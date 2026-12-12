@@ -61,7 +61,7 @@ run_loop --> CanSensor / CanMotor --> JointCodec (GenericV1 | vendor module) -->
 
 The loop is unchanged: `CanSensor` implements `SensorInput` and `CanMotor` implements `MotorOutput`. Build with `--features socketcan` (Linux only; the default build and CI stay portable).
 
-- **Wire format** `qr.can.joint_frame/1`: one classic frame per joint per direction, 11-bit id = layout major (3 bits) | kind (command, feedback, e-stop) | joint (6 bits, up to 64). Command and feedback carry position, velocity and torque as little-endian `i16` counts (1 mrad, 10 mrad/s, 1 mN·m) plus a mode or status byte. All scaling lives in `can/generic.rs`; readers reject any other layout major. The full byte table is in that file's docs.
+- **Wire format** `can.joint_frame/1`: one classic frame per joint per direction, 11-bit id = layout major (3 bits) | kind (command, feedback, e-stop) | joint (6 bits, up to 64). Command and feedback carry position, velocity and torque as little-endian `i16` counts (1 mrad, 10 mrad/s, 1 mN·m) plus a mode or status byte. All scaling lives in `can/generic.rs`; readers reject any other layout major. The full byte table is in that file's docs.
 - **New drive protocol** (CubeMars, ODrive, ...): add a module implementing `JointCodec` (command, e-stop and feedback frames). Nothing else changes.
 - **Feedback timeout.** `CanSensor::read` waits at most its `timeout` (the demo uses a quarter period) for every joint to report. If one is silent it returns the previous sample unchanged, so the watchdog's sensor timeout trips `StaleSensor`; before any feedback it returns an error (`SensorError`). A drive fault flag is also a read error.
 - **E-stop.** `CanMotor::emergency_stop` sends one e-stop frame per joint; further calls do nothing, and `write` refuses until `rearm()`. Drives must latch the e-stop and treat repeats as no-ops.
@@ -140,7 +140,7 @@ The loop tests use a config that never e-stops on late cycles, so they stay vali
 
 ## Reports and alerts
 
-`control_loop_demo`, `step_response` and `jitter_soak` take `--jsonl <path>` and append one fsync'd line of schema `qr.control.loop_report/1`: timestamp, event, git sha (`GIT_SHA` at build time), CPU, cores, 1-minute load average, achieved rate, jitter p50/p99/max, execution p99, deadline misses and e-stop reason. Stdout stays human-readable. After each run, `alerts::evaluate` warns on stderr (JSON lines) when jitter p99, execution p99 or the deadline-miss rate pass `AlertRules`; this is separate from the fatal consecutive-overrun e-stop. `TelemetrySample` fields carry units (`position_rad`, `command_nm`).
+`control_loop_demo`, `step_response` and `jitter_soak` take `--jsonl <path>` and append one fsync'd line of schema `control.loop_report/1`: timestamp, event, git sha (`GIT_SHA` at build time), CPU, cores, 1-minute load average, achieved rate, jitter p50/p99/max, execution p99, deadline misses and e-stop reason. Stdout stays human-readable. After each run, `alerts::evaluate` warns on stderr (JSON lines) when jitter p99, execution p99 or the deadline-miss rate pass `AlertRules`; this is separate from the fatal consecutive-overrun e-stop. `TelemetrySample` fields carry units (`position_rad`, `command_nm`).
 
 ## Results
 

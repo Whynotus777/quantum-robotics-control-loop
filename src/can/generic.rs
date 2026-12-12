@@ -1,4 +1,4 @@
-//! Vendor-neutral joint frame layout `qr.can.joint_frame/1` with all fixed-point SI scaling in one place, so every drive speaks the same documented, versioned wire format.
+//! Vendor-neutral joint frame layout `can.joint_frame/1` with all fixed-point SI scaling in one place, so every drive speaks the same documented, versioned wire format.
 //!
 //! One classic CAN frame per joint per direction. Multi-byte fields are little-endian `i16` counts.
 //!

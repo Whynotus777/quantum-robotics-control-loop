@@ -10,7 +10,7 @@ use crate::alerts::{self, AlertRules};
 use crate::loop_rt::LoopReport;
 
 /// Schema id of [`LoopReport::to_jsonl`]; readers must reject other majors.
-pub const SCHEMA: &str = "qr.control.loop_report/1";
+pub const SCHEMA: &str = "control.loop_report/1";
 
 /// The machine and load a run happened on.
 #[derive(Debug, Clone)]
@@ -71,7 +71,7 @@ fn json_str(s: &str) -> String {
 }
 
 impl LoopReport {
-    /// One `qr.control.loop_report/1` line (no trailing newline). `event` is `soak`, `demo` or `step_response`.
+    /// One `control.loop_report/1` line (no trailing newline). `event` is `soak`, `demo` or `step_response`.
     pub fn to_jsonl(&self, event: &str, host: &HostInfo) -> String {
         let s = &self.summary;
         format!(

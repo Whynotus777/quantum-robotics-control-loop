@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-shot build, test, demo and benchmark run that prints a summary, so a fresh RTX 5090 host can verify the CPU real-time loop in one command.
 # This loop is CPU-only; GPU policy work lives in qortex (see README). Usage: scripts/run_5090.sh   (env: JOBS=2 SOAK_SECS=10 OUT=docs)
-# Captures (*_output.txt, each headed by host, load and git sha) and loop_reports.jsonl (schema qr.control.loop_report/1) go to $OUT, default target/run_5090.
+# Captures (*_output.txt, each headed by host, load and git sha) and loop_reports.jsonl (schema control.loop_report/1) go to $OUT, default target/run_5090.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v cargo >/dev/null || { echo "cargo not found: install Rust from https://rustup.rs" >&2; exit 1; }
