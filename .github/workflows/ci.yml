@@ -18,7 +18,8 @@ jobs:
 
       - name: Secret scan
         uses: gitleaks/gitleaks-action@v2
-        env: { GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} }
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -41,7 +42,8 @@ jobs:
         run: cargo test --doc
 
       - name: Smoke-run the demo and example
-        env: { GIT_SHA: ${{ github.sha }} }
+        env:
+          GIT_SHA: ${{ github.sha }}
         run: |
           cargo run --release --example step_response -- --seconds 1 --jsonl "$RUNNER_TEMP/r.jsonl"
           cargo run --release --bin control_loop_demo -- --seconds 1 --jsonl "$RUNNER_TEMP/r.jsonl"
