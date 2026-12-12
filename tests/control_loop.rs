@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quantum_control_core::controller::{Controller, PdController};
-use quantum_control_core::safety::{EstopReason, SafetyAction, SafetyConfig, SafetyState, Watchdog};
+use quantum_control_core::safety::{
+    EstopReason, SafetyAction, SafetyConfig, SafetyState, Watchdog,
+};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use quantum_control_core::stats::LoopStats;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
@@ -19,7 +21,11 @@ fn pd_drives_toward_target() {
 
 #[test]
 fn watchdog_clamps_magnitude_and_slew() {
-    let cfg = SafetyConfig { max_command: 5.0, max_delta_per_cycle: 1.0, ..Default::default() };
+    let cfg = SafetyConfig {
+        max_command: 5.0,
+        max_delta_per_cycle: 1.0,
+        ..Default::default()
+    };
     let mut wd = Watchdog::<2>::new(cfg);
     let mut c = [100.0, -100.0];
     assert_eq!(wd.filter(&mut c), SafetyAction::Clamped);
@@ -39,22 +45,34 @@ fn watchdog_clamps_magnitude_and_slew() {
 fn watchdog_trips_on_nan() {
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut c = [f64::NAN];
-    assert_eq!(wd.filter(&mut c), SafetyAction::Estop(EstopReason::NonFiniteCommand));
+    assert_eq!(
+        wd.filter(&mut c),
+        SafetyAction::Estop(EstopReason::NonFiniteCommand)
+    );
     assert_eq!(c, [0.0]);
     assert_eq!(wd.state(), SafetyState::Estopped);
 }
 
 #[test]
 fn watchdog_trips_on_stale_sensor() {
-    let cfg = SafetyConfig { sensor_timeout: Duration::from_millis(10), ..Default::default() };
+    let cfg = SafetyConfig {
+        sensor_timeout: Duration::from_millis(10),
+        ..Default::default()
+    };
     let mut wd = Watchdog::<1>::new(cfg);
     assert_eq!(wd.check_sensor(Duration::from_millis(5)), SafetyAction::Ok);
-    assert_eq!(wd.check_sensor(Duration::from_millis(11)), SafetyAction::Estop(EstopReason::StaleSensor));
+    assert_eq!(
+        wd.check_sensor(Duration::from_millis(11)),
+        SafetyAction::Estop(EstopReason::StaleSensor)
+    );
 }
 
 #[test]
 fn watchdog_trips_after_consecutive_deadline_misses() {
-    let cfg = SafetyConfig { max_consecutive_overruns: 3, ..Default::default() };
+    let cfg = SafetyConfig {
+        max_consecutive_overruns: 3,
+        ..Default::default()
+    };
     let mut wd = Watchdog::<1>::new(cfg);
     for _ in 0..3 {
         wd.record_cycle(true);
@@ -89,7 +107,11 @@ fn stats_percentiles() {
     for i in 1..=100u64 {
         s.record(Duration::from_micros(i), Duration::from_micros(10), period);
     }
-    s.record(Duration::from_micros(2500), Duration::from_micros(10), period);
+    s.record(
+        Duration::from_micros(2500),
+        Duration::from_micros(10),
+        period,
+    );
     let sum = s.summary(0);
     assert_eq!(sum.cycles, 101);
     assert_eq!(sum.jitter_p50_us, 51.0);
@@ -120,14 +142,30 @@ fn loop_converges_to_setpoint_at_500hz() {
     let mut pd = PdController::<2>::uniform(4.0, 0.4);
     let mut wd = Watchdog::<2>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0, -0.5];
-    let cfg = LoopConfig { hz: 500.0, duration: Duration::from_secs(2), ..Default::default() };
-    let (report, _cmd, pos) = run_loop(&cfg, &mut sensor, &mut motor, &mut pd, &mut wd, &mut sp, &StopFlag::new());
+    let cfg = LoopConfig {
+        hz: 500.0,
+        duration: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let (report, _cmd, pos) = run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut pd,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
     assert_eq!(report.stats.cycles, 1000);
     assert_eq!(report.final_safety, SafetyState::Running);
     let p = pos.unwrap();
     assert!((p[0] - 1.0).abs() < 0.05, "joint 0 at {p:?}");
     assert!((p[1] + 0.5).abs() < 0.05, "joint 1 at {p:?}");
-    assert!(report.achieved_hz > 450.0 && report.achieved_hz < 550.0, "rate {}", report.achieved_hz);
+    assert!(
+        report.achieved_hz > 450.0 && report.achieved_hz < 550.0,
+        "rate {}",
+        report.achieved_hz
+    );
 }
 
 #[test]
@@ -139,8 +177,20 @@ fn loop_estops_when_sensor_freezes() {
     let mut pd = PdController::<1>::uniform(4.0, 0.4);
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
-    let cfg = LoopConfig { hz: 500.0, duration: Duration::from_secs(1), ..Default::default() };
-    let (report, cmd, _pos) = run_loop(&cfg, &mut sensor, &mut motor, &mut pd, &mut wd, &mut sp, &StopFlag::new());
+    let cfg = LoopConfig {
+        hz: 500.0,
+        duration: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let (report, cmd, _pos) = run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut pd,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
     assert_eq!(report.final_safety, SafetyState::Estopped);
     assert_eq!(report.estop_reason, Some(EstopReason::StaleSensor));
     let c = report.estop_cycle.unwrap();
@@ -158,8 +208,20 @@ fn loop_estops_on_sensor_error() {
     let mut pd = PdController::<1>::uniform(4.0, 0.4);
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
-    let cfg = LoopConfig { hz: 200.0, duration: Duration::from_millis(100), ..Default::default() };
-    let (report, _cmd, _pos) = run_loop(&cfg, &mut sensor, &mut motor, &mut pd, &mut wd, &mut sp, &StopFlag::new());
+    let cfg = LoopConfig {
+        hz: 200.0,
+        duration: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let (report, _cmd, _pos) = run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut pd,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
     assert_eq!(report.estop_reason, Some(EstopReason::SensorError));
     assert!(plant.lock().unwrap().estopped);
 }

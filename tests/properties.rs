@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use quantum_control_core::controller::{Controller, PdController};
-use quantum_control_core::safety::{EstopReason, SafetyAction, SafetyConfig, SafetyState, Watchdog};
+use quantum_control_core::safety::{
+    EstopReason, SafetyAction, SafetyConfig, SafetyState, Watchdog,
+};
 use quantum_control_core::sim::{shared_plant, SimSensor};
 use quantum_control_core::stats::LoopStats;
 use quantum_control_core::traits::SensorInput;
@@ -14,12 +16,14 @@ fn finite() -> impl Strategy<Value = f64> {
 }
 
 fn safety_cfg() -> impl Strategy<Value = SafetyConfig> {
-    (0.1f64..50.0, 0.01f64..10.0, 1u64..100, 0u64..10).prop_map(|(max_command, max_delta, timeout_ms, overruns)| SafetyConfig {
-        max_command,
-        max_delta_per_cycle: max_delta,
-        sensor_timeout: Duration::from_millis(timeout_ms),
-        max_consecutive_overruns: overruns,
-    })
+    (0.1f64..50.0, 0.01f64..10.0, 1u64..100, 0u64..10).prop_map(
+        |(max_command, max_delta, timeout_ms, overruns)| SafetyConfig {
+            max_command,
+            max_delta_per_cycle: max_delta,
+            sensor_timeout: Duration::from_millis(timeout_ms),
+            max_consecutive_overruns: overruns,
+        },
+    )
 }
 
 proptest! {

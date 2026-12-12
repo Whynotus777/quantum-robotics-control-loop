@@ -39,14 +39,20 @@ impl<const N: usize> SimMotor<N> {
     }
 
     fn integrate(&mut self, now: Instant) {
-        let dt = now.saturating_duration_since(self.last_update).as_secs_f64();
+        let dt = now
+            .saturating_duration_since(self.last_update)
+            .as_secs_f64();
         self.last_update = now;
         // Sub-step to keep the simple Euler integration stable.
         let steps = ((dt / 0.0005).ceil() as usize).max(1);
         let h = dt / steps as f64;
         for _ in 0..steps {
             for i in 0..N {
-                let u = if self.estopped { 0.0 } else { self.last_command[i] };
+                let u = if self.estopped {
+                    0.0
+                } else {
+                    self.last_command[i]
+                };
                 let a = (u - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
@@ -62,7 +68,9 @@ impl<const N: usize> SimMotor<N> {
 impl<const N: usize> MotorOutput<N> for SimMotor<N> {
     fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
         if self.fail_writes {
-            return Err(IoError { kind: "simulated write failure" });
+            return Err(IoError {
+                kind: "simulated write failure",
+            });
         }
         self.integrate(Instant::now());
         self.last_command = *command;
@@ -90,14 +98,21 @@ pub struct SimSensor<const N: usize> {
 
 impl<const N: usize> SimSensor<N> {
     pub fn new(plant: std::sync::Arc<std::sync::Mutex<SimMotor<N>>>) -> Self {
-        Self { plant, freeze_after: None, fail_reads: false, frozen: None }
+        Self {
+            plant,
+            freeze_after: None,
+            fail_reads: false,
+            frozen: None,
+        }
     }
 }
 
 impl<const N: usize> SensorInput<N> for SimSensor<N> {
     fn read(&mut self) -> Result<Sample<N>, IoError> {
         if self.fail_reads {
-            return Err(IoError { kind: "simulated read failure" });
+            return Err(IoError {
+                kind: "simulated read failure",
+            });
         }
         let now = Instant::now();
         if let (Some(t), Some(s)) = (self.freeze_after, self.frozen) {
@@ -105,7 +120,9 @@ impl<const N: usize> SensorInput<N> for SimSensor<N> {
                 return Ok(s); // same sequence + old timestamp => stale
             }
         }
-        let mut p = self.plant.lock().map_err(|_| IoError { kind: "plant poisoned" })?;
+        let mut p = self.plant.lock().map_err(|_| IoError {
+            kind: "plant poisoned",
+        })?;
         p.integrate(now);
         p.sequence += 1;
         let s = Sample {
@@ -133,9 +150,19 @@ pub struct SharedMotor<const N: usize>(pub std::sync::Arc<std::sync::Mutex<SimMo
 
 impl<const N: usize> MotorOutput<N> for SharedMotor<N> {
     fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
-        self.0.lock().map_err(|_| IoError { kind: "plant poisoned" })?.write(command)
+        self.0
+            .lock()
+            .map_err(|_| IoError {
+                kind: "plant poisoned",
+            })?
+            .write(command)
     }
     fn emergency_stop(&mut self) -> Result<(), IoError> {
-        self.0.lock().map_err(|_| IoError { kind: "plant poisoned" })?.emergency_stop()
+        self.0
+            .lock()
+            .map_err(|_| IoError {
+                kind: "plant poisoned",
+            })?
+            .emergency_stop()
     }
 }

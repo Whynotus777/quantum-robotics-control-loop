@@ -24,12 +24,18 @@ pub struct TelemetrySummary {
 }
 
 /// Start a tokio runtime on its own thread and consume telemetry samples.
-pub fn spawn_collector() -> (mpsc::Sender<TelemetrySample>, std::thread::JoinHandle<TelemetrySummary>) {
+pub fn spawn_collector() -> (
+    mpsc::Sender<TelemetrySample>,
+    std::thread::JoinHandle<TelemetrySummary>,
+) {
     let (tx, mut rx) = mpsc::channel::<TelemetrySample>(1024);
     let handle = std::thread::Builder::new()
         .name("telemetry".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("tokio runtime");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("tokio runtime");
             rt.block_on(async move {
                 let mut s = TelemetrySummary::default();
                 while let Some(sample) = rx.recv().await {

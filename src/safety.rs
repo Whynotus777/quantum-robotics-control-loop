@@ -137,9 +137,10 @@ impl<const N: usize> Watchdog<N> {
             return SafetyAction::Estop(EstopReason::NonFiniteCommand);
         }
         let mut clamped = false;
-        for i in 0..N {
-            let mut v = command[i];
-            let lim = self.cfg.max_command;
+        let lim = self.cfg.max_command;
+        let d = self.cfg.max_delta_per_cycle;
+        for (out, &prev) in command.iter_mut().zip(self.last_command.iter()) {
+            let mut v = *out;
             if v > lim {
                 v = lim;
                 clamped = true;
@@ -147,8 +148,6 @@ impl<const N: usize> Watchdog<N> {
                 v = -lim;
                 clamped = true;
             }
-            let prev = self.last_command[i];
-            let d = self.cfg.max_delta_per_cycle;
             if v - prev > d {
                 v = prev + d;
                 clamped = true;
@@ -156,7 +155,7 @@ impl<const N: usize> Watchdog<N> {
                 v = prev - d;
                 clamped = true;
             }
-            command[i] = v;
+            *out = v;
         }
         self.last_command = *command;
         if clamped {

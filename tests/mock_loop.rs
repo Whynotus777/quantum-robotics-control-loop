@@ -21,20 +21,33 @@ struct ScriptSensor {
 
 impl ScriptSensor {
     fn healthy() -> Self {
-        Self { reads: 0, freeze_after: None, fail_always: false, frozen: None }
+        Self {
+            reads: 0,
+            freeze_after: None,
+            fail_always: false,
+            frozen: None,
+        }
     }
     fn freezing_after(n: u64) -> Self {
-        Self { freeze_after: Some(n), ..Self::healthy() }
+        Self {
+            freeze_after: Some(n),
+            ..Self::healthy()
+        }
     }
     fn failing() -> Self {
-        Self { fail_always: true, ..Self::healthy() }
+        Self {
+            fail_always: true,
+            ..Self::healthy()
+        }
     }
 }
 
 impl SensorInput<1> for ScriptSensor {
     fn read(&mut self) -> Result<Sample<1>, IoError> {
         if self.fail_always {
-            return Err(IoError { kind: "scripted read failure" });
+            return Err(IoError {
+                kind: "scripted read failure",
+            });
         }
         if let (Some(n), Some(s)) = (self.freeze_after, self.frozen) {
             if self.reads >= n {
@@ -43,7 +56,12 @@ impl SensorInput<1> for ScriptSensor {
             }
         }
         self.reads += 1;
-        let s = Sample { values: [0.0], velocities: [0.0], captured_at: Instant::now(), sequence: self.reads };
+        let s = Sample {
+            values: [0.0],
+            velocities: [0.0],
+            captured_at: Instant::now(),
+            sequence: self.reads,
+        };
         self.frozen = Some(s);
         Ok(s)
     }
@@ -59,8 +77,13 @@ struct RecordingMotor {
 
 impl MotorOutput<1> for RecordingMotor {
     fn write(&mut self, command: &[f64; 1]) -> Result<(), IoError> {
-        if self.fail_after_writes.is_some_and(|n| self.writes.len() >= n) {
-            return Err(IoError { kind: "scripted write failure" });
+        if self
+            .fail_after_writes
+            .is_some_and(|n| self.writes.len() >= n)
+        {
+            return Err(IoError {
+                kind: "scripted write failure",
+            });
         }
         self.writes.push(*command);
         Ok(())
@@ -86,7 +109,11 @@ impl Controller<1> for ConstController {
 
 /// 200 Hz (5 ms period) keeps the tests quick and leaves plenty of headroom per cycle.
 fn cfg(duration_ms: u64) -> LoopConfig {
-    LoopConfig { hz: 200.0, duration: Duration::from_millis(duration_ms), ..Default::default() }
+    LoopConfig {
+        hz: 200.0,
+        duration: Duration::from_millis(duration_ms),
+        ..Default::default()
+    }
 }
 
 fn run(
@@ -98,12 +125,28 @@ fn run(
 ) -> LoopReport {
     let mut wd = Watchdog::<1>::new(safety);
     let mut sp = |_t: Duration| [1.0];
-    run_loop(cfg, sensor, motor, controller, &mut wd, &mut sp, &StopFlag::new()).0
+    run_loop(
+        cfg,
+        sensor,
+        motor,
+        controller,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    )
+    .0
 }
 
 #[test]
 fn runs_the_expected_number_of_cycles_and_writes_every_cycle() {
-    let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::healthy(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let r = run(&cfg(200), &mut s, &mut m, &mut c, SafetyConfig::default());
     assert_eq!(r.stats.cycles, 40);
     assert_eq!(m.writes.len(), 40);
@@ -116,12 +159,20 @@ fn runs_the_expected_number_of_cycles_and_writes_every_cycle() {
 
 #[test]
 fn preset_stop_flag_runs_zero_cycles() {
-    let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::healthy(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
     let stop = StopFlag::new();
     stop.stop();
-    let (r, last_cmd, last_pos) = run_loop(&cfg(200), &mut s, &mut m, &mut c, &mut wd, &mut sp, &stop);
+    let (r, last_cmd, last_pos) =
+        run_loop(&cfg(200), &mut s, &mut m, &mut c, &mut wd, &mut sp, &stop);
     assert_eq!(r.stats.cycles, 0);
     assert!(m.writes.is_empty());
     assert_eq!(m.estops, 0);
@@ -131,7 +182,14 @@ fn preset_stop_flag_runs_zero_cycles() {
 
 #[test]
 fn stop_flag_set_from_another_thread_ends_the_loop_early() {
-    let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::healthy(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
     let stop = StopFlag::new();
@@ -143,14 +201,29 @@ fn stop_flag_set_from_another_thread_ends_the_loop_early() {
     let long = cfg(5000); // would be 1000 cycles
     let (r, ..) = run_loop(&long, &mut s, &mut m, &mut c, &mut wd, &mut sp, &stop);
     t.join().unwrap();
-    assert!(r.stats.cycles > 0 && r.stats.cycles < 500, "cycles {}", r.stats.cycles);
+    assert!(
+        r.stats.cycles > 0 && r.stats.cycles < 500,
+        "cycles {}",
+        r.stats.cycles
+    );
     assert!(r.elapsed < Duration::from_secs(2));
-    assert_eq!(r.final_safety, SafetyState::Running, "a cooperative stop is not an e-stop");
+    assert_eq!(
+        r.final_safety,
+        SafetyState::Running,
+        "a cooperative stop is not an e-stop"
+    );
 }
 
 #[test]
 fn frozen_sensor_estops_once_and_all_writes_stop() {
-    let (mut s, mut m, mut c) = (ScriptSensor::freezing_after(20), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::freezing_after(20),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let r = run(&cfg(400), &mut s, &mut m, &mut c, SafetyConfig::default());
     assert_eq!(r.final_safety, SafetyState::Estopped);
     assert_eq!(r.estop_reason, Some(EstopReason::StaleSensor));
@@ -159,12 +232,22 @@ fn frozen_sensor_estops_once_and_all_writes_stop() {
     assert_eq!(m.estops, 1, "emergency_stop must be called exactly once");
     assert_eq!(m.writes.len(), at, "no writes at or after the e-stop cycle");
     assert_eq!(c.calls as usize, at, "controller is not run once e-stopped");
-    assert_eq!(r.stats.cycles, 80, "run_after_estop keeps cycling to the end");
+    assert_eq!(
+        r.stats.cycles, 80,
+        "run_after_estop keeps cycling to the end"
+    );
 }
 
 #[test]
 fn run_after_estop_false_exits_at_the_estop_cycle() {
-    let (mut s, mut m, mut c) = (ScriptSensor::freezing_after(20), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::freezing_after(20),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let mut config = cfg(400);
     config.run_after_estop = false;
     let r = run(&config, &mut s, &mut m, &mut c, SafetyConfig::default());
@@ -175,7 +258,14 @@ fn run_after_estop_false_exits_at_the_estop_cycle() {
 
 #[test]
 fn sensor_read_error_estops_once_without_any_write() {
-    let (mut s, mut m, mut c) = (ScriptSensor::failing(), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::failing(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let r = run(&cfg(100), &mut s, &mut m, &mut c, SafetyConfig::default());
     assert_eq!(r.estop_reason, Some(EstopReason::SensorError));
     assert_eq!(r.estop_cycle, Some(0));
@@ -186,8 +276,17 @@ fn sensor_read_error_estops_once_without_any_write() {
 
 #[test]
 fn motor_write_error_estops_once() {
-    let mut m = RecordingMotor { fail_after_writes: Some(5), ..Default::default() };
-    let (mut s, mut c) = (ScriptSensor::healthy(), ConstController { value: 0.5, calls: 0 });
+    let mut m = RecordingMotor {
+        fail_after_writes: Some(5),
+        ..Default::default()
+    };
+    let (mut s, mut c) = (
+        ScriptSensor::healthy(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let r = run(&cfg(200), &mut s, &mut m, &mut c, SafetyConfig::default());
     assert_eq!(r.estop_reason, Some(EstopReason::MotorError));
     assert_eq!(r.estop_cycle, Some(5));
@@ -198,9 +297,20 @@ fn motor_write_error_estops_once() {
 #[test]
 fn non_finite_controller_output_is_never_written() {
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: bad, calls: 0 });
+        let (mut s, mut m, mut c) = (
+            ScriptSensor::healthy(),
+            RecordingMotor::default(),
+            ConstController {
+                value: bad,
+                calls: 0,
+            },
+        );
         let r = run(&cfg(100), &mut s, &mut m, &mut c, SafetyConfig::default());
-        assert_eq!(r.estop_reason, Some(EstopReason::NonFiniteCommand), "value {bad}");
+        assert_eq!(
+            r.estop_reason,
+            Some(EstopReason::NonFiniteCommand),
+            "value {bad}"
+        );
         assert!(m.writes.is_empty(), "value {bad}");
         assert_eq!(m.estops, 1, "value {bad}");
     }
@@ -208,42 +318,96 @@ fn non_finite_controller_output_is_never_written() {
 
 #[test]
 fn commands_reaching_the_motor_respect_magnitude_and_slew_limits() {
-    let safety = SafetyConfig { max_command: 3.0, max_delta_per_cycle: 0.5, ..Default::default() };
-    let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: 1000.0, calls: 0 });
+    let safety = SafetyConfig {
+        max_command: 3.0,
+        max_delta_per_cycle: 0.5,
+        ..Default::default()
+    };
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::healthy(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 1000.0,
+            calls: 0,
+        },
+    );
     let r = run(&cfg(200), &mut s, &mut m, &mut c, safety);
     assert_eq!(r.final_safety, SafetyState::Running);
     assert_eq!(m.writes.len(), 40);
     let mut prev = 0.0;
     for w in &m.writes {
         assert!(w[0].abs() <= 3.0 + 1e-12);
-        assert!((w[0] - prev).abs() <= 0.5 + 1e-12, "slew {} -> {}", prev, w[0]);
+        assert!(
+            (w[0] - prev).abs() <= 0.5 + 1e-12,
+            "slew {} -> {}",
+            prev,
+            w[0]
+        );
         prev = w[0];
     }
-    assert_eq!(m.writes.last().unwrap()[0], 3.0, "ramps up to the magnitude limit");
+    assert_eq!(
+        m.writes.last().unwrap()[0],
+        3.0,
+        "ramps up to the magnitude limit"
+    );
     assert_eq!(r.clamps, 40, "every cycle was clamped");
 }
 
 #[test]
 fn estopped_loop_reports_a_zero_last_command() {
-    let (mut s, mut m, mut c) = (ScriptSensor::freezing_after(10), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::freezing_after(10),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
-    let (r, last_cmd, _) = run_loop(&cfg(300), &mut s, &mut m, &mut c, &mut wd, &mut sp, &StopFlag::new());
+    let (r, last_cmd, _) = run_loop(
+        &cfg(300),
+        &mut s,
+        &mut m,
+        &mut c,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
     assert_eq!(r.final_safety, SafetyState::Estopped);
     assert_eq!(last_cmd, [0.0]);
-    assert_eq!(wd.state(), SafetyState::Estopped, "e-stop stays latched after the loop returns");
+    assert_eq!(
+        wd.state(),
+        SafetyState::Estopped,
+        "e-stop stays latched after the loop returns"
+    );
 }
 
 #[test]
 fn setpoint_source_is_called_once_per_cycle_with_non_decreasing_time() {
-    let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: 0.0, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::healthy(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.0,
+            calls: 0,
+        },
+    );
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut times: Vec<Duration> = Vec::new();
     let mut sp = |t: Duration| {
         times.push(t);
         [0.0]
     };
-    let (r, ..) = run_loop(&cfg(100), &mut s, &mut m, &mut c, &mut wd, &mut sp, &StopFlag::new());
+    let (r, ..) = run_loop(
+        &cfg(100),
+        &mut s,
+        &mut m,
+        &mut c,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
     assert_eq!(times.len() as u64, r.stats.cycles);
     assert!(times.windows(2).all(|w| w[0] <= w[1]));
 }
@@ -251,16 +415,29 @@ fn setpoint_source_is_called_once_per_cycle_with_non_decreasing_time() {
 #[test]
 fn full_telemetry_channel_never_stalls_the_loop() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let (mut s, mut m, mut c) = (ScriptSensor::healthy(), RecordingMotor::default(), ConstController { value: 0.5, calls: 0 });
+    let (mut s, mut m, mut c) = (
+        ScriptSensor::healthy(),
+        RecordingMotor::default(),
+        ConstController {
+            value: 0.5,
+            calls: 0,
+        },
+    );
     let mut config = cfg(200);
     config.telemetry = Some(tx);
     let r = run(&config, &mut s, &mut m, &mut c, SafetyConfig::default());
-    assert_eq!(r.stats.cycles, 40, "loop ran to completion with nobody draining the channel");
+    assert_eq!(
+        r.stats.cycles, 40,
+        "loop ran to completion with nobody draining the channel"
+    );
     let mut received = 0;
     while rx.try_recv().is_ok() {
         received += 1;
     }
-    assert_eq!(received, 4, "only the channel capacity is kept; the rest are dropped");
+    assert_eq!(
+        received, 4,
+        "only the channel capacity is kept; the rest are dropped"
+    );
 }
 
 #[test]
@@ -272,7 +449,19 @@ fn pd_controller_in_the_loop_pushes_toward_the_target() {
     let mut pd = PdController::<1>::uniform(0.8, 0.1);
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
-    let _ = run_loop(&cfg(100), &mut s, &mut m, &mut pd, &mut wd, &mut sp, &StopFlag::new());
+    let _ = run_loop(
+        &cfg(100),
+        &mut s,
+        &mut m,
+        &mut pd,
+        &mut wd,
+        &mut sp,
+        &StopFlag::new(),
+    );
     assert!(!m.writes.is_empty());
-    assert!(m.writes.iter().all(|w| (w[0] - 0.8).abs() < 1e-12), "{:?}", &m.writes[..3]);
+    assert!(
+        m.writes.iter().all(|w| (w[0] - 0.8).abs() < 1e-12),
+        "{:?}",
+        &m.writes[..3]
+    );
 }

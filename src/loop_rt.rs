@@ -210,7 +210,11 @@ where
     }
 
     let elapsed = start.elapsed();
-    let achieved_hz = if elapsed.as_secs_f64() > 0.0 { stats.cycles as f64 / elapsed.as_secs_f64() } else { 0.0 };
+    let achieved_hz = if elapsed.as_secs_f64() > 0.0 {
+        stats.cycles as f64 / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
     let summary = stats.summary(50);
     let report = LoopReport {
         stats,

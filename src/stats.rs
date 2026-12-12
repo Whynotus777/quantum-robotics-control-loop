@@ -40,7 +40,11 @@ fn pct(sorted: &[u64], p: f64) -> f64 {
 
 impl LoopStats {
     pub fn with_capacity(n: usize) -> Self {
-        Self { jitter_ns: Vec::with_capacity(n), exec_ns: Vec::with_capacity(n), ..Default::default() }
+        Self {
+            jitter_ns: Vec::with_capacity(n),
+            exec_ns: Vec::with_capacity(n),
+            ..Default::default()
+        }
     }
 
     pub fn record(&mut self, jitter: Duration, exec: Duration, period: Duration) {
@@ -84,13 +88,21 @@ impl std::fmt::Display for StatsSummary {
         writeln!(
             f,
             "wake jitter  (us) : min {:.1}  p50 {:.1}  p99 {:.1}  p99.9 {:.1}  max {:.1}",
-            self.jitter_min_us, self.jitter_p50_us, self.jitter_p99_us, self.jitter_p999_us, self.jitter_max_us
+            self.jitter_min_us,
+            self.jitter_p50_us,
+            self.jitter_p99_us,
+            self.jitter_p999_us,
+            self.jitter_max_us
         )?;
         writeln!(
             f,
             "cycle exec   (us) : p50 {:.1}  p99 {:.1}  max {:.1}",
             self.exec_p50_us, self.exec_p99_us, self.exec_max_us
         )?;
-        write!(f, "overruns          : {}   late starts (>= 1 period): {}", self.overruns, self.late_starts)
+        write!(
+            f,
+            "overruns          : {}   late starts (>= 1 period): {}",
+            self.overruns, self.late_starts
+        )
     }
 }

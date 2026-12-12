@@ -14,15 +14,24 @@ use quantum_control_core::{
 const JOINTS: usize = 3;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let hz: f64 = arg(&args, "--hz").map(|v| v.parse().expect("--hz")).unwrap_or(500.0);
-    let seconds: f64 = arg(&args, "--seconds").map(|v| v.parse().expect("--seconds")).unwrap_or(5.0);
-    let spin_us: u64 = arg(&args, "--spin-us").map(|v| v.parse().expect("--spin-us")).unwrap_or(100);
-    let freeze_at: Option<f64> = arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
+    let hz: f64 = arg(&args, "--hz")
+        .map(|v| v.parse().expect("--hz"))
+        .unwrap_or(500.0);
+    let seconds: f64 = arg(&args, "--seconds")
+        .map(|v| v.parse().expect("--seconds"))
+        .unwrap_or(5.0);
+    let spin_us: u64 = arg(&args, "--spin-us")
+        .map(|v| v.parse().expect("--spin-us"))
+        .unwrap_or(100);
+    let freeze_at: Option<f64> =
+        arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
     let want_telemetry = args.iter().any(|a| a == "--telemetry");
     let want_rt = args.iter().any(|a| a == "--rt");
 
@@ -30,7 +39,9 @@ fn main() {
         // Best effort: needs CAP_SYS_NICE / rtprio limits. Failure is reported, not fatal.
         match set_fifo_priority(80) {
             Ok(()) => println!("rt            : SCHED_FIFO priority 80 set"),
-            Err(e) => println!("rt            : could not set SCHED_FIFO ({e}); running with default scheduling"),
+            Err(e) => println!(
+                "rt            : could not set SCHED_FIFO ({e}); running with default scheduling"
+            ),
         }
     }
 
@@ -45,9 +56,19 @@ fn main() {
     let mut watchdog = Watchdog::<JOINTS>::new(SafetyConfig::default());
 
     // Step target: joints move to [1.0, -0.5, 0.25] rad after 0.2 s.
-    let mut setpoints = |t: Duration| if t.as_secs_f64() < 0.2 { [0.0; JOINTS] } else { [1.0, -0.5, 0.25] };
+    let mut setpoints = |t: Duration| {
+        if t.as_secs_f64() < 0.2 {
+            [0.0; JOINTS]
+        } else {
+            [1.0, -0.5, 0.25]
+        }
+    };
 
-    let collector = if want_telemetry { Some(telemetry::spawn_collector()) } else { None };
+    let collector = if want_telemetry {
+        Some(telemetry::spawn_collector())
+    } else {
+        None
+    };
     let cfg = LoopConfig {
         hz,
         duration: Duration::from_secs_f64(seconds),
@@ -57,25 +78,57 @@ fn main() {
     };
 
     println!("quantum-control-core demo: {hz} Hz for {seconds} s, {JOINTS} joints, spin tail {spin_us} us");
-    let (report, last_cmd, last_pos) = run_loop(&cfg, &mut sensor, &mut motor, &mut controller, &mut watchdog, &mut setpoints, &StopFlag::new());
+    let (report, last_cmd, last_pos) = run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut controller,
+        &mut watchdog,
+        &mut setpoints,
+        &StopFlag::new(),
+    );
 
-    println!("elapsed           : {:.3} s   achieved rate: {:.2} Hz (period {:.0} us)", report.elapsed.as_secs_f64(), report.achieved_hz, cfg.period().as_secs_f64() * 1e6);
+    println!(
+        "elapsed           : {:.3} s   achieved rate: {:.2} Hz (period {:.0} us)",
+        report.elapsed.as_secs_f64(),
+        report.achieved_hz,
+        cfg.period().as_secs_f64() * 1e6
+    );
     println!("{}", report.summary);
-    println!("deadline misses   : {}   clamped cycles: {}", report.deadline_misses, report.clamps);
+    println!(
+        "deadline misses   : {}   clamped cycles: {}",
+        report.deadline_misses, report.clamps
+    );
     match report.estop_reason {
-        Some(r) => println!("safety            : {:?} ({r:?} at cycle {})", report.final_safety, report.estop_cycle.map(|c| c.to_string()).unwrap_or_default()),
+        Some(r) => println!(
+            "safety            : {:?} ({r:?} at cycle {})",
+            report.final_safety,
+            report
+                .estop_cycle
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+        ),
         None => println!("safety            : {:?}", report.final_safety),
     }
     if let Some(p) = last_pos {
-        println!("final position    : {:?}", p.map(|v| (v * 1000.0).round() / 1000.0));
+        println!(
+            "final position    : {:?}",
+            p.map(|v| (v * 1000.0).round() / 1000.0)
+        );
     }
-    println!("last command      : {:?}", last_cmd.map(|v| (v * 1000.0).round() / 1000.0));
+    println!(
+        "last command      : {:?}",
+        last_cmd.map(|v| (v * 1000.0).round() / 1000.0)
+    );
 
     if let Some((tx, handle)) = collector {
         drop(tx);
         drop(cfg);
         let s = handle.join().expect("telemetry thread");
-        println!("telemetry (tokio) : received {} samples, max jitter {:.1} us, estop seen {}", s.received, s.max_jitter_us, s.estop_seen);
+        println!(
+            "telemetry (tokio) : received {} samples, max jitter {:.1} us, estop seen {}",
+            s.received, s.max_jitter_us, s.estop_seen
+        );
     }
 }
 
@@ -89,9 +142,15 @@ fn set_fifo_priority(prio: i32) -> Result<(), String> {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     }
     const SCHED_FIFO: i32 = 1;
-    let p = SchedParam { sched_priority: prio };
+    let p = SchedParam {
+        sched_priority: prio,
+    };
     let rc = unsafe { sched_setscheduler(0, SCHED_FIFO, &p) };
-    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
