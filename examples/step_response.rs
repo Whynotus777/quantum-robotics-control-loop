@@ -10,22 +10,8 @@
 use std::time::{Duration, Instant};
 
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
-use quantum_control_core::traits::{IoError, Sample, SensorInput};
+use quantum_control_core::step::{step_metrics, Recorder};
 use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
-
-/// Sensor wrapper that records every sample the loop reads.
-struct Recorder<S> {
-    inner: S,
-    trace: Vec<(Instant, f64)>,
-}
-
-impl<S: SensorInput<1>> SensorInput<1> for Recorder<S> {
-    fn read(&mut self) -> Result<Sample<1>, IoError> {
-        let s = self.inner.read()?;
-        self.trace.push((s.captured_at, s.values[0]));
-        Ok(s)
-    }
-}
 
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter()
@@ -49,10 +35,7 @@ fn main() {
 
     let plant = shared_plant::<1>(0.02, 0.05);
     let mut motor = SharedMotor(plant.clone());
-    let mut sensor = Recorder {
-        inner: SimSensor::new(plant),
-        trace: Vec::with_capacity((hz * seconds) as usize + 8),
-    };
+    let mut sensor = Recorder::new(SimSensor::new(plant), (hz * seconds) as usize + 8);
     let mut controller = PdController::<1>::uniform(4.0, 0.4);
     let mut watchdog = Watchdog::<1>::new(SafetyConfig::default());
     let mut setpoint = |t: Duration| {
@@ -82,12 +65,7 @@ fn main() {
         &StopFlag::new(),
     );
 
-    // Trace as (seconds since loop start, position).
-    let trace: Vec<(f64, f64)> = sensor
-        .trace
-        .iter()
-        .map(|(t, x)| (t.saturating_duration_since(t0).as_secs_f64(), *x))
-        .collect();
+    let trace = sensor.seconds_since(t0);
 
     // Table: position at fixed times.
     println!("  t [s]   position   target");
@@ -102,46 +80,11 @@ fn main() {
 
     plot(&trace, target, step_at);
 
-    // Metrics, measured from the trace (after the step).
-    let after: Vec<(f64, f64)> = trace
-        .iter()
-        .copied()
-        .filter(|&(t, _)| t >= step_at)
-        .collect();
-    let tail = &after[after.len() - (after.len() / 10).max(1)..];
-    let final_value = tail.iter().map(|p| p.1).sum::<f64>() / tail.len() as f64;
-    let first_cross = |frac: f64| {
-        after
-            .iter()
-            .find(|p| p.1 >= frac * target)
-            .map(|p| p.0 - step_at)
-    };
-    let peak = after.iter().map(|p| p.1).fold(f64::MIN, f64::max);
-    let band = 0.02 * target.abs();
-    let settle = after
-        .iter()
-        .rev()
-        .find(|p| (p.1 - target).abs() > band)
-        .map(|p| p.0 - step_at)
-        .unwrap_or(0.0);
-
     println!(
         "\nResponse metrics (from {} recorded samples):",
         trace.len()
     );
-    match (first_cross(0.1), first_cross(0.9)) {
-        (Some(a), Some(b)) => println!("  rise time 10-90%   : {:.0} ms", (b - a) * 1000.0),
-        _ => println!("  rise time 10-90%   : not reached"),
-    }
-    println!(
-        "  peak overshoot     : {:.2} %",
-        ((peak - target) / target * 100.0).max(0.0)
-    );
-    println!("  settling time (2%) : {:.0} ms", settle * 1000.0);
-    println!(
-        "  final value        : {final_value:.4}  (steady-state error {:.4})",
-        target - final_value
-    );
+    println!("{}", step_metrics(&trace, target, step_at));
 
     println!("\nLoop timing and safety (this machine, normal scheduler):");
     println!("{}", report.summary);

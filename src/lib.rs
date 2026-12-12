@@ -53,6 +53,7 @@ pub mod report;
 pub mod safety;
 pub mod sim;
 pub mod stats;
+pub mod step;
 pub mod telemetry;
 pub mod traits;
 
