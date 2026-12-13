@@ -50,6 +50,7 @@ pub mod can;
 pub mod controller;
 pub mod loop_rt;
 pub mod report;
+pub mod rt;
 pub mod safety;
 pub mod sim;
 pub mod stats;

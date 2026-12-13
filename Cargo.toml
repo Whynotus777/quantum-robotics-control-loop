@@ -7,10 +7,12 @@ license = "LicenseRef-Proprietary"
 
 [features]
 # Linux SocketCAN bus driver (src/can/socket.rs); off by default so the default build and CI stay portable.
-socketcan = ["dep:libc"]
+socketcan = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dependencies]
-libc = { version = "0.2", optional = true }
 # Only used by the optional non-real-time telemetry side task (--telemetry).
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 

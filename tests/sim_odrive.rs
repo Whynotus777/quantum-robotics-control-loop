@@ -181,7 +181,7 @@ fn the_loop_over_the_odrive_codec_steps_like_the_direct_sim_path() {
 
 #[test]
 fn a_compressed_soak_with_jitter_and_lost_frames_never_estops() {
-    let run = soak(40.0, 4.0);
+    let run = soak(40.0, 4.0, None);
     assert_eq!(run.report.estop_reason, None, "{run}");
     assert!(run.node.frames_dropped > 0, "the bus really lost frames");
     assert!(run.report.summary.cycles >= 19_000, "{run}");

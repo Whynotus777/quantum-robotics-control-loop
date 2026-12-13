@@ -14,6 +14,7 @@ use super::mem::{MemBus, MemHub};
 use super::odrive::{ODrive, ESTOP_REQUESTED};
 use super::sim_odrive::{SimOdrive, SimOdriveConfig, SimOdriveStats};
 use super::{ControlMode, FrameBus};
+use crate::rt::{self, RtConfig, RtOutcome};
 use crate::safety::EstopReason;
 use crate::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use crate::step::{step_metrics, Recorder, StepMetrics};
@@ -208,19 +209,25 @@ pub struct Soak {
     pub k: f64,
     pub report: LoopReport,
     pub node: SimOdriveStats,
+    /// What real-time mode got, when it was requested.
+    pub rt: Option<RtOutcome>,
 }
 
 /// A sinusoidal tracking run of `sim_seconds` simulated seconds in about `sim_seconds / k` wall seconds, over a
-/// bus with 2 ms of jitter and 1 % frame loss, counting deadline misses.
-pub fn soak(sim_seconds: f64, k: f64) -> Soak {
+/// bus with 2 ms of jitter and 1 % frame loss, counting deadline misses. With `rt`, the calling thread goes
+/// real-time (see [`rt::enter`], which outlives the call) and sleeps to absolute deadlines.
+pub fn soak(sim_seconds: f64, k: f64, rt: Option<RtConfig>) -> Soak {
     let node = SimOdriveConfig {
         jitter: Duration::from_millis(2),
         drop_probability: 0.01,
         ..Default::default()
     };
     let mut rig = Rig::new(k, node);
-    let cfg = rig.loop_config(sim_seconds);
+    let mut cfg = rig.loop_config(sim_seconds);
+    cfg.absolute_sleep = rt.is_some();
     let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+    // After the drive thread exists, so only the loop thread is real-time.
+    let rt = rt.map(|c| rt::enter(&c));
     let mut setpoint = |t: Duration| [(std::f64::consts::TAU * 0.5 * k * t.as_secs_f64()).sin()];
     let started = Instant::now();
     let (report, ..) = run_loop(
@@ -238,6 +245,7 @@ pub fn soak(sim_seconds: f64, k: f64) -> Soak {
         k,
         report,
         node: rig.node.stats(),
+        rt,
     }
 }
 
@@ -260,6 +268,9 @@ impl fmt::Display for Soak {
             100.0 * r.deadline_misses as f64 / r.summary.cycles.max(1) as f64,
             r.estop_reason
         )?;
+        if let Some(rt) = &self.rt {
+            writeln!(f, "  real-time       : {rt}")?;
+        }
         write!(
             f,
             "  drive           : {} estimates, {} heartbeats, {} frames dropped",

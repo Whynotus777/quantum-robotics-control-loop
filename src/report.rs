@@ -55,7 +55,7 @@ pub(crate) fn epoch_s() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

@@ -38,11 +38,20 @@ fn pct(sorted: &[u64], p: f64) -> f64 {
     sorted[idx] as f64 / 1000.0
 }
 
+/// An empty vector whose `n` slots are already backed by touched pages, so recording never page-faults in the loop.
+fn prefaulted(n: usize) -> Vec<u64> {
+    let mut v = Vec::with_capacity(n);
+    v.resize(n, u64::MAX);
+    std::hint::black_box(&mut v);
+    v.clear();
+    v
+}
+
 impl LoopStats {
     pub fn with_capacity(n: usize) -> Self {
         Self {
-            jitter_ns: Vec::with_capacity(n),
-            exec_ns: Vec::with_capacity(n),
+            jitter_ns: prefaulted(n),
+            exec_ns: prefaulted(n),
             ..Default::default()
         }
     }

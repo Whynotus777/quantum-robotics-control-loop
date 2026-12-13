@@ -1,18 +1,22 @@
 //! Command-line demo that runs the real loop on a simulated 3-joint plant and prints rate, jitter and e-stop results for quick checks on a given machine.
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
-//!                          [--freeze-sensor-at 2.0] [--rt] [--jsonl PATH]
+//!                          [--freeze-sensor-at 2.0] [--rt [--rt-prio 80] [--rt-cpu N]] [--jsonl PATH]
 //!                          [--can IFACE [--odrive N0,N1,N2 [--odrive-arm]]] [--max-torque NM]
 //!
 //! `--can` runs the loop over SocketCAN (build with `--features socketcan`): against `examples/can_sim_drive`, or
 //! with `--odrive` against three ODrive axes with those node ids (see ODRIVE.md). `--odrive-arm` first puts each
 //! axis in torque control and closed loop. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
+//! `--rt` runs the loop thread real-time (see RT.md): SCHED_FIFO, mlockall, CPU pinning, absolute-deadline sleeps; steps the
+//! OS denies are logged as warnings and the run continues. It applies to the plain demo and to `--sim-odrive soak`.
+//!
 //! `--sim-odrive step|soak|heartbeat|axis-error` instead runs one end-to-end scenario through the ODrive codec against
 //! a simulated drive on an in-memory bus (`soak` takes `--sim-seconds S` and `--k COMPRESSION`, default 3600 and 6).
 
 use std::time::Duration;
 
+use quantum_control_core::rt::{self, RtConfig};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::{
     run_loop, telemetry, LoopConfig, LoopReport, PdController, SafetyConfig, SetpointSource,
@@ -121,7 +125,7 @@ fn run_can(
 }
 
 /// One ODrive-simulator scenario (see `can::scenarios`); a safety scenario that fails to e-stop exits non-zero.
-fn sim_odrive(mode: &str, args: &[String]) {
+fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
     use quantum_control_core::can::scenarios::{
         axis_error, heartbeat_loss, soak, step_comparison, LOOP_HZ,
     };
@@ -139,7 +143,7 @@ fn sim_odrive(mode: &str, args: &[String]) {
             let secs =
                 arg(args, "--sim-seconds").map_or(3600.0, |v| v.parse().expect("--sim-seconds"));
             let k = arg(args, "--k").map_or(6.0, |v| v.parse().expect("--k"));
-            let run = soak(secs, k);
+            let run = soak(secs, k, rt);
             println!(
                 "{run}
 {}",
@@ -168,6 +172,16 @@ fn sim_odrive(mode: &str, args: &[String]) {
     }
 }
 
+/// `--rt` asks for real-time mode: SCHED_FIFO `--rt-prio` (default 80), pinned to `--rt-cpu` (default: the last allowed CPU).
+fn rt_config(args: &[String]) -> Option<RtConfig> {
+    args.iter().any(|a| a == "--rt").then(|| RtConfig {
+        priority: arg(args, "--rt-prio").map_or(80, |v| v.parse().expect("--rt-prio")),
+        cpu: arg(args, "--rt-cpu")
+            .map(|v| v.parse().expect("--rt-cpu"))
+            .or_else(rt::default_cpu),
+    })
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -176,8 +190,9 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let rt = rt_config(&args);
     if let Some(mode) = arg(&args, "--sim-odrive") {
-        return sim_odrive(&mode, &args);
+        return sim_odrive(&mode, &args, rt);
     }
     let hz: f64 = arg(&args, "--hz")
         .map(|v| v.parse().expect("--hz"))
@@ -203,17 +218,6 @@ fn main() {
             ..Default::default()
         }
     });
-    let want_rt = args.iter().any(|a| a == "--rt");
-
-    if want_rt {
-        // Best effort: needs CAP_SYS_NICE / rtprio limits. Failure is reported, not fatal.
-        match set_fifo_priority(80) {
-            Ok(()) => println!("rt            : SCHED_FIFO priority 80 set"),
-            Err(e) => println!(
-                "rt            : could not set SCHED_FIFO ({e}); running with default scheduling"
-            ),
-        }
-    }
 
     let plant = shared_plant::<JOINTS>(0.02, 0.05);
     let mut motor = SharedMotor(plant.clone());
@@ -243,10 +247,15 @@ fn main() {
         hz,
         duration: Duration::from_secs_f64(seconds),
         spin_tail: Duration::from_micros(spin_us),
+        absolute_sleep: rt.is_some(),
         run_after_estop: true,
         telemetry: collector.as_ref().map(|(tx, _)| tx.clone()),
     };
 
+    // After the telemetry thread exists, so only the loop thread is real-time.
+    if let Some(cfg) = rt {
+        println!("rt            : {}", rt::enter(&cfg));
+    }
     println!("quantum-control-core demo: {hz} Hz for {seconds} s, {JOINTS} joints, spin tail {spin_us} us");
     let (report, last_cmd, last_pos) = match can_if {
         Some(ifname) => run_can(
@@ -314,30 +323,4 @@ fn main() {
             s.received, s.max_jitter_us, s.estop_seen
         );
     }
-}
-
-#[cfg(target_os = "linux")]
-fn set_fifo_priority(prio: i32) -> Result<(), String> {
-    #[repr(C)]
-    struct SchedParam {
-        sched_priority: i32,
-    }
-    extern "C" {
-        fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
-    }
-    const SCHED_FIFO: i32 = 1;
-    let p = SchedParam {
-        sched_priority: prio,
-    };
-    let rc = unsafe { sched_setscheduler(0, SCHED_FIFO, &p) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().to_string())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn set_fifo_priority(_prio: i32) -> Result<(), String> {
-    Err("only supported on Linux".into())
 }

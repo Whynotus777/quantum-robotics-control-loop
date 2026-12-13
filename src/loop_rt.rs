@@ -49,6 +49,8 @@ pub struct LoopConfig {
     pub spin_tail: Duration,
     /// Continue running after an e-stop (output held safe) until duration ends.
     pub run_after_estop: bool,
+    /// Sleep to each release with `clock_nanosleep(TIMER_ABSTIME)` ([`crate::rt::sleep_until_abs`]) instead of a relative sleep.
+    pub absolute_sleep: bool,
     /// Optional telemetry sender (non-real-time side); drops samples if full.
     pub telemetry: Option<tokio::sync::mpsc::Sender<crate::telemetry::TelemetrySample>>,
 }
@@ -60,6 +62,7 @@ impl Default for LoopConfig {
             duration: Duration::from_secs(5),
             spin_tail: Duration::from_micros(100),
             run_after_estop: true,
+            absolute_sleep: false,
             telemetry: None,
         }
     }
@@ -133,7 +136,11 @@ where
             break;
         }
         let release = start + period * (k as u32);
-        sleep_until(release, cfg.spin_tail);
+        if cfg.absolute_sleep {
+            crate::rt::sleep_until_abs(release, cfg.spin_tail);
+        } else {
+            sleep_until(release, cfg.spin_tail);
+        }
         let wake = Instant::now();
         let jitter = wake.saturating_duration_since(release);
 
