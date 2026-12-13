@@ -9,6 +9,7 @@ use crate::traits::IoError;
 
 /// Frames a node buffers before dropping its oldest, like a kernel socket buffer, so an endpoint that never reads cannot grow without bound.
 const QUEUE_LIMIT: usize = 1024;
+// Queues are allocated at that size up front, so sending never allocates.
 
 type Queues = (Mutex<Vec<VecDeque<Frame>>>, Condvar);
 
@@ -28,7 +29,7 @@ impl MemHub {
 
     pub fn endpoint(&self) -> MemBus {
         let mut queues = self.0 .0.lock().expect("hub");
-        queues.push(VecDeque::new());
+        queues.push(VecDeque::with_capacity(QUEUE_LIMIT));
         MemBus {
             hub: self.0.clone(),
             me: queues.len() - 1,

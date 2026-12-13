@@ -1,0 +1,172 @@
+//! A counting global allocator that proves the loop tick makes zero heap allocations in steady state, on the simulated plant, through the ODrive codec and bus, and with telemetry attached, so allocation-freedom is a tested property instead of a comment.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::time::Duration;
+
+use quantum_control_core::can::scenarios::Rig;
+use quantum_control_core::can::sim_odrive::SimOdriveConfig;
+use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
+use quantum_control_core::telemetry;
+use quantum_control_core::traits::{IoError, Sample, SensorInput};
+use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
+
+thread_local! {
+    // Const-initialised and drop-free, so touching it from inside the allocator never allocates.
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+fn count() {
+    ALLOCATIONS.with(|c| c.set(c.get() + 1));
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        System.alloc(layout)
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        System.alloc_zeroed(layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count();
+        System.realloc(ptr, layout, new_size)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Notes this thread's allocation count at the start of every tick (the sensor read is the tick's first step), into a buffer sized up front.
+struct Probe<S> {
+    inner: S,
+    marks: Vec<u64>,
+}
+
+impl<S> Probe<S> {
+    fn new(inner: S, ticks: usize) -> Self {
+        Self {
+            inner,
+            marks: Vec::with_capacity(ticks + 8),
+        }
+    }
+
+    /// Allocations made by each whole tick (wake-up, sense, control, safety, actuate, accounting) after `warmup` ticks.
+    fn per_tick(&self, warmup: usize) -> Vec<u64> {
+        self.marks
+            .windows(2)
+            .skip(warmup)
+            .map(|w| w[1] - w[0])
+            .collect()
+    }
+}
+
+impl<S: SensorInput<1>> SensorInput<1> for Probe<S> {
+    fn read(&mut self) -> Result<Sample<1>, IoError> {
+        self.marks.push(ALLOCATIONS.with(Cell::get));
+        self.inner.read()
+    }
+}
+
+fn config(hz: f64, ticks: usize) -> LoopConfig {
+    LoopConfig {
+        hz,
+        duration: Duration::from_secs_f64(ticks as f64 / hz),
+        run_after_estop: false,
+        ..Default::default()
+    }
+}
+
+fn lenient() -> Watchdog<1> {
+    Watchdog::new(SafetyConfig {
+        sensor_timeout: Duration::from_secs(1),
+        max_consecutive_overruns: u64::MAX,
+        ..Default::default()
+    })
+}
+
+fn assert_silent(probe: &Probe<impl Sized>, ticks: usize, what: &str) {
+    let per_tick = probe.per_tick(50);
+    assert!(
+        per_tick.len() >= ticks - 100,
+        "{what}: only {} ticks measured",
+        per_tick.len()
+    );
+    let total: u64 = per_tick.iter().sum();
+    assert_eq!(
+        total,
+        0,
+        "{what}: {total} allocations over {} steady-state ticks, in {} of them",
+        per_tick.len(),
+        per_tick.iter().filter(|&&n| n > 0).count()
+    );
+}
+
+#[test]
+fn a_tick_on_the_simulated_plant_allocates_nothing() {
+    let plant = shared_plant::<1>(0.02, 0.05);
+    let mut sensor = Probe::new(SimSensor::new(plant.clone()), 400);
+    run_loop(
+        &config(1000.0, 400),
+        &mut sensor,
+        &mut SharedMotor(plant),
+        &mut PdController::<1>::uniform(4.0, 0.4),
+        &mut lenient(),
+        &mut |_| [1.0],
+        &StopFlag::new(),
+    );
+    assert_silent(&sensor, 400, "sim plant");
+}
+
+#[test]
+fn a_tick_through_the_odrive_codec_and_bus_allocates_nothing() {
+    let rig = Rig::new(1.0, SimOdriveConfig::default());
+    let (cfg, mut controller) = (config(500.0, 1000), rig.controller());
+    let Rig {
+        node,
+        sensor,
+        mut motor,
+        ..
+    } = rig;
+    let mut sensor = Probe::new(sensor, 1000);
+    run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut controller,
+        &mut lenient(),
+        &mut |_| [1.0],
+        &StopFlag::new(),
+    );
+    drop(node);
+    assert_silent(&sensor, 1000, "ODrive codec over the in-memory bus");
+}
+
+#[test]
+fn a_tick_with_telemetry_attached_allocates_nothing() {
+    let (tx, collector) = telemetry::spawn_collector();
+    let plant = shared_plant::<1>(0.02, 0.05);
+    let mut sensor = Probe::new(SimSensor::new(plant.clone()), 1500);
+    let cfg = LoopConfig {
+        telemetry: Some(tx),
+        ..config(1000.0, 1500)
+    };
+    run_loop(
+        &cfg,
+        &mut sensor,
+        &mut SharedMotor(plant),
+        &mut PdController::<1>::uniform(4.0, 0.4),
+        &mut lenient(),
+        &mut |_| [1.0],
+        &StopFlag::new(),
+    );
+    drop(cfg);
+    assert!(collector.join().unwrap().received > 0, "telemetry flowed");
+    assert_silent(&sensor, 1500, "telemetry hand-off");
+}
