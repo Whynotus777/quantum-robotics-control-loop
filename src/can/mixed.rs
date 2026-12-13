@@ -69,4 +69,11 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
             Some(j) => self.second.arm(j, mode),
         }
     }
+
+    fn sync_frame(&self, joint: usize) -> Option<Frame> {
+        match joint.checked_sub(self.split) {
+            None => self.first.sync_frame(joint),
+            Some(j) => self.second.sync_frame(j),
+        }
+    }
 }

@@ -450,6 +450,12 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
                 self.send(joint, &self.codec.encode_command(joint, &command))?;
             }
         }
+        for bus in 0..self.buses.len() {
+            let first = (0..N).find(|&j| usize::from(self.bus_of[j]) == bus);
+            if let Some((j, sync)) = first.and_then(|j| Some((j, self.codec.sync_frame(j)?))) {
+                self.send(j, &sync)?;
+            }
+        }
         self.cycle += 1;
         Ok(())
     }

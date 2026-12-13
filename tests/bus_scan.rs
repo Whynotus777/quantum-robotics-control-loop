@@ -130,17 +130,78 @@ fn firmware_outside_the_endpoint_table_is_flagged() {
 }
 
 #[test]
-fn the_scan_transmits_only_version_queries_and_only_to_odrive_nodes() {
+fn the_scan_transmits_only_read_queries_and_only_to_nodes_it_knows() {
     let (_, sent) = run(&[1, 7], FW_0_6_12, &["odrive:1", "rmd:3"]);
-    assert!(!sent.is_empty());
-    for f in &sent {
-        let node = f.id >> 5;
-        assert!(
-            f.id & 0x1F == 0 && f.len == 0 && [1, 7].contains(&node),
-            "not a Get_Version to a known ODrive: {f:?}"
-        );
+    let mut seen: Vec<(u32, u8, u8)> = sent.iter().map(|f| (f.id, f.len, f.data[0])).collect();
+    seen.sort_unstable();
+    // Get_Version to ODrive nodes 1 and 7 (7 after its heartbeat), each once, and RMD 'read status 1' (0x9A) to id 3.
+    assert_eq!(seen, [(0x20, 0, 0), (0xE0, 0, 0), (0x143, 8, 0x9A)]);
+}
+
+/// A bus with one RMD drive that answers 'read status 1' with the given error flags.
+struct Rmd {
+    now: Instant,
+    reply: Option<Frame>,
+    error_flags: u16,
+}
+
+impl FrameBus for Rmd {
+    fn send(&mut self, f: &Frame) -> Result<(), IoError> {
+        if f.id == 0x143 && f.data[0] == 0x9A {
+            let [lo, hi] = self.error_flags.to_le_bytes();
+            let data = [0x9A, 0x32, 0, 1, 0xE5, 0x01, lo, hi];
+            self.reply = Some(Frame {
+                id: 0x243,
+                len: 8,
+                data,
+                extended: false,
+            });
+        }
+        Ok(())
     }
-    let nodes: std::collections::BTreeSet<u32> = sent.iter().map(|f| f.id >> 5).collect();
-    assert_eq!(nodes, [1, 7].into(), "each node is asked once");
-    assert_eq!(sent.len(), 2);
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
+        let hit = self.reply.take().map(|f| (f, self.now));
+        self.now += if hit.is_some() {
+            Duration::ZERO
+        } else {
+            timeout
+        };
+        Ok(hit)
+    }
+    fn now(&self) -> Instant {
+        self.now
+    }
+}
+
+#[test]
+fn an_idle_rmd_drive_is_found_by_its_status_query_and_its_error_flags_are_reported() {
+    let mut bus = Rmd {
+        now: Instant::now(),
+        reply: None,
+        error_flags: 0x0004,
+    };
+    let r = scan(
+        &mut bus,
+        &layout(&["rmd:3"]).joints,
+        BUDGET,
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    assert_eq!(
+        (r.nodes[0].vendor, r.nodes[0].id, r.nodes[0].error),
+        ("rmd", 3, Some(4))
+    );
+    assert_eq!(r.findings, [Finding::DriveError { id: 3, error: 4 }]);
+    let mut bus = Rmd {
+        error_flags: 0,
+        ..bus
+    };
+    let r = scan(
+        &mut bus,
+        &layout(&["rmd:3"]).joints,
+        BUDGET,
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    assert!(r.matches(), "{:?}", r.findings);
 }

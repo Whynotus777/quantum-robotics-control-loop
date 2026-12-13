@@ -1,10 +1,13 @@
-//! Read-only bus scan: listens on one CAN interface, asks only ODrive nodes for their version (a query that changes nothing), identifies drives by what they send, and compares them with a layout, so day-one bring-up shows what is wired before any motion is commanded.
+//! Read-only bus scan: listens on one CAN interface, asks ODrive, RMD and CANopen nodes read-only questions (ODrive Get_Version, RMD read-status 0x9A, SDO uploads of the CANopen identity), identifies drives by what they send, and compares them with a layout, so day-one bring-up shows what is wired before any motion is commanded.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::ak_servo::ServoScale;
 use super::bus_load::BusBudget;
+use super::cia402::{
+    decode_sdo_reply, sdo_upload_request, SdoReply, DEVICE_TYPE, HEARTBEAT, IDENTITY,
+};
 use super::cubemars::{Gains, Range};
 use super::layout::{Joint, Vendor};
 use super::myactuator::RMD_X8_NM_PER_A;
@@ -29,8 +32,75 @@ pub fn vendor_name(v: Vendor) -> &'static str {
         Vendor::Ak => "ak",
         Vendor::AkServo => "ak-servo",
         Vendor::Rmd => "rmd",
+        Vendor::Cia402 => "cia402",
         Vendor::Generic => "generic",
     }
+}
+
+/// The CANopen identity of a node: device type (0x1000) and the identity object (0x1018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Identity {
+    pub device_type: Option<u32>,
+    pub vendor_id: Option<u32>,
+    pub product_code: Option<u32>,
+    pub revision: Option<u32>,
+    pub serial: Option<u32>,
+}
+
+impl Identity {
+    fn set(&mut self, slot: usize, v: u32) {
+        *[
+            &mut self.device_type,
+            &mut self.vendor_id,
+            &mut self.product_code,
+            &mut self.revision,
+            &mut self.serial,
+        ][slot] = Some(v);
+    }
+
+    /// The device profile number in the low word of the device type; 402 for a drive.
+    pub fn profile(&self) -> Option<u16> {
+        self.device_type.map(|t| t as u16)
+    }
+}
+
+/// The objects read from a CANopen node, in order.
+const IDENTITY_READS: [(u16, u8); 5] = [
+    (DEVICE_TYPE, 0),
+    (IDENTITY, 1),
+    (IDENTITY, 2),
+    (IDENTITY, 3),
+    (IDENTITY, 4),
+];
+
+/// MyActuator RMD-X 'Read Motor Status 1 and Error Flag' (0x9A), protocol V3.91 section 2.14 (https://teika-machine.co.jp/wp-content/uploads/2024/10/RMD-X-Motor-Motion-Protocol-V3.91.pdf): it only reads temperature, voltage and error flags, and is sent to 0x140 + id.
+fn rmd_status_request(id: u8) -> Frame {
+    Frame {
+        id: 0x140 + u32::from(id),
+        len: 8,
+        data: [0x9A, 0, 0, 0, 0, 0, 0, 0],
+        extended: false,
+    }
+}
+
+/// The reply to it (0x240 + id, data[0] = 0x9A): the node id and its 16-bit error flags (data[6..8]).
+fn rmd_status(f: &Frame) -> Option<(u8, u16)> {
+    let ok = !f.extended && f.len == 8 && f.data[0] == 0x9A && (0x241..=0x260).contains(&f.id);
+    ok.then(|| {
+        (
+            (f.id - 0x240) as u8,
+            u16::from_le_bytes([f.data[6], f.data[7]]),
+        )
+    })
+}
+
+/// The CANopen node a frame comes from: a heartbeat, or the SDO reply of a node this scan asked.
+fn canopen_node(f: &Frame, queried: &BTreeSet<(&'static str, u8)>) -> Option<u8> {
+    let node = (f.id & 0x7F) as u8;
+    let heartbeat =
+        f.id & 0x780 == HEARTBEAT && f.len == 1 && matches!(f.data[0], 0 | 4 | 5 | 0x7F);
+    let reply = decode_sdo_reply(f).is_some() && queried.contains(&("cia402", node));
+    (!f.extended && node != 0 && (heartbeat || reply)).then_some(node)
 }
 
 /// One drive seen on the bus.
@@ -43,6 +113,8 @@ pub struct Node {
     /// ODrive only: Axis_Error and axis state from its heartbeat.
     pub error: Option<u32>,
     pub state: Option<u8>,
+    /// CANopen only: objects 0x1000 and 0x1018 read by SDO upload.
+    pub identity: Identity,
     pub frames: u64,
 }
 
@@ -67,6 +139,11 @@ pub enum Finding {
         error: u32,
     },
     /// The firmware is not in the endpoint table, so its parameters cannot be written (see odrive_endpoints).
+    /// A CANopen node whose device type is not CiA 402.
+    NotCia402 {
+        id: u8,
+        device_type: u32,
+    },
     FirmwareNotSupported {
         id: u8,
         why: String,
@@ -121,6 +198,18 @@ fn node_json(n: &Node) -> String {
             v.unreleased != 0
         );
     }
+    let i = n.identity;
+    for (name, v) in [
+        ("device_type", i.device_type),
+        ("vendor_id", i.vendor_id),
+        ("product_code", i.product_code),
+        ("revision", i.revision),
+        ("serial", i.serial),
+    ] {
+        if let Some(v) = v {
+            s += &format!(",\"{name}\":{v}");
+        }
+    }
     if let Some(e) = n.error {
         s += &format!(",\"error\":{e}");
     }
@@ -144,6 +233,9 @@ fn finding_json(f: &Finding) -> String {
         Finding::DriveError { id, error } => {
             format!("{{\"kind\":\"drive_error\",\"id\":{id},\"error\":{error}}}")
         }
+        Finding::NotCia402 { id, device_type } => format!(
+            "{{\"kind\":\"not_cia402\",\"id\":{id},\"device_type\":{device_type}}}"
+        ),
         Finding::FirmwareNotSupported { id, why } => format!(
             "{{\"kind\":\"firmware_not_supported\",\"id\":{id},\"why\":\"{}\"}}",
             why.replace('\\', "\\\\").replace('"', "'")
@@ -204,7 +296,7 @@ impl Others {
 }
 
 /// Listens for `window` and reports what answered, against the joints of the layout on this bus.
-/// Sends only Get_Version, and only to ODrive nodes: those the layout names or that already sent an ODrive frame. Every other vendor is identified passively, so a drive that does not stream feedback by itself is reported missing.
+/// Sends only those read queries, and only to nodes the layout names or that already announced themselves (an ODrive frame, a CANopen heartbeat). AK, AK servo and generic drives are identified passively, so one that does not stream feedback by itself is reported missing.
 pub fn scan<B: FrameBus>(
     bus: &mut B,
     expected: &[Joint],
@@ -215,16 +307,37 @@ pub fn scan<B: FrameBus>(
     let end = start + window;
     let others = Others::new();
     let mut nodes: BTreeMap<(&'static str, u8), Node> = BTreeMap::new();
-    let mut queried = BTreeSet::new();
-    fn ask<B: FrameBus>(bus: &mut B, node: u8, queried: &mut BTreeSet<u8>) -> Result<(), IoError> {
-        if queried.insert(node) {
-            bus.send(&version_request(node))
+    let mut queried: BTreeSet<(&'static str, u8)> = BTreeSet::new();
+    // CANopen identity objects are read one at a time (an SDO server answers one request before the next): the position in IDENTITY_READS each node is at.
+    let mut canopen_next: BTreeMap<u8, usize> = BTreeMap::new();
+    fn ask<B: FrameBus>(
+        bus: &mut B,
+        key: (&'static str, u8),
+        frame: Frame,
+        queried: &mut BTreeSet<(&'static str, u8)>,
+    ) -> Result<(), IoError> {
+        if queried.insert(key) {
+            bus.send(&frame)
         } else {
             Ok(())
         }
     }
-    for j in expected.iter().filter(|j| j.vendor == Vendor::Odrive) {
-        ask(bus, j.id, &mut queried)?;
+    for j in expected {
+        match j.vendor {
+            Vendor::Odrive => ask(bus, ("odrive", j.id), version_request(j.id), &mut queried)?,
+            Vendor::Rmd => ask(bus, ("rmd", j.id), rmd_status_request(j.id), &mut queried)?,
+            Vendor::Cia402 => {
+                canopen_next.insert(j.id, 1);
+                let (index, sub) = IDENTITY_READS[0];
+                ask(
+                    bus,
+                    ("cia402", j.id),
+                    sdo_upload_request(j.id, index, sub),
+                    &mut queried,
+                )?;
+            }
+            _ => {}
+        }
     }
     let (mut frames, mut bits) = (0u64, 0u64);
     while let Some(left) = end
@@ -234,12 +347,16 @@ pub fn scan<B: FrameBus>(
         let Some(f) = bus.recv(left)? else { break };
         frames += 1;
         bits += budget.wire_bits(&f);
-        let found = match odrive_node(&f) {
-            Some(id) => ("odrive", id),
-            None => match others.classify(&f) {
-                Some(found) => found,
-                None => continue,
-            },
+        let found = if let Some((id, _)) = rmd_status(&f) {
+            ("rmd", id)
+        } else if let Some(id) = canopen_node(&f, &queried) {
+            ("cia402", id)
+        } else if let Some(id) = odrive_node(&f) {
+            ("odrive", id)
+        } else if let Some(found) = others.classify(&f) {
+            found
+        } else {
+            continue;
         };
         let node = nodes.entry(found).or_insert(Node {
             vendor: found.0,
@@ -247,19 +364,40 @@ pub fn scan<B: FrameBus>(
             version: None,
             error: None,
             state: None,
+            identity: Identity::default(),
             frames: 0,
         });
         node.frames += 1;
-        if found.0 == "odrive" {
-            if let Some((_, v)) = decode_version(&f) {
-                node.version = Some(v);
-            } else if f.id & 0x1F == CMD_HEARTBEAT {
-                node.error = Some(u32::from_le_bytes([
-                    f.data[0], f.data[1], f.data[2], f.data[3],
-                ]));
-                node.state = Some(f.data[4]);
+        match found.0 {
+            "rmd" => node.error = rmd_status(&f).map(|(_, e)| u32::from(e)),
+            "cia402" => {
+                let reply = decode_sdo_reply(&f);
+                if let Some((_, index, sub, SdoReply::Value(v))) = reply {
+                    if let Some(slot) = IDENTITY_READS.iter().position(|&k| k == (index, sub)) {
+                        node.identity.set(slot, v);
+                    }
+                }
+                // The first read goes out on discovery (or with the layout's queries); each later one answers a reply.
+                if reply.is_some() || queried.insert(found) {
+                    let at = canopen_next.entry(found.1).or_insert(0);
+                    if let Some(&(index, sub)) = IDENTITY_READS.get(*at) {
+                        bus.send(&sdo_upload_request(found.1, index, sub))?;
+                    }
+                    *at += 1;
+                }
             }
-            ask(bus, found.1, &mut queried)?;
+            "odrive" => {
+                if let Some((_, v)) = decode_version(&f) {
+                    node.version = Some(v);
+                } else if f.id & 0x1F == CMD_HEARTBEAT {
+                    node.error = Some(u32::from_le_bytes([
+                        f.data[0], f.data[1], f.data[2], f.data[3],
+                    ]));
+                    node.state = Some(f.data[4]);
+                }
+                ask(bus, found, version_request(found.1), &mut queried)?;
+            }
+            _ => {}
         }
     }
     let seconds = bus.now().saturating_duration_since(start).as_secs_f64();
@@ -303,6 +441,16 @@ fn compare(nodes: &[Node], expected: &[Joint]) -> Vec<Finding> {
         }
         if let Some(error) = n.error.filter(|&e| e != 0) {
             out.push(Finding::DriveError { id: n.id, error });
+        }
+        if let Some(t) = n
+            .identity
+            .device_type
+            .filter(|_| n.identity.profile() != Some(402))
+        {
+            out.push(Finding::NotCia402 {
+                id: n.id,
+                device_type: t,
+            });
         }
         if let Some(Err(e)) = n.version.map(lookup) {
             out.push(Finding::FirmwareNotSupported {

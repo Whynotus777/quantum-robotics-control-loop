@@ -80,6 +80,9 @@ impl<const N: usize> SimDrive<N> {
             }
         }
         while let Some(frame) = bus.recv(Duration::ZERO)? {
+            if let Some(reply) = self.side.respond(&frame) {
+                bus.send(&reply)?;
+            }
             match self.side.decode_host(&frame) {
                 Some(DriveMsg::Command(j, c)) if j < N => self.target[j] = c,
                 Some(DriveMsg::Estop(_)) => self.motor.emergency_stop()?,
@@ -93,6 +96,7 @@ impl<const N: usize> SimDrive<N> {
         }
         self.motor.write(&torque)?;
         let s = self.sensor.read()?;
+        let due = self.side.feedback_due();
         let pinned = |j: usize| self.motor.0.lock().is_ok_and(|p| p.pinned(j));
         for (j, &applied) in torque.iter().enumerate() {
             let torque_nm = if pinned(j) && applied != 0.0 {
@@ -105,7 +109,12 @@ impl<const N: usize> SimDrive<N> {
                 velocity_rad_s: s.velocities[j],
                 torque_nm,
             };
-            bus.send(&self.side.encode_feedback(j, &fb))?;
+            if due {
+                if let Some(aux) = self.side.encode_aux(j, &fb) {
+                    bus.send(&aux)?;
+                }
+                bus.send(&self.side.encode_feedback(j, &fb))?;
+            }
         }
         Ok(())
     }

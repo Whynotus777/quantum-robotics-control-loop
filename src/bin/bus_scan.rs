@@ -1,11 +1,11 @@
-//! Day-one bring-up scan: listens on a CAN interface, finds which drives answer, and compares them with a layout file, sending only ODrive Get_Version queries so no drive is armed or moved.
+//! Day-one bring-up scan: listens on a CAN interface, finds which drives answer, and compares them with a layout file, sending only read queries (ODrive Get_Version, RMD read-status 0x9A, CANopen SDO uploads) so no drive is armed or moved.
 //!
 //! ```text
 //! bus_scan --can can0 --layout robot.layout [--bus 0] [--seconds 2] [--json scan.json]
 //! ```
 //!
 //! Prints node id, vendor, firmware, state, error and the observed bus load, and every difference from the layout (missing, extra, wrong vendor, drive error, unsupported firmware).
-//! Exit status: 0 when the bus matches the layout, 1 when it does not, 2 on bad arguments. Only ODrive reports a version; every other vendor is identified passively, so it must be streaming feedback to be seen.
+//! Exit status: 0 when the bus matches the layout, 1 when it does not, 2 on bad arguments. ODrive, RMD and CANopen (CiA 402) nodes are asked; AK, AK servo and generic drives are identified passively, so they must be streaming feedback to be seen.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -61,8 +61,15 @@ fn run(args: &[String]) -> Result<bool, String> {
         let fw = n.version.map_or("-".into(), |v| {
             format!("{}.{}.{}", v.fw[0], v.fw[1], v.fw[2])
         });
+        let i = n.identity;
+        let who = i.vendor_id.map_or(String::new(), |v| {
+            format!(
+                " vendor {v:#x} product {:?} revision {:?} serial {:?}",
+                i.product_code, i.revision, i.serial
+            )
+        });
         println!(
-            "  {:9} id {:3}  fw {fw:9} error {:?}  {} frames",
+            "  {:9} id {:3}  fw {fw:9} error {:?}  {} frames{who}",
             n.vendor, n.id, n.error, n.frames
         );
     }
@@ -78,6 +85,11 @@ fn run(args: &[String]) -> Result<bool, String> {
                 println!("  MISMATCH id {id}: layout says {expected}, bus has {found}")
             }
             Finding::DriveError { id, error } => println!("  ERROR    id {id}: {error:#x}"),
+            Finding::NotCia402 { id, device_type } => {
+                println!(
+                    "  PROFILE  id {id}: CANopen device type {device_type:#010x} is not CiA 402"
+                )
+            }
             Finding::FirmwareNotSupported { id, why } => println!("  FIRMWARE id {id}: {why}"),
         }
     }

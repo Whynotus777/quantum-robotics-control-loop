@@ -7,6 +7,7 @@
 pub mod ak_servo;
 pub mod bringup;
 pub mod bus_load;
+pub mod cia402;
 pub mod cubemars;
 pub mod detection;
 pub mod driver;
@@ -24,6 +25,7 @@ pub mod scan;
 pub mod scenarios;
 pub mod schedule;
 pub mod shard;
+pub mod sim_cia402;
 pub mod sim_drive;
 pub mod sim_odrive;
 pub mod simrun;
@@ -234,6 +236,10 @@ pub trait JointCodec {
     fn arm(&self, _joint: usize, _mode: ControlMode) -> Vec<Frame> {
         Vec::new()
     }
+    /// A frame the motor driver sends once per cycle on the bus of joint 'joint' after the commands (CANopen SYNC); none by default.
+    fn sync_frame(&self, _joint: usize) -> Option<Frame> {
+        None
+    }
 }
 
 /// The drive's half of a vendor layout, for simulated drives and tests: read the host's frames, write the drive's replies.
@@ -242,4 +248,16 @@ pub trait DriveSide {
     fn decode_host(&self, f: &Frame) -> Option<DriveMsg>;
     /// The frame this vendor's drive sends back with its measurement.
     fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame;
+    /// The reply to a host frame that asks a question (a CANopen SDO); none by default.
+    fn respond(&self, _f: &Frame) -> Option<Frame> {
+        None
+    }
+    /// A second frame sent just before the feedback frame, for a vendor that spreads one measurement over two.
+    fn encode_aux(&self, _joint: usize, _fb: &JointFeedback) -> Option<Frame> {
+        None
+    }
+    /// Whether this tick sends feedback at all: a drive paced by SYNC answers only after one; asked once per tick.
+    fn feedback_due(&self) -> bool {
+        true
+    }
 }

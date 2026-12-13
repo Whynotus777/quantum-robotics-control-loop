@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use super::ak_servo::{AkServo, ServoScale, STATUS_HZ};
 use super::bus_load::{AxisTraffic, BusBudget, BusLoad, Framing, Stream};
+use super::cia402::Cia402;
 use super::cubemars::{Ak, Gains, Model, Range};
 use super::detection::Detection;
 use super::myactuator::{Rmd, RMD_X8_NM_PER_A};
@@ -65,6 +66,8 @@ pub enum Vendor {
     Ak,
     AkServo,
     Rmd,
+    /// A CANopen CiA 402 servo (see cia402.rs).
+    Cia402,
     Generic,
 }
 
@@ -311,7 +314,9 @@ impl Vendor {
     /// Whether the vendor's codec decodes an encoder-index flag; none does (ODrive's CANSimple messages carry none), so index homing would only time out.
     const fn reports_index(self) -> bool {
         match self {
-            Self::Odrive | Self::Ak | Self::AkServo | Self::Rmd | Self::Generic => false,
+            Self::Odrive | Self::Ak | Self::AkServo | Self::Rmd | Self::Cia402 | Self::Generic => {
+                false
+            }
         }
     }
 
@@ -321,6 +326,7 @@ impl Vendor {
             "ak" => Self::Ak,
             "ak-servo" => Self::AkServo,
             "rmd" => Self::Rmd,
+            "cia402" => Self::Cia402,
             "generic" => Self::Generic,
             _ => return None,
         })
@@ -332,6 +338,7 @@ impl Vendor {
             Self::Ak => "ak",
             Self::AkServo => "ak-servo",
             Self::Rmd => "rmd",
+            Self::Cia402 => "cia402",
             Self::Generic => "generic",
         }
     }
@@ -343,13 +350,14 @@ impl Vendor {
             Self::Ak => Ak::<1>::new([id], Range::AK70_10, Gains::default()).map(drop),
             Self::AkServo => AkServo::<1>::new([id], ServoScale::default()).map(drop),
             Self::Rmd => Rmd::<1>::new([id], RMD_X8_NM_PER_A, 0).map(drop),
+            Self::Cia402 => Cia402::<1>::new([id], 1.0).map(drop),
             Self::Generic => Ok(()),
         }
     }
 
     /// Whether the drive answers each command (its silence is then judged by the sensor timeout) rather than streaming on its own clock.
     fn command_driven(self) -> bool {
-        matches!(self, Self::Ak | Self::Rmd | Self::Generic)
+        matches!(self, Self::Ak | Self::Rmd | Self::Cia402 | Self::Generic)
     }
 
     /// What one joint commanded at `hz` puts on the bus, and the detector that watches its drive.
@@ -365,7 +373,7 @@ impl Vendor {
                     .traffic(hz, STATUS_HZ),
                 Detection::AK_SERVO,
             ),
-            Self::Ak | Self::Rmd | Self::Generic => {
+            Self::Ak | Self::Rmd | Self::Cia402 | Self::Generic => {
                 let stream = Stream {
                     len: 8,
                     hz,
@@ -374,10 +382,19 @@ impl Vendor {
                 let period = hz.recip();
                 let tolerance = SafetyConfig::default().sensor_timeout.as_secs_f64() / period;
                 let period = Duration::from_secs_f64(period);
+                // CiA 402: the TPDO1 status, the 4-byte TPDO2 velocity and the SYNC (counted per drive, though one serves a bus).
+                let background = match self {
+                    Self::Cia402 => vec![
+                        stream,
+                        Stream { len: 4, ..stream },
+                        Stream { len: 0, ..stream },
+                    ],
+                    _ => vec![stream],
+                };
                 (
                     AxisTraffic {
                         command: stream,
-                        background: vec![stream],
+                        background,
                     },
                     Detection {
                         estimate_period: period,
