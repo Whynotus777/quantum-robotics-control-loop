@@ -20,7 +20,7 @@ cargo test -q --release --features socketcan --test can_vcan -- --ignored --test
 
 target/release/examples/can_sim_drive --can "$CAN_IF" --seconds $((SECONDS_RUN + 2)) &
 drive=$!; trap 'kill "$drive" 2>/dev/null || true' EXIT
-sleep 0.5
+sleep 2
 out="$(target/release/control_loop_demo --can "$CAN_IF" --seconds "$SECONDS_RUN")"; echo "$out"
 grep -q 'safety *: Running' <<<"$out" || { echo "FAIL: loop did not finish Running over $CAN_IF" >&2; exit 1; }
 echo "OK: demo ran over $CAN_IF"
