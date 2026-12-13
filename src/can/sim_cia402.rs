@@ -54,6 +54,8 @@ struct Axis {
     rpdo_last: Option<Instant>,
     /// The abort reaction has run and no host sign of life has come since.
     aborted: bool,
+    /// How many times the drive reacted to a silent host by leaving its running state.
+    aborts: u32,
 }
 
 impl Axis {
@@ -145,6 +147,7 @@ impl<const N: usize> SimCia402<N> {
             hb_last: None,
             rpdo_last: None,
             aborted: false,
+            aborts: 0,
         };
         Self {
             ids,
@@ -181,6 +184,11 @@ impl<const N: usize> SimCia402<N> {
 
     pub fn state(&self, joint: usize) -> State {
         self.inner.lock().expect("sim").axes[joint].state
+    }
+
+    /// How many times joint 'joint' left its running state because the host fell silent.
+    pub fn aborts(&self, joint: usize) -> u32 {
+        self.inner.lock().expect("sim").axes[joint].aborts
     }
 
     pub fn operational(&self, joint: usize) -> bool {
@@ -342,7 +350,9 @@ impl<const N: usize> DriveSide for SimCia402<N> {
             let rpdo_lost = silent(a.rpdo_last, a.object((0x1400, 5)).map_or(0, u64::from));
             if (heartbeat_lost || rpdo_lost) && !a.aborted {
                 a.aborted = true;
+                let before = a.state;
                 a.abort();
+                a.aborts += u32::from(a.state != before);
                 commands.push(DriveMsg::Command(j, a.state.hold()));
             }
         }

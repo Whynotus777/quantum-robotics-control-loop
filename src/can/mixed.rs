@@ -77,6 +77,13 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
         }
     }
 
+    fn ready(&self, joint: usize) -> bool {
+        match joint.checked_sub(self.split) {
+            None => self.first.ready(joint),
+            Some(j) => self.second.ready(j),
+        }
+    }
+
     fn settle_frame(&self, joint: usize) -> Option<Frame> {
         match joint.checked_sub(self.split) {
             None => self.first.settle_frame(joint),

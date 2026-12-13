@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use crate::can::bringup::{first_motion_timed, Plan};
 use crate::can::cia402::{
-    config_writes, configure, read_object, tripped, Cia402, STATE_MASK_HIGH, SW_ENABLED,
+    config_writes, configure, read_object, tripped, Cia402, DEFAULT_GUARD_MS, STATE_MASK_HIGH,
+    SW_ENABLED,
 };
 use crate::can::layout::{Joint, Layout, Vendor};
 use crate::can::myactuator::RMD_X8_NM_PER_A;
@@ -36,6 +37,8 @@ const PROTECT_MS: u32 = RMD_PROTECT_MS;
 
 /// Reads per cycle of a one-joint sensor on a bus that carries up to 4 drives.
 const BURST: usize = 8;
+/// How long a jog waits for the drive to reach a state in which it acts on commands (the silence stage waits 3 s for the same state).
+const READY_WITHIN_S: f64 = 3.0;
 
 /// A jog that moves the joint less than this proved nothing (the plan asks for 0.05 rad; the real-time vcan run moves 0.017).
 const MIN_JOG_RAD: f64 = 0.01;
@@ -407,8 +410,8 @@ impl<S: SensorInput<1>, B: CommandBus, C: JointCodec> SensorInput<1> for Beat<S,
     }
 }
 
-/// How long a stage may only read before it feeds the drive's command watchdog: half of [PROTECT_MS].
-const KEEPALIVE_AFTER: Duration = Duration::from_millis(PROTECT_MS as u64 / 2);
+/// How long a stage may only read before it feeds the drive's command watchdog: half of the shortest timeout in use, a CiA 402 drive's default 100 ms RPDO deadline (an ODrive's is 200 ms).
+const KEEPALIVE_AFTER: Duration = Duration::from_millis(DEFAULT_GUARD_MS as u64 / 2);
 
 /// When the host last wrote a command, shared by the wrappers of one stage so the sensor side knows how long the motor side has been quiet.
 #[derive(Clone)]
@@ -536,6 +539,7 @@ impl<S: Site> Jog<'_, S> {
             .wait_for_feedback(Duration::from_secs(2))
             .map_err(|e| format!("no feedback: {}", e.kind))?;
         let last = LastWrite::new(clock.now());
+        let sensor = Burst(sensor);
         let mut motor = Noting {
             inner: CanMotor::<_, _, 1>::new(tx, codec.clone()).with_modes([ControlMode::Torque]),
             last: last.clone(),
@@ -551,7 +555,7 @@ impl<S: Site> Jog<'_, S> {
         let worst = Arc::new(AtomicU64::new(0));
         let beat = Beat {
             inner: Feeding {
-                inner: Burst(sensor),
+                inner: sensor,
                 bus: self.site.pair()?.1,
                 codec: codec.clone(),
                 last,
@@ -561,12 +565,30 @@ impl<S: Site> Jog<'_, S> {
             codec: codec.clone(),
             cycle: 0,
         };
-        let guard = DecelGuard {
+        let mut guard = DecelGuard {
             inner: beat,
             limit: o.decel_rad_s2,
             history: Vec::new(),
             worst: worst.clone(),
         };
+        // A CiA 402 drive holds torque until it is enabled, and a loaded host can take longer than the arming settle to get it there: wait, holding zero, rather than jog a drive that cannot move.
+        let mut next = clock.now();
+        let mut ready_for = 0;
+        for _ in 0..(READY_WITHIN_S * o.hz) as usize {
+            ready_for = if codec.ready(0) { ready_for + 1 } else { 0 };
+            if ready_for as f64 >= 0.1 * o.hz {
+                break;
+            }
+            next += Duration::from_secs_f64(1.0 / o.hz);
+            clock.sleep_until(next, Duration::ZERO);
+            motor.write(&[0.0]).map_err(io)?;
+            let _ = guard.read();
+        }
+        if ready_for == 0 {
+            return Err(format!(
+                "the drive was not ready to act on commands within {READY_WITHIN_S} s"
+            ));
+        }
         let out = first_motion_timed(
             &clock,
             guard,

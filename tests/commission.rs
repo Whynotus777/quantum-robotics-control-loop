@@ -99,6 +99,17 @@ fn a_cia402_bus_passes_every_stage_and_the_report_says_so() {
     assert_eq!(stage(&r, "host_silence").joints.len(), 3);
 }
 
+/// The host must never fall silent except in the host-silence proof: each drive's reaction to a silent host (RPDO deadline, consumer heartbeat) fires exactly once, there.
+#[test]
+fn only_the_host_silence_proof_makes_a_cia402_drive_react_to_a_silent_host() {
+    let sim = SimCia402::new([1, 2, 3], [Units::new(5.0); 3]);
+    let layout = layout("cia402", "rated=5");
+    let r = commission(Box::new(sim.clone()), &layout, true, false);
+    assert_eq!(r.verdict(), Verdict::Pass, "{}", r.to_json());
+    let aborts: Vec<_> = (0..3).map(|j| sim.aborts(j)).collect();
+    assert_eq!(aborts, [1, 1, 1], "{}", r.to_json());
+}
+
 #[test]
 fn a_dry_run_scans_and_checks_firmware_and_does_nothing_else() {
     let (side, layout) = cia();

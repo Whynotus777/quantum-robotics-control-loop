@@ -258,6 +258,15 @@ impl<const N: usize> Cia402<N> {
 }
 
 impl<const N: usize> JointCodec for Cia402<N> {
+    /// A zero-torque command (a hold until the drive is enabled): every RPDO feeds the drive's RPDO deadline.
+    fn settle_frame(&self, joint: usize) -> Option<Frame> {
+        Some(self.encode_command(joint, &JointCommand::torque(0.0)))
+    }
+
+    fn ready(&self, joint: usize) -> bool {
+        self.statusword(joint) & STATE_MASK_HIGH == SW_ENABLED
+    }
+
     fn encode_command(&self, joint: usize, c: &JointCommand) -> Frame {
         let sw = self.statusword(joint);
         // Until the drive is enabled, hold: the actual position, no speed, no torque.
