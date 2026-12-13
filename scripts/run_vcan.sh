@@ -16,7 +16,7 @@ for ifc in "$CAN_IF" "$CAN_IF2"; do
 done
 
 cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo
-cargo test -q --release --features socketcan --test can_vcan -- --ignored
+cargo test -q --release --features socketcan --test can_vcan -- --ignored --test-threads=1
 
 target/release/examples/can_sim_drive --can "$CAN_IF" --seconds $((SECONDS_RUN + 2)) &
 drive=$!; trap 'kill "$drive" 2>/dev/null || true' EXIT

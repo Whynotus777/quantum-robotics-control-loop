@@ -146,9 +146,13 @@ fn one_loop_reads_and_commands_across_two_real_sockets() {
 #[test]
 #[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
 fn a_frame_carries_the_kernels_arrival_stamp_not_the_read_time() {
-    let (mut tx, mut rx) = (bus(&[]), bus(&[]));
+    let probe = RxFilter {
+        id: 0x7F1,
+        mask: 0x7FF,
+    };
+    let (mut tx, mut rx) = (bus(&[]), bus(&[probe]));
     let frame = Frame {
-        id: 0x140,
+        id: 0x7F1,
         len: 0,
         data: [0; 8],
     };
