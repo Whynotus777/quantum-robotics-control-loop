@@ -5,6 +5,7 @@
 //! loop's traits on top. A vendor codec (CubeMars, ODrive, ...) is one more module implementing [`JointCodec`].
 
 pub mod bus_load;
+pub mod detection;
 pub mod driver;
 pub mod fleet;
 pub mod generic;

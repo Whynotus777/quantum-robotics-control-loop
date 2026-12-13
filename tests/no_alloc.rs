@@ -4,6 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Duration;
 
+use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::driver::FaultPolicy;
 use quantum_control_core::can::scenarios::{Rig, RigConfig};
 use quantum_control_core::can::sim_odrive::SimOdriveConfig;
@@ -172,32 +173,57 @@ fn a_tick_with_telemetry_attached_allocates_nothing() {
     assert_silent(&sensor, 1500, "telemetry hand-off");
 }
 
-/// Twelve axes on one bus under the per-group isolation policy, the largest and most branchy tick the rigs offer.
+/// Twelve axes on one bus under per-group isolation with fast detection, and an estimate feed that dies mid-run, so the
+/// ticks that detect, contain and e-stop the faulted group are inside what is measured.
 #[test]
-fn a_twelve_axis_tick_with_fault_isolation_allocates_nothing() {
+fn a_twelve_axis_tick_through_fault_detection_and_isolation_allocates_nothing() {
     let rig = Rig::<12>::build(RigConfig {
-        loop_hz: 250.0,
+        loop_hz: 160.0,
+        detection: Detection {
+            heartbeat_period: Duration::from_millis(10),
+            ..Detection::FAST
+        },
         policy: FaultPolicy::AxisGroups([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]),
         ..Default::default()
     })
-    .expect("12 axes at 250 Hz fit 1 Mbit/s");
-    let (cfg, mut controller) = (config(250.0, 750), rig.controller());
+    .expect("12 axes at 160 Hz fit 1 Mbit/s");
+    let (cfg, mut controller) = (config(160.0, 480), rig.controller());
     let Rig {
         node,
         sensor,
         mut motor,
+        faults,
         ..
     } = rig;
-    let mut sensor = Probe::new(sensor, 750);
-    run_loop(
-        &cfg,
-        &mut sensor,
-        &mut motor,
-        &mut controller,
-        &mut lenient(),
-        &mut |_| [1.0; 12],
-        &StopFlag::new(),
+    let mut sensor = Probe::new(sensor, 480);
+    let report = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            node.mute_estimates(0, true);
+        });
+        run_loop(
+            &cfg,
+            &mut sensor,
+            &mut motor,
+            &mut controller,
+            &mut lenient(),
+            &mut |_| [1.0; 12],
+            &StopFlag::new(),
+        )
+        .0
+    });
+    assert_eq!(
+        faults.mask(),
+        0b11_1111,
+        "the faulted group was isolated during the measured ticks"
     );
-    drop(node);
-    assert_silent(&sensor, 750, "12 axes with fault isolation");
+    assert!(
+        report.estop_reason.is_none(),
+        "the other group kept running"
+    );
+    assert_silent(
+        &sensor,
+        480,
+        "12 axes through fault detection and isolation",
+    );
 }

@@ -26,6 +26,7 @@
 use std::time::Duration;
 
 use quantum_control_core::can::bus_load::BusBudget;
+use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
 use quantum_control_core::can::ODrive;
 use quantum_control_core::rt::{self, RtConfig};
@@ -49,12 +50,19 @@ fn parse_nodes(list: &str) -> [u8; JOINTS] {
         .unwrap_or_else(|_| panic!("--odrive needs {JOINTS} comma-separated node ids"))
 }
 
+/// The ODrive axes of a `--can` run: node ids, whether to arm them first, and how fast faults must be seen.
+#[cfg_attr(not(feature = "socketcan"), allow(dead_code))] // only the SocketCAN build reads it
+struct Odrive {
+    nodes: [u8; JOINTS],
+    arm: bool,
+    detection: Detection,
+}
+
 /// The same loop over SocketCAN: feedback must arrive within a quarter period, or the watchdog e-stops.
 #[cfg(feature = "socketcan")]
 fn run_can(
     ifname: &str,
-    odrive: Option<[u8; JOINTS]>,
-    arm: bool,
+    odrive: Option<Odrive>,
     cfg: &LoopConfig,
     controller: &mut PdController<JOINTS>,
     watchdog: &mut Watchdog<JOINTS>,
@@ -63,7 +71,12 @@ fn run_can(
     use quantum_control_core::can::socket::SocketBus;
     use quantum_control_core::can::{ControlMode, FrameBus, GenericV1, ODrive};
 
-    let Some(nodes) = odrive else {
+    let Some(Odrive {
+        nodes,
+        arm,
+        detection,
+    }) = odrive
+    else {
         return run_over(
             ifname, GenericV1, None, cfg, controller, watchdog, setpoints,
         );
@@ -79,16 +92,22 @@ fn run_can(
         // Let each axis's next heartbeat report the new state before the loop starts judging it.
         std::thread::sleep(Duration::from_millis(500));
     }
-    // Three and a half default heartbeat periods: a silent drive e-stops even while its estimates keep coming.
-    let health = Some(Duration::from_millis(350));
-    run_over(ifname, codec, health, cfg, controller, watchdog, setpoints)
+    run_over(
+        ifname,
+        codec,
+        Some(detection),
+        cfg,
+        controller,
+        watchdog,
+        setpoints,
+    )
 }
 
 #[cfg(feature = "socketcan")]
 fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     ifname: &str,
     codec: C,
-    health_timeout: Option<Duration>,
+    detection: Option<Detection>,
     cfg: &LoopConfig,
     controller: &mut PdController<JOINTS>,
     watchdog: &mut Watchdog<JOINTS>,
@@ -107,8 +126,10 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
         .collect();
     // The motor socket only transmits.
     let mut sensor = CanSensor::<_, _, JOINTS>::new(open(&filters), codec, cfg.period() / 4);
-    if let Some(timeout) = health_timeout {
-        sensor = sensor.with_health_timeout(timeout);
+    if let Some(d) = detection {
+        sensor = sensor
+            .with_health_timeout(d.heartbeat_timeout())
+            .with_feedback_timeout(d.estimate_timeout());
     }
     let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), codec);
     run_loop(
@@ -125,8 +146,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
 #[cfg(not(feature = "socketcan"))]
 fn run_can(
     _: &str,
-    _: Option<[u8; JOINTS]>,
-    _: bool,
+    _: Option<Odrive>,
     _: &LoopConfig,
     _: &mut PdController<JOINTS>,
     _: &mut Watchdog<JOINTS>,
@@ -208,33 +228,64 @@ fn bus_budget(args: &[String]) -> BusBudget {
     )
 }
 
+/// Drive signal timing: `--detect default|fast` (10/100 ms or 5/6 ms estimate/heartbeat periods), then `--est-ms`, `--hb-ms` and `--misses` override.
+fn detection(args: &[String]) -> Detection {
+    let mut d = match arg(args, "--detect").as_deref() {
+        None | Some("default") => Detection::ODRIVE_DEFAULT,
+        Some("fast") => Detection::FAST,
+        Some(other) => {
+            eprintln!("--detect {other:?}: use default or fast");
+            std::process::exit(2);
+        }
+    };
+    let ms = |name: &str| {
+        arg(args, name).map(|v| Duration::from_millis(v.parse().expect("period in ms")))
+    };
+    d.estimate_period = ms("--est-ms").unwrap_or(d.estimate_period);
+    d.heartbeat_period = ms("--hb-ms").unwrap_or(d.heartbeat_period);
+    d.miss_tolerance =
+        arg(args, "--misses").map_or(d.miss_tolerance, |v| v.parse().expect("--misses"));
+    d
+}
+
 /// One multi-axis scenario with `N` axes (see `can::fleet`); a config over its bus budget exits with the reason.
 fn fleet<const N: usize>(mode: &str, args: &[String]) {
     use quantum_control_core::can::driver::FaultPolicy;
-    use quantum_control_core::can::fleet::{isolation, run};
+    use quantum_control_core::can::fleet::{isolation, run, Fault};
     use quantum_control_core::can::scenarios::{RigConfig, LOOP_HZ};
 
     let loop_hz = arg(args, "--loop-hz").map_or(LOOP_HZ, |v| v.parse().expect("--loop-hz"));
+    let (policy, label): (FaultPolicy<N>, &str) = match arg(args, "--policy").as_deref() {
+        None | Some("all") => (FaultPolicy::AllAxes, "all axes"),
+        Some("halves") => (
+            FaultPolicy::AxisGroups(std::array::from_fn(|i| u8::from(i >= N / 2))),
+            "fault's half",
+        ),
+        Some(other) => {
+            eprintln!("--policy {other:?}: use all or halves");
+            std::process::exit(2);
+        }
+    };
     let cfg = RigConfig::<N> {
+        policy,
         loop_hz,
         budget: bus_budget(args),
+        detection: detection(args),
         meter: mode == "fleet-load",
         ..Default::default()
     };
     if mode == "fleet-estop" {
-        let (policy, label) = match arg(args, "--policy").as_deref() {
-            None | Some("all") => (FaultPolicy::AllAxes, "all axes"),
-            Some("halves") => (
-                FaultPolicy::AxisGroups(std::array::from_fn(|i| u8::from(i >= N / 2))),
-                "fault's half",
-            ),
+        let trials = arg(args, "--trials").map_or(20, |v| v.parse().expect("--trials"));
+        let fault = match arg(args, "--fault").as_deref() {
+            None | Some("error") => Fault::AxisError,
+            Some("estimates") => Fault::EstimatesLost,
+            Some("heartbeat") => Fault::HeartbeatLost,
             Some(other) => {
-                eprintln!("--policy {other:?}: use all or halves");
+                eprintln!("--fault {other:?}: use error, estimates or heartbeat");
                 std::process::exit(2);
             }
         };
-        let trials = arg(args, "--trials").map_or(20, |v| v.parse().expect("--trials"));
-        match isolation::<N>(policy, label, loop_hz, trials) {
+        match isolation::<N>(cfg, fault, label, trials) {
             Ok(run) => println!("{run}"),
             Err(e) => {
                 eprintln!("bus budget: {e}");
@@ -272,12 +323,13 @@ fn check_bus(args: &[String], nodes: [u8; JOINTS], hz: f64) {
         return;
     }
     let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
-    let traffic = codec.traffic(hz, Duration::from_millis(10), Duration::from_millis(100));
-    match bus_budget(args).check(JOINTS, &traffic) {
+    let detection = detection(args);
+    match bus_budget(args).check(JOINTS, &codec.traffic(hz, &detection)) {
         Ok(load) => println!(
-            "bus load      : {:.1} % worst case of the limit {:.0} %",
+            "bus load      : {:.1} % worst case of the limit {:.0} %; {}",
             load.utilisation * 100.0,
-            bus_budget(args).max_utilisation * 100.0
+            bus_budget(args).max_utilisation * 100.0,
+            detection.bounds(hz)
         ),
         Err(e) => {
             eprintln!("bus budget: {e}");
@@ -381,8 +433,11 @@ fn main() {
     let (report, last_cmd, last_pos) = match can_if {
         Some(ifname) => run_can(
             &ifname,
-            odrive,
-            odrive_arm,
+            odrive.map(|nodes| Odrive {
+                nodes,
+                arm: odrive_arm,
+                detection: detection(&args),
+            }),
             &cfg,
             &mut controller,
             &mut watchdog,

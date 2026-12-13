@@ -9,9 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::bus_load::BusLoadError;
-use super::driver::FaultPolicy;
+use super::detection::Detection;
 use super::odrive::ESTOP_REQUESTED;
 use super::scenarios::{Rig, RigConfig};
+use super::sim_odrive::SimOdrive;
 use crate::{run_loop, LoopReport, StopFlag};
 
 /// Frames and bits the bus really carried, per simulated second.
@@ -77,15 +78,15 @@ pub fn run<const N: usize>(
             frames_per_s: (m.frames() - frames) as f64 / simulated,
             bits_per_s: (m.bits() - bits) as f64 / simulated,
         });
-    let node = &cfg.node;
+    let d = &cfg.detection;
     Ok(FleetRun {
         cfg,
         computed_worst_bps: rig.load.worst_bps,
         computed_utilisation: rig.load.utilisation,
         expected_frames_per_s: N as f64
             * (cfg.loop_hz
-                + node.estimate_period.as_secs_f64().recip()
-                + node.heartbeat_period.as_secs_f64().recip()),
+                + d.estimate_period.as_secs_f64().recip()
+                + d.heartbeat_period.as_secs_f64().recip()),
         measured,
         report,
     })
@@ -113,7 +114,51 @@ impl<const N: usize> fmt::Display for FleetRun<N> {
                 m.bits_per_s / m.frames_per_s
             )?;
         }
+        write!(f, "\n{}", self.cfg.detection.bounds(self.cfg.loop_hz))?;
+        if let Some(reason) = self.report.estop_reason {
+            write!(f, "\nE-STOPPED during the run: {reason:?}")?;
+        }
         Ok(())
+    }
+}
+
+/// A fault injected into axis 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The drive raises an axis error, which its next heartbeat reports.
+    AxisError,
+    /// The drive's encoder estimates stop while its heartbeats continue.
+    EstimatesLost,
+    /// The drive's heartbeats stop while its estimates continue.
+    HeartbeatLost,
+}
+
+impl Fault {
+    fn inject(self, node: &SimOdrive) {
+        match self {
+            Self::AxisError => node.inject_axis_error(0, ESTOP_REQUESTED),
+            Self::EstimatesLost => node.mute_estimates(0, true),
+            Self::HeartbeatLost => node.mute_heartbeats(0, true),
+        }
+    }
+
+    fn bound(self, detection: &Detection, loop_hz: f64) -> Duration {
+        let b = detection.bounds(loop_hz);
+        match self {
+            Self::AxisError => b.axis_error,
+            Self::EstimatesLost => b.estimates_lost,
+            Self::HeartbeatLost => b.heartbeat_lost,
+        }
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AxisError => "axis error",
+            Self::EstimatesLost => "lost estimates",
+            Self::HeartbeatLost => "lost heartbeat",
+        })
     }
 }
 
@@ -121,7 +166,10 @@ impl<const N: usize> fmt::Display for FleetRun<N> {
 pub struct Isolation {
     pub axes: usize,
     pub policy: &'static str,
+    pub fault: Fault,
     pub trials: usize,
+    /// The guaranteed worst case for this fault class (see `Detection::bounds`).
+    pub bound: Duration,
     /// Injection to Estop frame at the drive, one entry per axis stopped in each trial, sorted.
     pub latencies: Vec<Duration>,
     /// Per trial, last minus first Estop arrival across the stopped axes, sorted.
@@ -132,24 +180,26 @@ pub struct Isolation {
     pub loop_estops: usize,
 }
 
-/// Fault of axis 0 under `policy` (groups are named by `label`): repeated `trials` times on a fresh rig, injecting an axis
-/// error mid-run at a different heartbeat phase each time, then counting which axes got an Estop frame and how long it took.
+/// `fault` on axis 0 of a rig built from `cfg` (its policy is named `label`): repeated `trials` times on a fresh rig, injected
+/// mid-run at a different phase of the drive streams each time, then counting which axes got an Estop frame and how long it took.
 pub fn isolation<const N: usize>(
-    policy: FaultPolicy<N>,
+    cfg: RigConfig<N>,
+    fault: Fault,
     label: &'static str,
-    loop_hz: f64,
     trials: usize,
 ) -> Result<Isolation, BusLoadError> {
     let (mut latencies, mut skews, mut stopped, mut loop_estops) =
         (Vec::new(), Vec::new(), (usize::MAX, 0), 0);
-    let heartbeat = RigConfig::<N>::default().node.heartbeat_period;
+    let sweep = cfg
+        .detection
+        .heartbeat_period
+        .max(cfg.detection.estimate_period);
+    let bound = fault.bound(&cfg.detection, cfg.loop_hz);
+    // Long enough for the fault to be seen and acted on, with room for a slow trial.
+    let settle = 2 * bound + Duration::from_millis(50);
     for trial in 0..trials {
-        let mut rig = Rig::<N>::build(RigConfig {
-            policy,
-            loop_hz,
-            ..Default::default()
-        })?;
-        let (cfg, mut controller, mut guard) =
+        let mut rig = Rig::<N>::build(cfg)?;
+        let (loop_cfg, mut controller, mut guard) =
             (rig.loop_config(3.0), rig.controller(), rig.watchdog());
         let stop = StopFlag::new();
         let Rig {
@@ -160,20 +210,18 @@ pub fn isolation<const N: usize>(
         } = &mut rig;
         let (report, injected_at) = thread::scope(|s| {
             let injector = s.spawn(|| {
-                // The injection phase sweeps one heartbeat period, since the wait for the next heartbeat is what varies.
                 thread::sleep(
                     Duration::from_millis(500)
-                        + heartbeat.mul_f64((trial as f64 + 0.5) / trials as f64),
+                        + sweep.mul_f64((trial as f64 + 0.5) / trials as f64),
                 );
                 let at = Instant::now();
-                node.inject_axis_error(0, ESTOP_REQUESTED);
-                // Long enough for the heartbeat to report the fault and the loop to act on it.
-                thread::sleep(Duration::from_millis(300));
+                fault.inject(node);
+                thread::sleep(settle);
                 stop.stop();
                 at
             });
             let (report, ..) = run_loop(
-                &cfg,
+                &loop_cfg,
                 sensor,
                 motor,
                 &mut controller,
@@ -203,7 +251,9 @@ pub fn isolation<const N: usize>(
     Ok(Isolation {
         axes: N,
         policy: label,
+        fault,
         trials,
+        bound,
         latencies,
         skews,
         stopped,
@@ -224,9 +274,10 @@ impl fmt::Display for Isolation {
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         write!(
             f,
-            "{:>2} axes, {:<14} {} trials: stopped {}..{} axes, loop e-stopped in {}; latency p50 {:.1} p99 {:.1} max {:.1} ms; arrival skew across axes p50 {:.2} max {:.2} ms",
+            "{:>2} axes, {:<14} {:<14} {} trials: stopped {}..{} axes, loop e-stopped in {}; latency p50 {:.1} p99 {:.1} max {:.1} ms (bound {:.1} ms); arrival skew across axes p50 {:.2} max {:.2} ms",
             self.axes,
             self.policy,
+            self.fault.to_string(),
             self.trials,
             self.stopped.0,
             self.stopped.1,
@@ -234,6 +285,7 @@ impl fmt::Display for Isolation {
             ms(quantile(&self.latencies, 0.5)),
             ms(quantile(&self.latencies, 0.99)),
             ms(quantile(&self.latencies, 1.0)),
+            ms(self.bound),
             ms(quantile(&self.skews, 0.5)),
             ms(quantile(&self.skews, 1.0))
         )

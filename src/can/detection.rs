@@ -1,0 +1,125 @@
+//! Drive-signal timing (how often each drive reports, and how many silent periods the host tolerates) with the worst-case fault-detection latency it guarantees, so detection speed is chosen and checked against the bus budget in one place instead of by feel.
+//!
+//! The drive signals are the ODrive CANSimple cyclic messages, each set by an interval in `axis.config.can`
+//! (`encoder_msg_rate_ms` for Get_Encoder_Estimates, `heartbeat_msg_rate_ms` for Heartbeat; firmware defaults
+//! 10 ms and 100 ms). The heartbeat carries `Axis_Error`, so it is also the error report: the cyclic Get_Error
+//! message holds the same word in an equally long frame and would cost the same bus time, so it is not used.
+//! A host that only looks at the bus once per loop tick (period `T`) detects:
+//!
+//! - an axis error in the next heartbeat: at most `heartbeat_period + T`;
+//! - lost encoder estimates, by their per-axis silence timeout: at most `miss_tolerance * estimate_period + 2T`
+//!   (one `T` more than the timeout, because arrival is only noticed at the next tick);
+//! - a heartbeat producer that died while estimates continue: at most `miss_tolerance * heartbeat_period + 2T`.
+//!
+//! `miss_tolerance` above 1 lets a frame be late or lost once without a false trip; it must stay above
+//! `1 + T / period` or ordinary tick granularity trips the timeout.
+
+use std::fmt;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detection {
+    /// Get_Encoder_Estimates interval the drives are configured with.
+    pub estimate_period: Duration,
+    /// Heartbeat interval the drives are configured with.
+    pub heartbeat_period: Duration,
+    /// Periods of silence tolerated before a stream counts as lost.
+    pub miss_tolerance: f64,
+}
+
+impl Detection {
+    /// ODrive firmware defaults, tolerating 3.5 periods of silence (35 ms and 350 ms).
+    pub const ODRIVE_DEFAULT: Self = Self {
+        estimate_period: Duration::from_millis(10),
+        heartbeat_period: Duration::from_millis(100),
+        miss_tolerance: 3.5,
+    };
+
+    /// 5 ms estimates and 6 ms heartbeats, tolerating 2.5 periods of silence (12.5 ms and 15 ms): every fault class is
+    /// detected in under 20 ms by a loop of 500 Hz or faster, for about 49 kbit/s of drive traffic per axis.
+    pub const FAST: Self = Self {
+        estimate_period: Duration::from_millis(5),
+        heartbeat_period: Duration::from_millis(6),
+        miss_tolerance: 2.5,
+    };
+
+    /// Silence after which a joint's estimates count as lost.
+    pub fn estimate_timeout(&self) -> Duration {
+        self.estimate_period.mul_f64(self.miss_tolerance)
+    }
+
+    /// Silence after which a joint's heartbeat counts as lost.
+    pub fn heartbeat_timeout(&self) -> Duration {
+        self.heartbeat_period.mul_f64(self.miss_tolerance)
+    }
+
+    /// Worst-case detection latency of each fault class for a loop at `loop_hz`.
+    pub fn bounds(&self, loop_hz: f64) -> Bounds {
+        let tick = Duration::from_secs_f64(loop_hz.recip());
+        Bounds {
+            axis_error: self.heartbeat_period + tick,
+            estimates_lost: self.estimate_timeout() + 2 * tick,
+            heartbeat_lost: self.heartbeat_timeout() + 2 * tick,
+        }
+    }
+}
+
+/// Worst-case time from a fault on a drive to the host's Estop frame, per fault class.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bounds {
+    pub axis_error: Duration,
+    pub estimates_lost: Duration,
+    pub heartbeat_lost: Duration,
+}
+
+impl fmt::Display for Bounds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        write!(
+            f,
+            "detection bound: axis error {:.1} ms, lost estimates {:.1} ms, lost heartbeat {:.1} ms",
+            ms(self.axis_error),
+            ms(self.estimates_lost),
+            ms(self.heartbeat_lost)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_follow_the_stated_formulas() {
+        let b = Detection::FAST.bounds(500.0);
+        assert_eq!(b.axis_error, Duration::from_millis(8));
+        assert_eq!(b.estimates_lost, Duration::from_micros(16_500));
+        assert_eq!(b.heartbeat_lost, Duration::from_millis(19));
+        assert_eq!(
+            Detection::ODRIVE_DEFAULT.bounds(500.0).axis_error,
+            Duration::from_millis(102)
+        );
+    }
+
+    #[test]
+    fn a_slow_loop_stretches_every_bound() {
+        let (fast, slow) = (Detection::FAST.bounds(500.0), Detection::FAST.bounds(125.0));
+        assert!(slow.axis_error > fast.axis_error && slow.estimates_lost > fast.estimates_lost);
+    }
+
+    #[test]
+    fn the_tolerance_covers_a_tick_of_granularity_at_the_rates_used() {
+        // A frame one period late plus one tick of drain delay must still beat the timeout.
+        for (detection, hz) in [
+            (Detection::FAST, 500.0),
+            (Detection::FAST, 160.0),
+            (Detection::ODRIVE_DEFAULT, 500.0),
+        ] {
+            let tick = Duration::from_secs_f64(1.0 / hz);
+            assert!(
+                detection.estimate_timeout() > detection.estimate_period + tick,
+                "{detection:?} at {hz} Hz"
+            );
+        }
+    }
+}

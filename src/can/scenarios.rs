@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::bus_load::{BusBudget, BusLoad, BusLoadError, BusMeter};
+use super::detection::Detection;
 use super::driver::{CanMotor, CanSensor, FaultPolicy, JointFaults};
 use super::mem::{MemBus, MemHub};
 use super::odrive::{ODrive, ESTOP_REQUESTED};
@@ -33,7 +34,6 @@ pub const MAX_BUS_UTILISATION: f64 = 0.7;
 const STEP_AT: f64 = 0.2;
 /// Simulated-time limits: three missed estimates and three and a half missed heartbeats.
 const SENSOR_TIMEOUT: Duration = Duration::from_millis(35);
-const HEALTH_TIMEOUT: Duration = Duration::from_millis(350);
 /// Wall-clock floor for the scaled timeouts, so a compressed run is not tripped by ordinary scheduler hiccups.
 const TIMEOUT_FLOOR: Duration = Duration::from_millis(250);
 /// Consecutive late cycles tolerated: scenarios measure misses instead of dying on a busy host.
@@ -46,7 +46,10 @@ pub struct RigConfig<const N: usize> {
     pub k: f64,
     /// Loop rate at compression 1.
     pub loop_hz: f64,
+    /// Drive behaviour; its estimate and heartbeat periods are replaced by those of `detection`.
     pub node: SimOdriveConfig,
+    /// How often the drives report and how long silence is tolerated.
+    pub detection: Detection,
     /// The bus the config must fit; the rig is refused if the computed worst case exceeds it.
     pub budget: BusBudget,
     pub policy: FaultPolicy<N>,
@@ -60,6 +63,7 @@ impl<const N: usize> Default for RigConfig<N> {
             k: 1.0,
             loop_hz: LOOP_HZ,
             node: SimOdriveConfig::default(),
+            detection: Detection::ODRIVE_DEFAULT,
             budget: BusBudget::new(1_000_000, MAX_BUS_UTILISATION),
             policy: FaultPolicy::AllAxes,
             meter: false,
@@ -95,14 +99,14 @@ impl<const N: usize> Rig<N> {
     pub fn build(cfg: RigConfig<N>) -> Result<Self, BusLoadError> {
         let k = cfg.k;
         let codec = ODrive::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
-        let load = cfg.budget.check(
-            N,
-            &codec.traffic(
-                cfg.loop_hz,
-                cfg.node.estimate_period,
-                cfg.node.heartbeat_period,
-            ),
-        )?;
+        let load = cfg
+            .budget
+            .check(N, &codec.traffic(cfg.loop_hz, &cfg.detection))?;
+        let node = SimOdriveConfig {
+            estimate_period: cfg.detection.estimate_period,
+            heartbeat_period: cfg.detection.heartbeat_period,
+            ..cfg.node
+        };
         let meter = cfg.meter.then(Arc::<BusMeter>::default);
         let hub = meter.clone().map_or_else(MemHub::new, MemHub::metered);
         let plant: Arc<Mutex<SimMotor<N>>> = shared_plant(INERTIA / (k * k), DAMPING / k);
@@ -111,7 +115,8 @@ impl<const N: usize> Rig<N> {
         let faults = JointFaults::default();
         // Both host endpoints exist before the drive starts talking, so none of its first frames is missed.
         let sensor = CanSensor::new(hub.endpoint(), codec, period / 4)
-            .with_health_timeout(scaled(HEALTH_TIMEOUT, k))
+            .with_health_timeout(scaled(cfg.detection.heartbeat_timeout(), k))
+            .with_feedback_timeout(scaled(cfg.detection.estimate_timeout(), k))
             .with_fault_policy(cfg.policy, faults.clone());
         let motor = CanMotor::new(hub.endpoint(), codec).with_faults(faults.clone());
         for joint in 0..N {
@@ -119,7 +124,7 @@ impl<const N: usize> Rig<N> {
                 host.send(&frame).expect("arm");
             }
         }
-        let node = SimOdrive::spawn(drive_bus, codec.nodes(), plant, cfg.node.compressed(k));
+        let node = SimOdrive::spawn(drive_bus, codec.nodes(), plant, node.compressed(k));
         // Like a real bring-up, start judging the drives only once they are all talking.
         let deadline = Instant::now() + Duration::from_secs(1);
         while node.stats().estimates_sent < N as u64 && Instant::now() < deadline {

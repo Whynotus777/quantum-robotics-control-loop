@@ -72,12 +72,23 @@ struct Shared {
     stop: AtomicBool,
     /// Bit i set: axis i sends no heartbeats.
     mute_heartbeats: AtomicU64,
+    /// Bit i set: axis i sends no encoder estimates.
+    mute_estimates: AtomicU64,
     injected_error: Vec<AtomicU32>,
     estop_at: Mutex<Vec<Option<Instant>>>,
     estimates: AtomicU64,
     heartbeats: AtomicU64,
     dropped: AtomicU64,
     applied: AtomicU64,
+}
+
+fn set_bit(mask: &AtomicU64, axis: usize, on: bool) {
+    let bit = 1u64 << axis;
+    if on {
+        mask.fetch_or(bit, Relaxed);
+    } else {
+        mask.fetch_and(!bit, Relaxed);
+    }
 }
 
 /// Handle to running simulated axes; dropping it stops the thread.
@@ -100,6 +111,7 @@ impl SimOdrive {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             mute_heartbeats: AtomicU64::new(0),
+            mute_estimates: AtomicU64::new(0),
             injected_error: (0..N).map(|_| AtomicU32::new(0)).collect(),
             estop_at: Mutex::new(vec![None; N]),
             estimates: AtomicU64::new(0),
@@ -122,14 +134,14 @@ impl SimOdrive {
         self.shared.injected_error[axis].fetch_or(bits, Relaxed);
     }
 
+    /// Stops (or resumes) the encoder estimates of `axis` while its heartbeats keep flowing, like a dead encoder feed.
+    pub fn mute_estimates(&self, axis: usize, mute: bool) {
+        set_bit(&self.shared.mute_estimates, axis, mute);
+    }
+
     /// Stops (or resumes) the heartbeats of `axis` while its encoder estimates keep flowing, like a drive whose heartbeat producer died.
     pub fn mute_heartbeats(&self, axis: usize, mute: bool) {
-        let bit = 1u64 << axis;
-        if mute {
-            self.shared.mute_heartbeats.fetch_or(bit, Relaxed);
-        } else {
-            self.shared.mute_heartbeats.fetch_and(!bit, Relaxed);
-        }
+        set_bit(&self.shared.mute_heartbeats, axis, mute);
     }
 
     /// When the first Estop frame reached any axis.
@@ -343,7 +355,8 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let Ok(sample) = self.sensor.read() else {
             return;
         };
-        for i in 0..N {
+        let muted = self.shared.mute_estimates.load(Relaxed);
+        for i in (0..N).filter(|i| (muted >> i) & 1 == 0) {
             if !self.lost() {
                 let frame = encode_estimates(
                     self.axes[i].node,

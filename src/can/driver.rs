@@ -49,6 +49,9 @@ pub struct CanSensor<B, C, const N: usize> {
     last: Option<Sample<N>>,
     health_timeout: Option<Duration>,
     last_health: [Instant; N],
+    feedback_timeout: Option<Duration>,
+    last_feedback: [Instant; N],
+    last_read: Instant,
     policy: FaultPolicy<N>,
     faults: JointFaults,
 }
@@ -73,6 +76,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             last: None,
             health_timeout: None,
             last_health: [Instant::now(); N],
+            feedback_timeout: None,
+            last_feedback: [Instant::now(); N],
+            last_read: Instant::now(),
             policy: FaultPolicy::AllAxes,
             faults: JointFaults::default(),
         }
@@ -82,6 +88,14 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     /// construction; a drive that falls silent makes reads fail like a drive fault, so the loop e-stops.
     pub fn with_health_timeout(mut self, timeout: Duration) -> Self {
         self.health_timeout = Some(timeout);
+        self
+    }
+
+    /// Also require encoder feedback from every joint at least this often, counted from construction: a joint
+    /// silent for longer is a fault of that joint (`feedback lost`), contained as the fault policy says. Without it
+    /// silence only shows as a stale sample once the watchdog's sensor timeout runs out, and always stops every axis.
+    pub fn with_feedback_timeout(mut self, timeout: Duration) -> Self {
+        self.feedback_timeout = Some(timeout);
         self
     }
 
@@ -112,7 +126,20 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
 
 impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B, C, N> {
     fn read(&mut self) -> Result<Sample<N>, IoError> {
-        let deadline = Instant::now() + self.timeout;
+        let started = Instant::now();
+        let deadline = started + self.timeout;
+        // Silence only counts while the host is listening: after a stall of the loop itself (the frames the bus
+        // held meanwhile are not yet drained) the silence clocks start over, and the overrun policy owns the stall.
+        let limit = self
+            .health_timeout
+            .into_iter()
+            .chain(self.feedback_timeout)
+            .min();
+        if limit.is_some_and(|l| started.saturating_duration_since(self.last_read) > l) {
+            self.last_health = [started; N];
+            self.last_feedback = [started; N];
+        }
+        self.last_read = started;
         for _ in 0..FRAMES_PER_JOINT * N {
             let wait = if self.fresh & self.live() == self.live() {
                 Duration::ZERO
@@ -128,6 +155,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                     self.position[joint] = fb.position_rad;
                     self.velocity[joint] = fb.velocity_rad_s;
                     self.fresh |= 1 << joint;
+                    self.last_feedback[joint] = Instant::now();
                 }
                 Some(Rx::Health(joint)) if joint < N => self.last_health[joint] = Instant::now(),
                 _ => {}
@@ -138,6 +166,14 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             for joint in 0..N {
                 if now.saturating_duration_since(self.last_health[joint]) > limit {
                     self.contain(joint, "heartbeat lost")?;
+                }
+            }
+        }
+        if let Some(limit) = self.feedback_timeout {
+            let now = Instant::now();
+            for joint in 0..N {
+                if now.saturating_duration_since(self.last_feedback[joint]) > limit {
+                    self.contain(joint, "feedback lost")?;
                 }
             }
         }
