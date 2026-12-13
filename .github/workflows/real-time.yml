@@ -38,8 +38,9 @@ jobs:
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
           ulimit -r -l
           chrt --fifo 50 true && echo "SCHED_FIFO granted"
+          cargo run -q --release --bin control_loop_demo -- --seconds 1 --rt 2>&1 | grep -E "SCHED_FIFO|rt_degraded"
           {
             echo "## Real-time rig on $(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r), $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p')"
             echo
-            scripts/real_time_report.sh
+            RUNS=40 scripts/real_time_report.sh
           } | tee -a "$GITHUB_STEP_SUMMARY"
