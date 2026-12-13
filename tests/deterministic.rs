@@ -298,7 +298,7 @@ impl Clock for Frozen<'_> {
 }
 
 #[test]
-fn a_host_stall_does_not_starve_the_drives_with_a_burst_of_catch_up_commands() {
+fn a_host_stall_does_not_starve_the_drives_because_the_loop_resyncs_instead_of_catching_up() {
     for stall_ms in [40, 60] {
         let mut rig = SimRig::<24>::build(config::<24>(4, true), 1).expect("fits");
         let clock = Frozen {
@@ -327,9 +327,10 @@ fn a_host_stall_does_not_starve_the_drives_with_a_burst_of_catch_up_commands() {
             (0, 0),
             "{who}: drives isolated"
         );
-        assert!(
-            report.stats.coalesced_writes > 0,
-            "{who}: nothing was coalesced"
+        // The loop resyncs to the next period boundary after a stall, so no late cycle runs back to back and none is coalesced.
+        assert_eq!(
+            report.stats.coalesced_writes, 0,
+            "{who}: a late cycle ran back to back"
         );
     }
 }

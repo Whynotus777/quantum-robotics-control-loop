@@ -307,3 +307,51 @@ fn overruns_beyond_m_estop_the_simulated_odrive() {
     assert_estopped_for_overruns(&outcome);
     assert!(estop_frame.is_some(), "the Estop frame reached the drive");
 }
+
+/// Runs 300 cycles at 250 Hz (4 ms) on virtual time with one stall of `stall` injected in the controller of cycle 100.
+fn one_stall(stall: Duration) -> LoopReport {
+    let (clock, plant) = plant_on_virtual_time();
+    let mut motor = plant.clone();
+    let mut controller = Script {
+        calls: 0,
+        slow: 100..101,
+        delay: stall,
+        clock: Some(clock.clone()),
+        world: None,
+    };
+    let cfg = LoopConfig {
+        hz: 250.0,
+        duration: Duration::from_millis(1200),
+        run_after_estop: false,
+        ..Default::default()
+    };
+    run_loop_with(
+        &clock,
+        &cfg,
+        &mut SimSensor::new(plant.0.clone()),
+        &mut motor,
+        &mut controller,
+        &mut Watchdog::new(SafetyConfig::default()),
+        &mut |_| [0.0],
+        &StopFlag::new(),
+    )
+    .0
+}
+
+#[test]
+fn one_stall_of_11_ms_counts_the_periods_it_swallowed_once_not_once_per_late_cycle() {
+    let r = one_stall(Duration::from_millis(11));
+    assert_eq!(r.deadline_misses, 2, "{}", r.summary);
+    assert_eq!(r.estop_reason, None, "{}", r.summary);
+}
+
+#[test]
+fn one_stall_of_24_ms_still_trips_the_consecutive_miss_limit() {
+    let r = one_stall(Duration::from_millis(24));
+    assert_eq!(
+        r.estop_reason,
+        Some(EstopReason::DeadlineMisses),
+        "{}",
+        r.summary
+    );
+}

@@ -490,11 +490,15 @@ impl<S: SensorInput<1>> SensorInput<1> for DecelGuard<S> {
         let s = self.inner.read()?;
         let fresh = self.history.last().is_none_or(|h| h.1 != s.captured_at);
         if fresh {
+            // Only the last six fresh samples are read, so the ring never grows and never allocates in the cycle.
+            if self.history.len() == 6 {
+                self.history.remove(0);
+            }
             self.history.push((s.velocities[0], s.captured_at));
         }
         let n = self.history.len();
-        if n > 5 {
-            let (v0, t0) = self.history[n - 6];
+        if n == 6 {
+            let (v0, t0) = self.history[0];
             let dt = s.captured_at.duration_since(t0).as_secs_f64();
             let decel = (v0 - s.velocities[0]).abs() / dt.max(1e-6);
             if decel > f64::from_bits(self.worst.load(Relaxed)) {
@@ -568,7 +572,7 @@ impl<S: Site> Jog<'_, S> {
         let mut guard = DecelGuard {
             inner: beat,
             limit: o.decel_rad_s2,
-            history: Vec::new(),
+            history: Vec::with_capacity(6),
             worst: worst.clone(),
         };
         // A CiA 402 drive holds torque until it is enabled, and a loaded host can take longer than the arming settle to get it there: wait, holding zero, rather than jog a drive that cannot move.

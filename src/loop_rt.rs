@@ -171,11 +171,11 @@ where
     let mut stale_feedback = 0u64;
     let mut last_bits = 0u64;
 
+    let mut release = start;
     for k in 0..total_cycles {
         if stop.is_stopped() {
             break;
         }
-        let release = start + period * (k as u32);
         clock.sleep_until(release, cfg.spin_tail);
         let wake = clock.now();
         let jitter = wake.saturating_duration_since(release);
@@ -271,7 +271,26 @@ where
         if let Some(start) = cpu_start {
             stats.record_compute(crate::rt::thread_cpu_time().saturating_sub(start));
         }
-        watchdog.record_cycle(jitter + exec > period);
+        // Every period that ended before this cycle finished is a miss, so one stall counts the periods it swallowed
+        // once; the next cycle is released at the next period boundary after the cycle finished, not back to back with the late ones.
+        let since_release = done.saturating_duration_since(release);
+        let missed = if since_release > period {
+            (since_release.as_nanos() / period.as_nanos()) as u64
+        } else {
+            0
+        };
+        for _ in 0..missed.max(1) {
+            watchdog.record_cycle(missed > 0);
+        }
+        let on_grid = start
+            + period
+                * ((done.saturating_duration_since(start).as_nanos() / period.as_nanos()) as u32
+                    + 1);
+        release = if done < release + period {
+            release + period
+        } else {
+            on_grid
+        };
 
         if watchdog.state() == SafetyState::Estopped && !cfg.run_after_estop {
             break;
