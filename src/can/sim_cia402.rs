@@ -58,6 +58,8 @@ struct Axis {
     aborts: u32,
     /// How many RPDOs (host commands) the drive has accepted.
     rpdos: u32,
+    /// How many times the power state changed; a host that follows stale statuswords makes it climb far past the dozen of a clean bring-up.
+    transitions: u32,
 }
 
 impl Axis {
@@ -80,6 +82,7 @@ impl Axis {
 
     /// One transition of the CiA 402 power state machine for 'cw'.
     fn apply(&mut self, cw: u16) {
+        let before = self.state;
         let rising_reset = cw & CW_FAULT_RESET != 0 && self.controlword & CW_FAULT_RESET == 0;
         self.controlword = cw;
         self.state = match self.state {
@@ -90,7 +93,7 @@ impl Axis {
             State::ReadyToSwitchOn if cw & 0x8F == CW_SWITCH_ON => State::SwitchedOn,
             State::ReadyToSwitchOn if cw & 0x82 == 0 => State::SwitchOnDisabled,
             State::SwitchedOn if cw & 0x8F == CW_ENABLE => State::OperationEnabled,
-            State::SwitchedOn if cw & 0x86 == CW_SHUTDOWN => State::ReadyToSwitchOn,
+            State::SwitchedOn if cw & 0x87 == CW_SHUTDOWN => State::ReadyToSwitchOn,
             State::SwitchedOn if cw & 0x82 == 0 => State::SwitchOnDisabled,
             State::OperationEnabled if cw & 0x82 == 0 => State::SwitchOnDisabled,
             State::OperationEnabled if cw & 0x06 == 0x02 => State::QuickStopActive,
@@ -99,6 +102,7 @@ impl Axis {
             State::QuickStopActive if cw & 0x82 == 0 => State::SwitchOnDisabled,
             s => s,
         };
+        self.transitions += u32::from(self.state != before);
     }
 
     /// The host went silent: the abort connection option code (0x6007) decides, 3 = quick stop, 2 = disable voltage, 1 = fault, 0 = nothing.
@@ -151,6 +155,7 @@ impl<const N: usize> SimCia402<N> {
             aborted: false,
             aborts: 0,
             rpdos: 0,
+            transitions: 0,
         };
         Self {
             ids,
@@ -199,8 +204,8 @@ impl<const N: usize> SimCia402<N> {
         let g = self.inner.lock().expect("sim");
         let line = |(j, a): (usize, &Axis)| {
             format!(
-                "joint {j} id {}: {:?}, nmt started {}, controlword {:#06x}, {} RPDOs accepted, {} silent-host reactions",
-                self.ids[j], a.state, a.operational, a.controlword, a.rpdos, a.aborts
+                "joint {j} id {}: {:?}, nmt started {}, controlword {:#06x}, {} RPDOs accepted, {} state changes, {} silent-host reactions",
+                self.ids[j], a.state, a.operational, a.controlword, a.rpdos, a.transitions, a.aborts
             )
         };
         g.axes
@@ -209,6 +214,11 @@ impl<const N: usize> SimCia402<N> {
             .map(line)
             .collect::<Vec<_>>()
             .join("\n  ")
+    }
+
+    /// How many times joint 'joint' changed power state.
+    pub fn state_changes(&self, joint: usize) -> u32 {
+        self.inner.lock().expect("sim").axes[joint].transitions
     }
 
     pub fn operational(&self, joint: usize) -> bool {
