@@ -79,6 +79,15 @@ impl<const N: usize> SimDrive<N> {
                 p.set_clock(bus.now());
             }
         }
+        let (frames, commands) = self.side.on_tick(bus.now());
+        for f in &frames {
+            bus.send(f)?;
+        }
+        for msg in commands {
+            if let DriveMsg::Command(j, c) = msg {
+                self.target[j] = c;
+            }
+        }
         while let Some(frame) = bus.recv(Duration::ZERO)? {
             if let Some(reply) = self.side.respond(&frame) {
                 bus.send(&reply)?;

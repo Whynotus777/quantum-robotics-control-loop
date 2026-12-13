@@ -151,8 +151,9 @@ fn run_can(
                 ifname, codec, false, None, cfg, controller, watchdog, setpoints,
             );
         }
+        Some("cia402") => return run_cia402(ifname, cfg, controller, watchdog, setpoints),
         Some("generic") | None => {}
-        Some(other) => panic!("--vendor {other}: expected generic, ak, rmd or ak-servo"),
+        Some(other) => panic!("--vendor {other}: expected generic, ak, rmd, ak-servo or cia402"),
     }
     let Some(Odrive {
         nodes,
@@ -177,6 +178,48 @@ fn run_can(
     )
 }
 
+/// Three CiA 402 servos (nodes 1 to 3, rated 5 N m, 200 ms host-death guard): each is configured over SDO for its joint's mode, then the loop runs as for any other vendor.
+#[cfg(feature = "socketcan")]
+fn run_cia402(
+    ifname: &str,
+    cfg: &LoopConfig,
+    controller: &mut DemoController,
+    watchdog: &mut Watchdog<JOINTS>,
+    setpoints: &mut impl SetpointSource<JOINTS>,
+) -> Run {
+    use quantum_control_core::can::cia402::{configure, Cia402, Guard, Units};
+    use quantum_control_core::can::socket::{RxFilter, SocketBus};
+
+    const NODES: [u8; JOINTS] = [1, 2, 3];
+    let (units, guard) = (Units::new(5.0), Guard { consumer_ms: 200 });
+    let codec = Cia402::new(
+        NODES,
+        [units; JOINTS],
+        guard,
+        cfg.period().as_secs_f64().recip(),
+    )
+    .unwrap_or_else(|e| panic!("cia402: {e}"));
+    let mut setup = SocketBus::open(ifname, &[RxFilter { id: 0, mask: 0 }])
+        .unwrap_or_else(|e| panic!("open {ifname}: {e}"));
+    for (&node, &mode) in NODES.iter().zip(controller.modes()) {
+        if let Err(e) = configure(
+            &mut setup,
+            node,
+            mode,
+            &units,
+            guard,
+            Duration::from_millis(500),
+        ) {
+            eprintln!("CiA 402 node {node} on {ifname}: {e}");
+            std::process::exit(1);
+        }
+    }
+    drop(setup);
+    run_over(
+        ifname, codec, true, None, cfg, controller, watchdog, setpoints,
+    )
+}
+
 /// Sends each joint's arming frames for its own mode (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
 #[cfg(feature = "socketcan")]
 fn arm_all<C: quantum_control_core::can::JointCodec>(
@@ -196,7 +239,7 @@ fn arm_all<C: quantum_control_core::can::JointCodec>(
 
 #[cfg(feature = "socketcan")]
 #[allow(clippy::too_many_arguments)] // the loop parts and the arm flag are separate on purpose
-fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
+fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     ifname: &str,
     codec: C,
     arm: bool,
@@ -220,7 +263,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
         SocketBus::open_pair(ifname, &filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
     // Bus load is counted as the bus carries each frame (exact stuffed length), at the bitrate the load is reported against.
     let budgets = vec![BusBudget::new(cfg.bus_bps as u32, MAX_BUS_UTILISATION)];
-    let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec, cfg.period() / 4)
+    let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec.clone(), cfg.period() / 4)
         .with_budgets(budgets.clone());
     if let Some(d) = detection {
         sensor = sensor

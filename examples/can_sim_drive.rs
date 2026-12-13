@@ -1,7 +1,7 @@
 //! Simulated 3-joint CAN drive for a vcan or loopback bus that answers one vendor's commands (`can.joint_frame/1`, CubeMars AK, MyActuator RMD-X or AK servo mode) with feedback from the sim plant, so the real CAN path runs end to end with no hardware.
 //!
 //! ```text
-//! cargo run --release --features socketcan --example can_sim_drive -- --can vcan0 [--vendor generic|ak|rmd|ak-servo] [--seconds 10]
+//! cargo run --release --features socketcan --example can_sim_drive -- --can vcan0 [--vendor generic|ak|rmd|ak-servo|cia402] [--seconds 10]
 //! ```
 //!
 //! Every millisecond it tracks each joint's latest torque, speed or position command (`SimDrive`), steps the plant and sends one
@@ -10,8 +10,10 @@
 use std::time::{Duration, Instant};
 
 use quantum_control_core::can::ak_servo::ServoScale;
+use quantum_control_core::can::cia402::Units;
 use quantum_control_core::can::cubemars::{Gains, Range};
 use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
+use quantum_control_core::can::sim_cia402::SimCia402;
 use quantum_control_core::can::sim_drive::SimDrive;
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::can::{Ak, AkServo, DriveSide, GenericV1, Rmd};
@@ -57,6 +59,11 @@ fn main() {
                 id: 0x8000_0000,
                 mask: 0x8000_0000,
             },
+        ),
+        "cia402" => (
+            // Host frames of every kind (NMT, SYNC, RPDO, SDO, heartbeat): match all.
+            Box::new(SimCia402::new([1, 2, 3], [Units::new(5.0); 3])),
+            RxFilter { id: 0, mask: 0 },
         ),
         other => panic!("--vendor {other}: expected generic, ak, rmd or ak-servo"),
     };

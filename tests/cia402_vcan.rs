@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use quantum_control_core::can::cia402::{configure, Cia402};
+use quantum_control_core::can::cia402::{configure, Cia402, Guard, Units};
 use quantum_control_core::can::sim_cia402::{SimCia402, State};
 use quantum_control_core::can::sim_drive::SimDrive;
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
@@ -21,7 +21,8 @@ fn ifname() -> String {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn a_simulated_cia402_servo_reaches_operation_enabled_and_tracks_a_position_on_vcan() {
-    let sim = SimCia402::new([1], 5.0).with_identity([0x0A11, 0x402, 0x0001_0002, 99]);
+    let sim =
+        SimCia402::new([1], [Units::new(5.0)]).with_identity([0x0A11, 0x402, 0x0001_0002, 99]);
     let mut drive_bus =
         SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
     let alive = Arc::new(AtomicBool::new(true));
@@ -38,12 +39,14 @@ fn a_simulated_cia402_servo_reaches_operation_enabled_and_tracks_a_position_on_v
         })
     };
 
-    let codec = Cia402::new([1], 5.0).unwrap();
+    let codec = Cia402::new([1], [Units::new(5.0)], Guard { consumer_ms: 100 }, 1000.0).unwrap();
     let mut setup = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("setup");
     configure(
         &mut setup,
         1,
         ControlMode::Position,
+        &Units::new(5.0),
+        Guard { consumer_ms: 100 },
         Duration::from_millis(500),
     )
     .expect("configure");
@@ -78,7 +81,7 @@ fn a_simulated_cia402_servo_reaches_operation_enabled_and_tracks_a_position_on_v
     let json = std::env::temp_dir().join("cia402_vcan.json");
     std::fs::write(
         &layout,
-        "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=1 mode=position bus=0 hz=500\n",
+        "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=1 mode=position rated=5 bus=0 hz=500\n",
     )
     .unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_bus_scan"))

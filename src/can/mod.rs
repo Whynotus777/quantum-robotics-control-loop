@@ -240,6 +240,10 @@ pub trait JointCodec {
     fn sync_frame(&self, _joint: usize) -> Option<Frame> {
         None
     }
+    /// A keep-alive the motor driver sends on the bus of joint 'joint' at the start of cycle 'cycle' (a CANopen host heartbeat); none by default.
+    fn heartbeat_frame(&self, _joint: usize, _cycle: u64) -> Option<Frame> {
+        None
+    }
 }
 
 /// The drive's half of a vendor layout, for simulated drives and tests: read the host's frames, write the drive's replies.
@@ -259,5 +263,9 @@ pub trait DriveSide {
     /// Whether this tick sends feedback at all: a drive paced by SYNC answers only after one; asked once per tick.
     fn feedback_due(&self) -> bool {
         true
+    }
+    /// Time-driven behaviour at bus time 'now', asked once per tick: frames to send (heartbeats) and commands the drive gives itself (a safety stop after the host went silent).
+    fn on_tick(&self, _now: Instant) -> (Vec<Frame>, Vec<DriveMsg>) {
+        (Vec::new(), Vec::new())
     }
 }

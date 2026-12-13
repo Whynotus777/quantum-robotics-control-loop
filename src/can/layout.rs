@@ -9,11 +9,13 @@
 //! joint 4 ak id=2 mode=position bus=1 hz=250 slot=1 model=AK60-6 position=3
 //! ```
 //!
-//! Vendors are `odrive`, `ak` (MIT mode), `ak-servo`, `rmd` and `generic`; modes are `torque`, `velocity` and `position`.
+//! Vendors are `odrive`, `ak` (MIT mode), `ak-servo`, `rmd`, `cia402` and `generic`; modes are `torque`, `velocity` and `position`.
 //! `hz` is the rate a joint is commanded at, a whole divisor of `loop_hz` (version 2): a joint at `loop_hz / k` is commanded in
 //! every `k`th cycle, in the cycle `slot` of `k` (spread over the cycles when not given). `kp` and `kd` are the host PD gains of a torque joint; `torque`, `speed` or
 //! `position` is the clamp of the joint's command channel, the one that matches its mode (N m, rad/s or rad); `model` names the CubeMars AK
 //! model of an `ak` or `ak-servo` joint (default AK70-10) and `pole_pairs` the servo drive's pole pairs where the model's are not known.
+//! A `cia402` joint needs `rated` (the drive's rated torque, N m, object 0x6076) and takes `pos_scale` and `vel_scale` (the drive's user units per rad and per rad/s, default 10000) and `guard` (its consumer heartbeat time in ms, default 100): the units must be finite and above zero,
+//! the joint's limits must fit the PDO fields at those units, and the joint is refused on a bus with an ODrive or RMD joint whose CAN ids overlap the CANopen ones.
 //! Calibration (see [`crate::calibration`]): `offset` is the encoder reading at joint zero (rad), `dir` is `1` or `-1`, and `min` and `max` are soft position limits in joint
 //! radians. Homing (see [`crate::homing`]): `home=current|stop` (`index` is rejected: no codec reports an index flag), with `home_dir`, `home_speed` (rad/s), `home_torque` (N m, hard stop) and `home_timeout` (s).
 //!
@@ -25,7 +27,7 @@ use std::time::Duration;
 
 use super::ak_servo::{AkServo, ServoScale, STATUS_HZ};
 use super::bus_load::{AxisTraffic, BusBudget, BusLoad, Framing, Stream};
-use super::cia402::Cia402;
+use super::cia402::{cob_ids, Cia402, Guard, Units, COUNTS, DEFAULT_GUARD_MS, GLOBAL_IDS};
 use super::cubemars::{Ak, Gains, Model, Range};
 use super::detection::Detection;
 use super::myactuator::{Rmd, RMD_X8_NM_PER_A};
@@ -219,6 +221,11 @@ pub struct Joint {
     /// AK model (of an `ak` or `ak-servo` joint).
     pub model: Option<Model>,
     pub pole_pairs: Option<f64>,
+    /// cia402 only: rated torque (N m, object 0x6076), position and velocity user units per rad and rad/s, and the consumer heartbeat time (ms).
+    pub rated_nm: Option<f64>,
+    pub pos_scale: Option<f64>,
+    pub vel_scale: Option<f64>,
+    pub guard_ms: Option<f64>,
     /// Host PD gains of a torque joint.
     pub kp: Option<f64>,
     pub kd: Option<f64>,
@@ -344,13 +351,27 @@ impl Vendor {
     }
 
     /// Whether the vendor's codec accepts `id` (its own range check).
-    fn check_id(self, id: u8) -> Result<(), &'static str> {
+    fn check_id(self, id: u8) -> Result<(), String> {
         match self {
-            Self::Odrive => ODrive::<1>::new([id]).map(drop),
-            Self::Ak => Ak::<1>::new([id], Range::AK70_10, Gains::default()).map(drop),
-            Self::AkServo => AkServo::<1>::new([id], ServoScale::default()).map(drop),
-            Self::Rmd => Rmd::<1>::new([id], RMD_X8_NM_PER_A, 0).map(drop),
-            Self::Cia402 => Cia402::<1>::new([id], 1.0).map(drop),
+            Self::Odrive => ODrive::<1>::new([id]).map(drop).map_err(String::from),
+            Self::Ak => Ak::<1>::new([id], Range::AK70_10, Gains::default())
+                .map(drop)
+                .map_err(String::from),
+            Self::AkServo => AkServo::<1>::new([id], ServoScale::default())
+                .map(drop)
+                .map_err(String::from),
+            Self::Rmd => Rmd::<1>::new([id], RMD_X8_NM_PER_A, 0)
+                .map(drop)
+                .map_err(String::from),
+            Self::Cia402 => Cia402::<1>::new(
+                [id],
+                [Units::new(1.0)],
+                Guard {
+                    consumer_ms: DEFAULT_GUARD_MS,
+                },
+                1e3,
+            )
+            .map(drop),
             Self::Generic => Ok(()),
         }
     }
@@ -409,6 +430,49 @@ impl Vendor {
 }
 
 impl Joint {
+    /// The drive-side scaling of a cia402 joint; its rated torque has no safe default, so 'rated=' is required.
+    pub fn cia_units(&self) -> Result<Units, String> {
+        let rated_nm = self
+            .rated_nm
+            .ok_or("a cia402 joint needs rated=<N m>, the drive's rated torque (object 0x6076)")?;
+        Ok(Units {
+            rated_nm,
+            pos_per_rad: self.pos_scale.unwrap_or(COUNTS),
+            vel_per_rad_s: self.vel_scale.unwrap_or(COUNTS),
+        })
+    }
+
+    /// The host-death protection of a cia402 joint: the drive's consumer heartbeat time, whole ms.
+    pub fn cia_guard(&self) -> Result<Guard, String> {
+        let ms = self.guard_ms.unwrap_or(f64::from(DEFAULT_GUARD_MS));
+        if ms.fract() != 0.0 || !(1.0..=65535.0).contains(&ms) {
+            return Err(format!(
+                "guard= is a whole number of ms from 1 to 65535, got {ms}"
+            ));
+        }
+        Ok(Guard {
+            consumer_ms: ms as u16,
+        })
+    }
+
+    /// A cia402 joint's units must be sane, its limits must fit the PDO fields at those units, and its heartbeat time must span two cycles.
+    fn cia_checks(&self, safety: &SafetyConfig) -> Result<(), String> {
+        let units = self.cia_units()?;
+        units.check()?;
+        let guard = self.cia_guard()?;
+        if f64::from(guard.consumer_ms) * self.hz / 1e3 < 2.0 {
+            return Err(format!(
+                "guard={} ms is under two cycles at {} Hz",
+                guard.consumer_ms, self.hz
+            ));
+        }
+        units.check_limits(
+            self.limits.position_rad.unwrap_or(MAX_POSITION_RAD),
+            self.limits.speed_rad_s.unwrap_or(MAX_SPEED_RAD_S),
+            self.limits.torque_nm.unwrap_or(safety.max_command),
+        )
+    }
+
     /// The clamp of this joint's command channel: its limit if given, else the channel's default for its mode.
     fn limit(&self, safety: &SafetyConfig) -> f64 {
         match self.mode {
@@ -469,6 +533,17 @@ impl Joint {
         if self.model.is_some() && !matches!(self.vendor, Vendor::Ak | Vendor::AkServo) {
             return Err(
                 "model= names a CubeMars AK model: only ak and ak-servo joints take it".into(),
+            );
+        }
+        if self.vendor == Vendor::Cia402 {
+            self.cia_checks(safety)?;
+        } else if self.rated_nm.is_some()
+            || self.pos_scale.is_some()
+            || self.vel_scale.is_some()
+            || self.guard_ms.is_some()
+        {
+            return Err(
+                "rated=, pos_scale=, vel_scale= and guard= only apply to a cia402 joint".into(),
             );
         }
         self.setup.check(self.vendor, safety)?;
@@ -611,6 +686,10 @@ impl Layout {
             }
             for (key, value) in [
                 ("pole_pairs", j.pole_pairs),
+                ("rated", j.rated_nm),
+                ("pos_scale", j.pos_scale),
+                ("vel_scale", j.vel_scale),
+                ("guard", j.guard_ms),
                 ("kp", j.kp),
                 ("kd", j.kd),
                 ("torque", j.limits.torque_nm),
@@ -720,7 +799,7 @@ impl Layout {
                         syntax(
                             line,
                             format!(
-                                "vendor {vendor:?}: expected odrive, ak, ak-servo, rmd or generic"
+                                "vendor {vendor:?}: expected odrive, ak, ak-servo, rmd, cia402 or generic"
                             ),
                         )
                     })?;
@@ -777,6 +856,49 @@ impl Layout {
         }
     }
 
+    /// Refuses a CiA 402 joint on a bus that also carries an ODrive or RMD joint whose CAN ids overlap the CANopen ones: the CANopen SYNC (0x080) would be an ODrive's Get_Version request, for one.
+    fn check_id_collisions(&self) -> Result<(), LayoutError> {
+        for (j, cia) in self
+            .joints
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.vendor == Vendor::Cia402)
+        {
+            let ids = cob_ids(cia.id).into_iter().chain(GLOBAL_IDS);
+            for (k, other) in self
+                .joints
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.bus == cia.bus)
+            {
+                let (lo, hi, what) = match other.vendor {
+                    Vendor::Odrive => (
+                        u32::from(other.id) << 5,
+                        (u32::from(other.id) << 5) | 0x1F,
+                        "odrive node",
+                    ),
+                    Vendor::Rmd => (
+                        0x140 + u32::from(other.id),
+                        0x140 + u32::from(other.id),
+                        "rmd id",
+                    ),
+                    _ => continue,
+                };
+                let rmd_reply =
+                    (other.vendor == Vendor::Rmd).then_some(0x240 + u32::from(other.id));
+                for (name, id) in ids.clone() {
+                    if (lo..=hi).contains(&id) || rmd_reply == Some(id) {
+                        return Err(LayoutError::Invalid(format!(
+                            "joint {j} (cia402 node {}) uses CAN id {id:#05x} ({name}), which joint {k} ({what} {}, ids {lo:#05x} to {hi:#05x}) also uses on bus {}: put them on separate buses",
+                            cia.id, other.id, cia.bus
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the joints (ids, buses, rates, slots, gains, limits, models), then every bus against the budget (worst-case load), the queuing
     /// tolerance of every drive stream in every cycle of the bus's slot schedule (late by no more than its detector allows) and the stop bound ([`STOP_BOUND`]).
     pub fn validate(&self) -> Result<Plan, LayoutError> {
@@ -789,6 +911,7 @@ impl Layout {
                 self.joints.len()
             ));
         }
+        self.check_id_collisions()?;
         for (j, joint) in self.joints.iter().enumerate() {
             if joint.bus >= self.buses.len() {
                 return invalid(format!(
@@ -1028,6 +1151,10 @@ fn parse_joint(
         slot: 0,
         model: None,
         pole_pairs: None,
+        rated_nm: None,
+        pos_scale: None,
+        vel_scale: None,
+        guard_ms: None,
         setup: Setup::default(),
         kp: None,
         kd: None,
@@ -1080,7 +1207,7 @@ fn parse_joint(
                     return Err(syntax(line, "hz must be above zero"));
                 }
             }
-            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout"
+            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "rated" | "pos_scale" | "vel_scale" | "guard" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout"
                 if version < 2 =>
             {
                 return Err(syntax(line, format!("{key}= needs layout version 2")))
@@ -1092,6 +1219,10 @@ fn parse_joint(
             "speed" => joint.limits.speed_rad_s = Some(float()?),
             "position" => joint.limits.position_rad = Some(float()?),
             "pole_pairs" => joint.pole_pairs = Some(float()?),
+            "rated" => joint.rated_nm = Some(float()?),
+            "pos_scale" => joint.pos_scale = Some(float()?),
+            "vel_scale" => joint.vel_scale = Some(float()?),
+            "guard" => joint.guard_ms = Some(float()?),
             "offset" => joint.setup.offset_rad = Some(float()?),
             "dir" => joint.setup.dir = Some(float()?),
             "min" => joint.setup.min_rad = Some(float()?),
@@ -1117,7 +1248,7 @@ fn parse_joint(
             other => {
                 return Err(syntax(
                     line,
-                    format!("unknown joint field {other:?}: expected id, mode, bus, hz, slot, kp, kd, torque, speed, position, model, pole_pairs, offset, dir, min, max, home, home_dir, home_speed, home_torque or home_timeout"),
+                    format!("unknown joint field {other:?}: expected id, mode, bus, hz, slot, kp, kd, torque, speed, position, model, pole_pairs, rated, pos_scale, vel_scale, guard, offset, dir, min, max, home, home_dir, home_speed, home_torque or home_timeout"),
                 ))
             }
         }

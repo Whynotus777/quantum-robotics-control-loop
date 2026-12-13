@@ -76,4 +76,11 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
             Some(j) => self.second.sync_frame(j),
         }
     }
+
+    fn heartbeat_frame(&self, joint: usize, cycle: u64) -> Option<Frame> {
+        match joint.checked_sub(self.split) {
+            None => self.first.heartbeat_frame(joint, cycle),
+            Some(j) => self.second.heartbeat_frame(j, cycle),
+        }
+    }
 }

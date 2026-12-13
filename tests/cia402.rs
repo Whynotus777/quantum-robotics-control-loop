@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use quantum_control_core::can::bus_load::BusBudget;
-use quantum_control_core::can::cia402::{configure, read_object, Cia402, ConfigError, IDENTITY};
+use quantum_control_core::can::cia402::{
+    configure, read_object, Cia402, ConfigError, Guard, Units, IDENTITY,
+};
 use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::scan::{scan, Finding};
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
@@ -14,7 +16,9 @@ use quantum_control_core::clock::Clock;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
 const MS: Duration = Duration::from_millis(1);
-const RATED_NM: f64 = 5.0;
+const UNITS: [Units; 1] = [Units::new(5.0)];
+const GUARD: Guard = Guard { consumer_ms: 50 };
+const LOOP_HZ: f64 = 1000.0;
 
 struct Rig {
     world: StepWorld<1>,
@@ -29,11 +33,11 @@ struct Rig {
 
 /// A configured, NMT-started drive on node 1 in `mode`, with the host's sensor and motor halves on the stepped bus.
 fn rig(mode: ControlMode) -> Rig {
-    let sim = SimCia402::new([1], RATED_NM);
+    let sim = SimCia402::new([1], UNITS);
     let world = StepWorld::<1>::new(Box::new(sim.clone()));
-    let codec = Cia402::new([1], RATED_NM).unwrap();
+    let codec = Cia402::new([1], UNITS, GUARD, LOOP_HZ).unwrap();
     let mut setup = world.endpoint(true);
-    configure(&mut setup, 1, mode, 20 * MS).expect("configure");
+    configure(&mut setup, 1, mode, &UNITS[0], GUARD, 20 * MS).expect("configure");
     for f in codec.arm(0, mode) {
         setup.send(&f).unwrap();
     }
@@ -92,9 +96,9 @@ fn the_host_walks_the_power_state_machine_up_to_operation_enabled() {
 
 #[test]
 fn nothing_moves_before_nmt_start() {
-    let sim = SimCia402::new([1], RATED_NM);
+    let sim = SimCia402::new([1], UNITS);
     let world = StepWorld::<1>::new(Box::new(sim.clone()));
-    let codec = Cia402::new([1], RATED_NM).unwrap();
+    let codec = Cia402::new([1], UNITS, GUARD, LOOP_HZ).unwrap();
     let mut motor = CanMotor::new(world.endpoint(false), codec).with_modes([ControlMode::Torque]);
     for _ in 0..20 {
         motor.write(&[1.0]).unwrap();
@@ -207,12 +211,19 @@ fn configuration_writes_the_mapping_and_mode_and_refuses_what_the_drive_refuses(
             code: 0x0602_0000
         })
     );
-    let silent = StepWorld::<1>::new(Box::new(SimCia402::new([2], RATED_NM)));
+    let silent = StepWorld::<1>::new(Box::new(SimCia402::new([2], UNITS)));
     assert_eq!(
-        configure(&mut silent.endpoint(true), 1, ControlMode::Torque, 5 * MS),
+        configure(
+            &mut silent.endpoint(true),
+            1,
+            ControlMode::Torque,
+            &UNITS[0],
+            GUARD,
+            5 * MS
+        ),
         Err(ConfigError::NoReply {
-            index: 0x6060,
-            sub: 0
+            index: 0x1016,
+            sub: 1
         })
     );
 }
@@ -229,18 +240,21 @@ fn layout(joints: &[&str]) -> Layout {
 
 #[test]
 fn the_cia402_vendor_loads_and_costs_bus_time_and_a_bad_node_id_is_refused() {
-    let l = layout(&["cia402 id=3 mode=position", "cia402 id=4 mode=velocity"]);
+    let l = layout(&[
+        "cia402 id=3 mode=position rated=5",
+        "cia402 id=4 mode=velocity rated=5",
+    ]);
     let plan = l.validate().unwrap();
     assert!(plan.buses[0].load.utilisation > 0.0);
-    let bad = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=200 mode=position bus=0 hz=500\n";
+    let bad = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=200 mode=position rated=5 bus=0 hz=500\n";
     assert!(Layout::parse(bad).is_err());
 }
 
 #[test]
 fn the_scan_reads_the_identity_object_by_sdo_and_flags_a_node_that_is_not_a_drive() {
-    let l = layout(&["cia402 id=3 mode=position"]);
+    let l = layout(&["cia402 id=3 mode=position rated=5"]);
     let identity = [0x0000_0A11, 0x402, 0x0001_0002, 77];
-    let sim = SimCia402::new([3], RATED_NM).with_identity(identity);
+    let sim = SimCia402::new([3], UNITS).with_identity(identity);
     let world = StepWorld::<1>::new(Box::new(sim));
     let r = scan(&mut world.endpoint(true), &l.joints, BUDGET, 100 * MS).unwrap();
     let n = &r.nodes[0];
@@ -258,7 +272,7 @@ fn the_scan_reads_the_identity_object_by_sdo_and_flags_a_node_that_is_not_a_driv
     assert!(r.matches(), "{:?}", r.findings);
     assert!(r.to_json().contains("\"serial\":77"));
 
-    let plc = SimCia402::new([3], RATED_NM).with_device_type(0x0001_0191);
+    let plc = SimCia402::new([3], UNITS).with_device_type(0x0001_0191);
     let world = StepWorld::<1>::new(Box::new(plc));
     let r = scan(&mut world.endpoint(true), &l.joints, BUDGET, 100 * MS).unwrap();
     assert_eq!(
@@ -269,7 +283,7 @@ fn the_scan_reads_the_identity_object_by_sdo_and_flags_a_node_that_is_not_a_driv
         }]
     );
 
-    let none = StepWorld::<1>::new(Box::new(SimCia402::new([9], RATED_NM)));
+    let none = StepWorld::<1>::new(Box::new(SimCia402::new([9], UNITS)));
     let r = scan(&mut none.endpoint(true), &l.joints, BUDGET, 100 * MS).unwrap();
     assert_eq!(
         r.findings,
@@ -278,4 +292,181 @@ fn the_scan_reads_the_identity_object_by_sdo_and_flags_a_node_that_is_not_a_driv
             id: 3
         }]
     );
+}
+
+#[test]
+fn the_configuration_arms_the_drives_own_host_death_protection() {
+    let r = rig(ControlMode::Torque);
+    assert_eq!(
+        r.sim.object(0, 0x1016, 1),
+        Some((127 << 16) | 50),
+        "consumer heartbeat time of node 127"
+    );
+    assert_eq!(
+        r.sim.object(0, 0x6007, 0),
+        Some(3),
+        "abort connection option: quick stop"
+    );
+    assert_eq!(
+        r.sim.object(0, 0x605A, 0),
+        Some(6),
+        "quick stop option: stay in quick stop"
+    );
+    assert_eq!(r.sim.object(0, 0x1400, 5), Some(50), "RPDO deadline");
+    assert_eq!(
+        r.sim.object(0, 0x6076, 0),
+        Some(5000),
+        "rated torque in mN m"
+    );
+}
+
+#[test]
+fn a_dead_host_stops_the_drive_within_the_consumer_time() {
+    let mut r = rig(ControlMode::Velocity);
+    r.run(1.0, 800);
+    assert_eq!(r.sim.state(0), State::OperationEnabled);
+    assert!((r.velocity - 1.0).abs() < 0.15, "velocity {}", r.velocity);
+
+    // The host dies mid-motion: no more RPDOs, SYNC or heartbeats. Its last heartbeat was at most 16 cycles earlier.
+    let died = r.world.now();
+    let ms = (1..=200)
+        .find(|&ms| {
+            r.world.sleep_until(died + ms * MS, Duration::ZERO);
+            r.sim.state(0) == State::QuickStopActive
+        })
+        .expect("the drive reaches quick stop");
+    assert!(
+        (33..=52).contains(&ms),
+        "quick stop after {ms} ms with a 50 ms consumer time"
+    );
+
+    // Something else asks for the drive's state with SYNC: it is braking to a stop.
+    let (mut tx, mut rx) = (r.world.endpoint(false), r.world.endpoint(true));
+    let sync = r.codec.sync_frame(0).unwrap();
+    let mut velocity = f64::NAN;
+    for _ in 0..300 {
+        tx.send(&sync).unwrap();
+        r.world.sleep_until(r.world.now() + MS, Duration::ZERO);
+        while let Some(f) = rx.recv(Duration::ZERO).unwrap() {
+            if f.id == 0x281 {
+                velocity = f64::from(i32::from_le_bytes([
+                    f.data[0], f.data[1], f.data[2], f.data[3],
+                ])) / 1e4;
+            }
+        }
+    }
+    assert!(velocity.abs() < 0.05, "velocity {velocity}");
+    assert_eq!(r.sim.state(0), State::QuickStopActive);
+}
+
+#[test]
+fn rpdos_that_stop_arriving_trip_the_deadline_even_while_the_heartbeat_lives() {
+    let mut r = rig(ControlMode::Velocity);
+    r.run(1.0, 800);
+    let mut bus = r.world.endpoint(false);
+    let beat = r.codec.heartbeat_frame(0, 0).unwrap();
+    for _ in 0..30 {
+        bus.send(&beat).unwrap();
+        r.world.sleep_until(r.world.now() + 5 * MS, Duration::ZERO);
+    }
+    assert_eq!(r.sim.state(0), State::QuickStopActive);
+}
+
+#[test]
+fn the_drive_recovers_when_the_host_returns() {
+    let mut r = rig(ControlMode::Velocity);
+    r.run(1.0, 800);
+    r.world
+        .sleep_until(r.world.now() + 100 * MS, Duration::ZERO);
+    assert_eq!(r.sim.state(0), State::QuickStopActive);
+    r.run(1.0, 800);
+    assert_eq!(r.sim.state(0), State::OperationEnabled);
+}
+
+#[test]
+fn heartbeats_let_the_scan_find_nodes_the_layout_does_not_name() {
+    let l = layout(&["cia402 id=3 mode=position rated=5"]);
+    let sim = SimCia402::new([3, 4], [Units::new(5.0); 2])
+        .with_heartbeat(20)
+        .with_identity([0x0A11, 0x402, 1, 55]);
+    let world = StepWorld::<2>::new(Box::new(sim));
+    let r = scan(&mut world.endpoint(true), &l.joints, BUDGET, 300 * MS).unwrap();
+    let ids: Vec<u8> = r.nodes.iter().map(|n| n.id).collect();
+    assert_eq!(ids, [3, 4]);
+    assert_eq!(
+        r.findings,
+        [Finding::Extra {
+            vendor: "cia402",
+            id: 4
+        }]
+    );
+    let extra = r.nodes.iter().find(|n| n.id == 4).unwrap();
+    assert_eq!(
+        (extra.identity.profile(), extra.identity.serial),
+        (Some(402), Some(55))
+    );
+}
+
+fn layout_err(joints: &[&str]) -> String {
+    let mut text = String::from("layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\n");
+    for (i, j) in joints.iter().enumerate() {
+        text += &format!("joint {i} {j} bus=0 hz=500\n");
+    }
+    format!("{:?}", Layout::parse(&text).expect_err("layout refused"))
+}
+
+#[test]
+fn inconsistent_units_are_refused_at_load() {
+    let base = "cia402 id=3 mode=position";
+    assert!(
+        layout_err(&[base]).contains("rated="),
+        "rated torque has no default"
+    );
+    for (extra, why) in [
+        ("rated=0", "above zero"),
+        ("rated=5 pos_scale=-1", "position scale"),
+        ("rated=5 vel_scale=0", "velocity scale"),
+        (
+            "rated=5 pos_scale=1000000 position=5000",
+            "position limit needs",
+        ),
+        ("rated=5 guard=1", "under two cycles"),
+        ("rated=5 guard=20.5", "whole number"),
+    ] {
+        let e = layout_err(&[&format!("{base} {extra}")]);
+        assert!(e.contains(why), "{extra}: {e}");
+    }
+    let e = layout_err(&["cia402 id=3 mode=torque rated=0.001 torque=100"]);
+    assert!(e.contains("torque limit needs"), "{e}");
+    assert!(layout_err(&["odrive id=1 mode=torque kp=1 kd=1 rated=5"])
+        .contains("only apply to a cia402"));
+    let ok = layout(&["cia402 id=3 mode=position rated=5 pos_scale=1000 vel_scale=1000 guard=40"]);
+    let text = ok.to_text();
+    assert!(
+        text.contains("rated=5") && text.contains("guard=40"),
+        "{text}"
+    );
+    assert_eq!(Layout::parse(&text).unwrap().joints, ok.joints);
+}
+
+#[test]
+fn cia402_is_refused_on_a_bus_whose_ids_collide_with_odrive_or_rmd_nodes() {
+    let odrive = |n: u8| format!("odrive id={n} mode=torque kp=1 kd=1");
+    // ODrive node 4 owns 0x080 to 0x09f: the CANopen SYNC and every node's emergency id (0x080 + node) fall in it.
+    let e = layout_err(&["cia402 id=3 mode=position rated=5", &odrive(4)]);
+    assert!(
+        e.contains("emergency") && e.contains("0x083") && e.contains("separate buses"),
+        "{e}"
+    );
+    // RMD id 1 replies on 0x241, the RPDO1 id of CANopen node 65.
+    let e = layout_err(&[
+        "cia402 id=65 mode=position rated=5",
+        "rmd id=1 mode=velocity",
+    ]);
+    assert!(e.contains("RPDO1") && e.contains("0x241"), "{e}");
+    layout(&[
+        "cia402 id=3 mode=position rated=5",
+        &odrive(1),
+        "rmd id=2 mode=velocity",
+    ]);
 }

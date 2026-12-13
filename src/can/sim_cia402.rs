@@ -1,6 +1,7 @@
-//! A simulated CiA 402 servo for the stepped bus and vcan: an object dictionary reached by SDO, NMT, the 402 power state machine driven by the controlword, a mode of operation chosen by SDO, and TPDOs that go out only when a SYNC arrives, so the CiA 402 codec is exercised end to end with no hardware.
+//! A simulated CiA 402 servo for the stepped bus and vcan: an object dictionary reached by SDO, NMT, the 402 power state machine driven by the controlword, a mode of operation chosen by SDO, TPDOs that go out only when a SYNC arrives, a heartbeat producer, and the drive's own reaction to a silent host (consumer heartbeat time, RPDO deadline, abort connection option), so the CiA 402 codec is exercised end to end with no hardware.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::cia402::*;
 use super::{ControlMode, DriveMsg, DriveSide, Frame, JointCommand, JointFeedback};
@@ -16,7 +17,7 @@ pub enum State {
 }
 
 impl State {
-    /// The statusword of the state: remote bit 9, voltage enabled bit 4 off until switched on, quick-stop bit 5 as the profile defines.
+    /// The statusword of the state: remote bit 9, and the quick-stop bit 5 as the profile defines it.
     fn statusword(self) -> u16 {
         0x0200
             | match self {
@@ -28,6 +29,14 @@ impl State {
                 Self::Fault => 0x0028,
             }
     }
+
+    /// What the drive gives the plant in this state: a quick stop brakes to zero speed, every other state outside Operation enabled drives no torque.
+    fn hold(self) -> JointCommand {
+        match self {
+            Self::QuickStopActive => JointCommand::setpoint(ControlMode::Velocity, 0.0),
+            _ => JointCommand::torque(0.0),
+        }
+    }
 }
 
 struct Axis {
@@ -37,6 +46,13 @@ struct Axis {
     cause: bool,
     controlword: u16,
     dictionary: Vec<((u16, u8), u32)>,
+    /// A host heartbeat or RPDO arrived since the last tick, and when the last one did.
+    hb_seen: bool,
+    rpdo_seen: bool,
+    hb_last: Option<Instant>,
+    rpdo_last: Option<Instant>,
+    /// The abort reaction has run and no host sign of life has come since.
+    aborted: bool,
 }
 
 impl Axis {
@@ -57,7 +73,7 @@ impl Axis {
         .find(|&m| self.object((MODE_OF_OPERATION, 0)) == Some(u32::from(mode_code(m))))
     }
 
-    /// One transition of the CiA 402 power state machine for `cw`.
+    /// One transition of the CiA 402 power state machine for 'cw'.
     fn apply(&mut self, cw: u16) {
         let rising_reset = cw & CW_FAULT_RESET != 0 && self.controlword & CW_FAULT_RESET == 0;
         self.controlword = cw;
@@ -79,19 +95,35 @@ impl Axis {
             s => s,
         };
     }
+
+    /// The host went silent: the abort connection option code (0x6007) decides, 3 = quick stop, 2 = disable voltage, 1 = fault, 0 = nothing.
+    fn abort(&mut self) {
+        if !matches!(self.state, State::OperationEnabled | State::SwitchedOn) {
+            return;
+        }
+        match self.object((ABORT_CONNECTION_OPTION, 0)) {
+            Some(3) => self.state = State::QuickStopActive,
+            Some(2) => self.state = State::SwitchOnDisabled,
+            Some(1) => self.state = State::Fault,
+            _ => {}
+        }
+    }
 }
 
 struct Inner<const N: usize> {
     axes: [Axis; N],
     synced: bool,
     identity: [u32; 4],
+    /// Heartbeat producer period (ms; 0 = none) and when the next one is due.
+    heartbeat_ms: u64,
+    next_heartbeat: Option<Instant>,
 }
 
-/// `N` simulated CiA 402 nodes 'ids'; clones share the drive, so a test keeps one to inject faults and inspect state while the bus owns another.
+/// 'N' simulated CiA 402 nodes 'ids'; clones share the drive, so a test keeps one to inject faults and inspect state while the bus owns another.
 #[derive(Clone)]
 pub struct SimCia402<const N: usize> {
     ids: [u8; N],
-    rated_nm: f64,
+    units: [Units; N],
     inner: Arc<Mutex<Inner<N>>>,
 }
 
@@ -99,23 +131,36 @@ pub struct SimCia402<const N: usize> {
 pub const DEVICE_TYPE_402: u32 = 0x0002_0192;
 
 impl<const N: usize> SimCia402<N> {
-    pub fn new(ids: [u8; N], rated_nm: f64) -> Self {
+    pub fn new(ids: [u8; N], units: [Units; N]) -> Self {
         let axis = || Axis {
             state: State::SwitchOnDisabled,
             operational: false,
             cause: false,
             controlword: 0,
             dictionary: vec![((DEVICE_TYPE, 0), DEVICE_TYPE_402)],
+            hb_seen: false,
+            rpdo_seen: false,
+            hb_last: None,
+            rpdo_last: None,
+            aborted: false,
         };
         Self {
             ids,
-            rated_nm,
+            units,
             inner: Arc::new(Mutex::new(Inner {
                 axes: std::array::from_fn(|_| axis()),
                 synced: false,
                 identity: [0x0000_0A11, 0x402, 0x0001_0002, 7],
+                heartbeat_ms: 0,
+                next_heartbeat: None,
             })),
         }
+    }
+
+    /// Makes every node produce a heartbeat every 'ms' (object 0x1017).
+    pub fn with_heartbeat(self, ms: u64) -> Self {
+        self.inner.lock().expect("sim").heartbeat_ms = ms;
+        self
     }
 
     /// Sets the identity object 0x1018 (vendor id, product code, revision, serial).
@@ -222,30 +267,34 @@ impl<const N: usize> DriveSide for SimCia402<N> {
             }
         } else if f.id == SYNC {
             g.synced = true;
+        } else if f.id == HEARTBEAT + HOST_NODE && f.len == 1 {
+            g.axes.iter_mut().for_each(|a| a.hb_seen = true);
         } else if f.id & 0x780 == RPDO1 && f.len == 8 {
             let j = self.ids.iter().position(|&i| u32::from(i) == f.id & 0x7F)?;
             let a = &mut g.axes[j];
             if !a.operational {
                 return None;
             }
+            a.rpdo_seen = true;
             let d = &f.data;
             a.apply(u16::from_le_bytes([d[0], d[1]]));
+            let u = self.units[j];
             let nm = |lo: usize| {
-                f64::from(i16::from_le_bytes([d[lo], d[lo + 1]])) / PER_MILLE * self.rated_nm
+                f64::from(i16::from_le_bytes([d[lo], d[lo + 1]])) / PER_MILLE * u.rated_nm
             };
-            let word = f64::from(i32::from_le_bytes([d[2], d[3], d[4], d[5]])) / COUNTS;
+            let raw = f64::from(i32::from_le_bytes([d[2], d[3], d[4], d[5]]));
             let mode = a.mode().filter(|_| a.state == State::OperationEnabled);
             let cmd = match mode {
                 Some(ControlMode::Position) => JointCommand {
                     torque_nm: nm(6),
-                    ..JointCommand::setpoint(ControlMode::Position, word)
+                    ..JointCommand::setpoint(ControlMode::Position, raw / u.pos_per_rad)
                 },
                 Some(ControlMode::Velocity) => JointCommand {
                     torque_nm: nm(6),
-                    ..JointCommand::setpoint(ControlMode::Velocity, word)
+                    ..JointCommand::setpoint(ControlMode::Velocity, raw / u.vel_per_rad_s)
                 },
                 Some(ControlMode::Torque) => JointCommand::torque(nm(2)),
-                None => JointCommand::torque(0.0),
+                None => a.state.hold(),
             };
             return Some(DriveMsg::Command(j, cmd));
         }
@@ -265,8 +314,54 @@ impl<const N: usize> DriveSide for SimCia402<N> {
         std::mem::take(&mut self.inner.lock().expect("sim").synced)
     }
 
+    fn on_tick(&self, now: Instant) -> (Vec<Frame>, Vec<DriveMsg>) {
+        let mut g = self.inner.lock().expect("sim");
+        let mut frames = Vec::new();
+        let mut commands = Vec::new();
+        for (j, a) in g.axes.iter_mut().enumerate() {
+            if std::mem::take(&mut a.hb_seen) {
+                (a.hb_last, a.aborted) = (Some(now), false);
+            }
+            if std::mem::take(&mut a.rpdo_seen) {
+                (a.rpdo_last, a.aborted) = (Some(now), false);
+            }
+            // Consumer heartbeat time (0x1016:1, node id in bits 16 to 23, ms in bits 0 to 15) and the RPDO event timer (0x1400:5, ms); each watches from the first message.
+            let silent = |last: Option<Instant>, ms: u64| {
+                ms > 0
+                    && last.is_some_and(|t| {
+                        now.saturating_duration_since(t) > Duration::from_millis(ms)
+                    })
+            };
+            let consumer = a
+                .object((CONSUMER_HEARTBEAT, 1))
+                .filter(|v| (v >> 16) & 0xFF == HOST_NODE);
+            let heartbeat_lost = silent(a.hb_last, consumer.map_or(0, |v| u64::from(v & 0xFFFF)));
+            let rpdo_lost = silent(a.rpdo_last, a.object((0x1400, 5)).map_or(0, u64::from));
+            if (heartbeat_lost || rpdo_lost) && !a.aborted {
+                a.aborted = true;
+                a.abort();
+                commands.push(DriveMsg::Command(j, a.state.hold()));
+            }
+        }
+        let period = g.heartbeat_ms;
+        if period > 0 && g.next_heartbeat.is_none_or(|t| now >= t) {
+            g.next_heartbeat = Some(now + Duration::from_millis(period));
+            for (a, &id) in g.axes.iter().zip(&self.ids) {
+                let nmt = if a.operational { 0x05 } else { 0x7F };
+                frames.push(Frame {
+                    id: HEARTBEAT + u32::from(id),
+                    len: 1,
+                    data: [nmt, 0, 0, 0, 0, 0, 0, 0],
+                    extended: false,
+                });
+            }
+        }
+        (frames, commands)
+    }
+
     fn encode_aux(&self, joint: usize, fb: &JointFeedback) -> Option<Frame> {
-        let v = ((fb.velocity_rad_s * COUNTS).round() as i32).to_le_bytes();
+        let v =
+            ((fb.velocity_rad_s * self.units[joint].vel_per_rad_s).round() as i32).to_le_bytes();
         Some(Frame {
             id: TPDO2 + u32::from(self.ids[joint]),
             len: 4,
@@ -276,12 +371,13 @@ impl<const N: usize> DriveSide for SimCia402<N> {
     }
 
     fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
+        let u = self.units[joint];
         let sw = self.inner.lock().expect("sim").axes[joint]
             .state
             .statusword()
             .to_le_bytes();
-        let p = ((fb.position_rad * COUNTS).round() as i32).to_le_bytes();
-        let t = ((fb.torque_nm / self.rated_nm * PER_MILLE).round() as i16).to_le_bytes();
+        let p = ((fb.position_rad * u.pos_per_rad).round() as i32).to_le_bytes();
+        let t = ((fb.torque_nm / u.rated_nm * PER_MILLE).round() as i16).to_le_bytes();
         Frame {
             id: TPDO1 + u32::from(self.ids[joint]),
             len: 8,

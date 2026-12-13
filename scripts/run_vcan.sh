@@ -19,11 +19,11 @@ cargo build -q --release --features socketcan --example can_sim_drive --bin cont
 cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan -- --ignored --test-threads=1
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
-for vendor in generic ak rmd ak-servo; do
+for vendor in generic ak rmd ak-servo cia402; do
   # AK servo mode also runs a position, a speed and a torque joint at once (targets 1 rad, -0.5 rad/s and 0.25 rad).
   modes=(); [ "$vendor" = ak-servo ] && modes=(--modes position,velocity,torque)
   target/release/examples/can_sim_drive --can "$CAN_IF" --vendor "$vendor" --seconds $((SECONDS_RUN + 2)) &
-  drive=$!; trap 'kill "$drive" 2>/dev/null || true' EXIT
+  drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
   out="$(target/release/control_loop_demo --can "$CAN_IF" --vendor "$vendor" --seconds "$SECONDS_RUN" "${modes[@]}")"; echo "$out"
   kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
   grep -q 'safety *: Running' <<<"$out" || { echo "FAIL: loop did not finish Running over $CAN_IF with $vendor" >&2; exit 1; }
