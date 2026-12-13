@@ -1,4 +1,4 @@
-//! Multi-axis scenarios on one simulated CAN bus (measured against computed bus load, per-tick CPU time as axes are added, and coordinated e-stop latency under each fault-isolation policy), so a config's limits are numbers produced by the real loop, codec and drives before it meets a real bus.
+//! Multi-axis scenarios on one or several simulated CAN buses (measured against computed bus load, per-tick CPU time as axes are added, and coordinated e-stop latency under each fault-isolation policy), so a config's limits are numbers produced by the real loop, codec and drives before it meets a real bus.
 //!
 //! Limits: bus load is rate arithmetic plus exact bit counts of the frames sent, not an arbitration simulation, and
 //! the drive threads send all axes' periodic frames in one burst. E-stop latency includes up to 1 ms for the
@@ -8,10 +8,12 @@ use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::bus_load::BusLoadError;
+use super::bus_load::BusLoad;
 use super::detection::Detection;
+use super::driver::FaultPolicy;
 use super::odrive::ESTOP_REQUESTED;
 use super::scenarios::{Rig, RigConfig};
+use super::shard::ShardError;
 use super::sim_odrive::SimOdrive;
 use crate::{run_loop, LoopReport, StopFlag};
 
@@ -24,28 +26,31 @@ pub struct Measured {
 
 pub struct FleetRun<const N: usize> {
     pub cfg: RigConfig<N>,
-    /// Worst case from the budget arithmetic.
+    /// Worst case of the busiest bus from the budget arithmetic.
     pub computed_worst_bps: f64,
     pub computed_utilisation: f64,
-    /// Frames per second the rates predict: `N * (loop_hz + estimate_hz + heartbeat_hz)`.
+    /// Axes and computed worst-case load of every bus used.
+    pub per_bus: Vec<(usize, BusLoad)>,
+    /// Frames per second the rates predict for the whole system: `N * (loop_hz + estimate_hz + heartbeat_hz)`.
     pub expected_frames_per_s: f64,
-    pub measured: Option<Measured>,
+    /// What each bus really carried; empty unless metered.
+    pub measured: Vec<Measured>,
     pub report: LoopReport,
 }
 
 impl<const N: usize> FleetRun<N> {
+    /// Utilisation of the busiest bus, if metered.
     pub fn measured_utilisation(&self) -> Option<f64> {
         self.measured
+            .iter()
             .map(|m| m.bits_per_s / f64::from(self.cfg.budget.bitrate_bps))
+            .max_by(f64::total_cmp)
     }
 }
 
 /// Runs `N` axes holding a sinusoid for `sim_seconds`; refused up front when `cfg` does not fit its bus. With `cfg.meter` the
 /// bus load is measured, otherwise the run is unmetered so its CPU time is the loop's alone.
-pub fn run<const N: usize>(
-    cfg: RigConfig<N>,
-    sim_seconds: f64,
-) -> Result<FleetRun<N>, BusLoadError> {
+pub fn run<const N: usize>(cfg: RigConfig<N>, sim_seconds: f64) -> Result<FleetRun<N>, ShardError> {
     let mut rig = Rig::<N>::build(cfg)?;
     let (loop_cfg, mut controller, mut guard) = (
         rig.loop_config(sim_seconds),
@@ -53,7 +58,7 @@ pub fn run<const N: usize>(
         rig.watchdog(),
     );
     let k = rig.k;
-    let before = rig.meter.as_ref().map(|m| (m.frames(), m.bits()));
+    let before: Vec<_> = rig.meters.iter().map(|m| (m.frames(), m.bits())).collect();
     let mut setpoint = |t: Duration| {
         std::array::from_fn(|i| {
             (std::f64::consts::TAU * 0.5 * k * t.as_secs_f64() + i as f64).sin()
@@ -71,18 +76,20 @@ pub fn run<const N: usize>(
     );
     let simulated = started.elapsed().as_secs_f64() * k;
     let measured = rig
-        .meter
-        .as_ref()
+        .meters
+        .iter()
         .zip(before)
         .map(|(m, (frames, bits))| Measured {
             frames_per_s: (m.frames() - frames) as f64 / simulated,
             bits_per_s: (m.bits() - bits) as f64 / simulated,
-        });
+        })
+        .collect();
     let d = &cfg.detection;
     Ok(FleetRun {
         cfg,
         computed_worst_bps: rig.load.worst_bps,
         computed_utilisation: rig.load.utilisation,
+        per_bus: rig.assignment.loads.clone(),
         expected_frames_per_s: N as f64
             * (cfg.loop_hz
                 + d.estimate_period.as_secs_f64().recip()
@@ -95,28 +102,62 @@ pub fn run<const N: usize>(
 impl<const N: usize> fmt::Display for FleetRun<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b = &self.cfg.budget;
+        let buses = self.per_bus.len();
+        let bus_bps = f64::from(b.bitrate_bps);
+        write!(f, "{N:>2} axes @ {:>3.0} Hz on ", self.cfg.loop_hz)?;
+        if buses > 1 {
+            write!(f, "{buses} x ")?;
+        }
         write!(
             f,
-            "{N:>2} axes @ {:>3.0} Hz on {:>4} kbit/s: computed worst case {:6.1} kbit/s ({:5.1} %)",
-            self.cfg.loop_hz,
+            "{:>4} kbit/s: computed worst case {:6.1} kbit/s ({:5.1} %{})",
             b.bitrate_bps / 1000,
             self.computed_worst_bps / 1e3,
-            self.computed_utilisation * 100.0
+            self.computed_utilisation * 100.0,
+            if buses > 1 { " on the busiest bus" } else { "" }
         )?;
-        if let Some(m) = self.measured {
+        let measure = |m: &Measured| {
+            format!(
+                "measured {:6.1} kbit/s ({:5.1} %), {:.0} frames/s, {:.1} bits/frame",
+                m.bits_per_s / 1e3,
+                100.0 * m.bits_per_s / bus_bps,
+                m.frames_per_s,
+                m.bits_per_s / m.frames_per_s
+            )
+        };
+        if let (1, [m]) = (buses, self.measured.as_slice()) {
             write!(
                 f,
-                ", measured {:6.1} kbit/s ({:5.1} %), {:.0} of {:.0} expected frames/s, {:.1} bits/frame",
-                m.bits_per_s / 1e3,
-                100.0 * m.bits_per_s / f64::from(b.bitrate_bps),
-                m.frames_per_s,
-                self.expected_frames_per_s,
-                m.bits_per_s / m.frames_per_s
+                ", {} ({:.0} expected)",
+                measure(m),
+                self.expected_frames_per_s
             )?;
+        } else {
+            for (i, (axes, load)) in self.per_bus.iter().enumerate() {
+                write!(
+                    f,
+                    "
+  bus {i}: {axes:>2} axes, computed {:6.1} kbit/s ({:5.1} %)",
+                    load.worst_bps / 1e3,
+                    load.utilisation * 100.0
+                )?;
+                if let Some(m) = self.measured.get(i) {
+                    write!(f, ", {}", measure(m))?;
+                }
+            }
         }
-        write!(f, "\n{}", self.cfg.detection.bounds(self.cfg.loop_hz))?;
+        write!(
+            f,
+            "
+{}",
+            self.cfg.detection.bounds(self.cfg.loop_hz)
+        )?;
         if let Some(reason) = self.report.estop_reason {
-            write!(f, "\nE-STOPPED during the run: {reason:?}")?;
+            write!(
+                f,
+                "
+E-STOPPED during the run: {reason:?}"
+            )?;
         }
         Ok(())
     }
@@ -165,6 +206,7 @@ impl fmt::Display for Fault {
 /// How an axis fault played out across repeated trials.
 pub struct Isolation {
     pub axes: usize,
+    pub buses: usize,
     pub policy: &'static str,
     pub fault: Fault,
     pub trials: usize,
@@ -174,10 +216,14 @@ pub struct Isolation {
     pub latencies: Vec<Duration>,
     /// Per trial, last minus first Estop arrival across the stopped axes, sorted.
     pub skews: Vec<Duration>,
-    /// Fewest and most axes stopped in a trial.
+    /// Per trial, the spread between the first Estop arrivals on each bus (empty with one bus), sorted.
+    pub bus_skews: Vec<Duration>,
+    /// Fewest and most of the expected axes (those the policy stops for this fault) stopped in a trial.
     pub stopped: (usize, usize),
     /// Trials in which the loop itself e-stopped (all axes) rather than isolating the fault.
     pub loop_estops: usize,
+    /// Trials in which an axis outside the expected set also got an Estop: a false trip elsewhere (host stalls look like silent drives).
+    pub unrelated: usize,
 }
 
 /// `fault` on axis 0 of a rig built from `cfg` (its policy is named `label`): repeated `trials` times on a fresh rig, injected
@@ -187,9 +233,15 @@ pub fn isolation<const N: usize>(
     fault: Fault,
     label: &'static str,
     trials: usize,
-) -> Result<Isolation, BusLoadError> {
-    let (mut latencies, mut skews, mut stopped, mut loop_estops) =
-        (Vec::new(), Vec::new(), (usize::MAX, 0), 0);
+) -> Result<Isolation, ShardError> {
+    let (mut latencies, mut skews, mut bus_skews, mut stopped, mut loop_estops, mut unrelated) =
+        (Vec::new(), Vec::new(), Vec::new(), (usize::MAX, 0), 0, 0);
+    let expected: Vec<bool> = (0..N)
+        .map(|j| match cfg.policy {
+            FaultPolicy::AxisGroups(g) => g[j] == g[0],
+            FaultPolicy::AllAxes => true,
+        })
+        .collect();
     let sweep = cfg
         .detection
         .heartbeat_period
@@ -202,6 +254,7 @@ pub fn isolation<const N: usize>(
         let (loop_cfg, mut controller, mut guard) =
             (rig.loop_config(3.0), rig.controller(), rig.watchdog());
         let stop = StopFlag::new();
+        let bus_of = rig.assignment.bus_of;
         let Rig {
             node,
             sensor,
@@ -233,8 +286,26 @@ pub fn isolation<const N: usize>(
         });
         // The loop returns as it sends the Estop frames; give the drive thread a moment to receive them.
         thread::sleep(Duration::from_millis(20));
-        let mut arrivals: Vec<Instant> = node.estop_times().into_iter().flatten().collect();
+        let times = node.estop_times();
+        unrelated += usize::from(times.iter().zip(&expected).any(|(t, &e)| t.is_some() && !e));
+        let times: Vec<Option<Instant>> = times
+            .iter()
+            .zip(&expected)
+            .map(|(t, &e)| t.filter(|_| e))
+            .collect();
+        let mut arrivals: Vec<Instant> = times.iter().copied().flatten().collect();
         arrivals.sort();
+        let mut first_on_bus = vec![None::<Instant>; cfg.buses];
+        for (at, &bus) in times.iter().zip(&bus_of) {
+            let slot = &mut first_on_bus[usize::from(bus)];
+            *slot = (*slot).into_iter().chain(*at).min();
+        }
+        let firsts: Vec<Instant> = first_on_bus.into_iter().flatten().collect();
+        if let (Some(&lo), Some(&hi), true) =
+            (firsts.iter().min(), firsts.iter().max(), firsts.len() > 1)
+        {
+            bus_skews.push(hi - lo);
+        }
         latencies.extend(
             arrivals
                 .iter()
@@ -248,16 +319,20 @@ pub fn isolation<const N: usize>(
     }
     latencies.sort();
     skews.sort();
+    bus_skews.sort();
     Ok(Isolation {
         axes: N,
+        buses: cfg.buses.min(N),
         policy: label,
         fault,
         trials,
         bound,
         latencies,
         skews,
+        bus_skews,
         stopped,
         loop_estops,
+        unrelated,
     })
 }
 
@@ -274,8 +349,9 @@ impl fmt::Display for Isolation {
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         write!(
             f,
-            "{:>2} axes, {:<14} {:<14} {} trials: stopped {}..{} axes, loop e-stopped in {}; latency p50 {:.1} p99 {:.1} max {:.1} ms (bound {:.1} ms); arrival skew across axes p50 {:.2} max {:.2} ms",
+            "{:>2} axes on {} bus(es), {:<14} {:<14} {} trials: stopped {}..{} axes, loop e-stopped in {}; latency p50 {:.1} p99 {:.1} max {:.1} ms (bound {:.1} ms); arrival skew across axes p50 {:.2} max {:.2} ms",
             self.axes,
+            self.buses,
             self.policy,
             self.fault.to_string(),
             self.trials,
@@ -288,6 +364,18 @@ impl fmt::Display for Isolation {
             ms(self.bound),
             ms(quantile(&self.skews, 0.5)),
             ms(quantile(&self.skews, 1.0))
-        )
+        )?;
+        if self.unrelated > 0 {
+            write!(f, "; other axes also stopped in {} trials", self.unrelated)?;
+        }
+        if !self.bus_skews.is_empty() {
+            write!(
+                f,
+                "; between buses' first Estop p50 {:.2} max {:.2} ms",
+                ms(quantile(&self.bus_skews, 0.5)),
+                ms(quantile(&self.bus_skews, 1.0))
+            )?;
+        }
+        Ok(())
     }
 }

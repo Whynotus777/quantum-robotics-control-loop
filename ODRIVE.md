@@ -106,6 +106,12 @@ target/release/control_loop_demo --can can0 --odrive 0,1,2 --max-torque 0 --seco
 - [ ] Fault-to-e-stop latency is set by the drives' cyclic message intervals (`axis.config.can.heartbeat_msg_rate_ms` and `encoder_msg_rate_ms`, firmware defaults 100 ms and 10 ms, 0 disables). At the defaults an axis error takes up to about 100 ms. For under 20 ms set 6 and 5 on every axis (`--detect fast`), run with the same values, and read the detection bounds the demo prints; do not use the cyclic Get_Error message, which is the same word as the heartbeat's `Axis_Error` in an equally long frame. The faster frames cost bus time, so the budget check refuses what no longer fits (for example 12 axes at 500 Hz).
 - [ ] Fault drill per axis: unplug one axis's heartbeat source and trip one axis's error, and check the other axes' response matches the policy you chose.
 
+## 9c. Several buses and CAN FD
+
+- [ ] With more axes than one bus carries (`fleet-plan --axes N --buses K --detect fast` prints the split and each bus's worst-case load), give each CAN interface its own contiguous block of node ids as the plan assigns them: the first block on the first interface, the next on the second, and so on. A config that does not fit is refused with the number of buses it needs.
+- [ ] Every bus needs its own termination and wiring. An e-stop is one frame per axis on that axis's own bus, so a dead interface cannot carry its axes' e-stop frames: drill it by unplugging one bus, and check that a fault on another bus still stops its axes and that the loop stops the rest once feedback from the unplugged bus is lost.
+- [ ] CAN FD: the ODrive CAN docs list FD as supported by CANSimple on Pro, S1 and Micro from firmware 0.6.10 (use 0.6.12 or newer: 0.6.10 and 0.6.11 could go bus-off with FD frames present). It is off by default: `can.config.tx_brs = True` sends every message as FD with bit-rate switching, and `can.config.data_baud_rate` (experimental; an integer divisor of 10 Mbit/s within the hardware's limits, 10 Mbit/s on Pro only; arbitration at most 1 Mbit/s) sets the data phase. This crate only plans with it (`BusBudget::fd`, `fleet-plan --fd-data-bitrate`); its driver and simulator send classic frames, so FD cannot be used from the loop yet.
+
 ## 10. Before raising limits
 
 - [ ] Run `cargo run --release --example jitter_soak -- --seconds 60` on the target computer (isolated CPUs, `--rt` for the demo) and read the `--jsonl` reports (`control.loop_report/1`) and stderr alerts.
@@ -113,4 +119,4 @@ target/release/control_loop_demo --can can0 --odrive 0,1,2 --max-torque 0 --seco
 
 ## Not covered yet
 
-CAN-FD, automatic error clearing and re-arming, calibration over CAN, gear-ratio and sign configuration in the loop, and boards other than ODrive Pro, S1 and Micro.
+An FD-capable driver (FD is only planned arithmetic here), automatic error clearing and re-arming, calibration over CAN, gear-ratio and sign configuration in the loop, and boards other than ODrive Pro, S1 and Micro.

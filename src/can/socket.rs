@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
-use super::{Frame, FrameBus};
+use super::{poll_many, Frame, FrameBus};
 use crate::traits::IoError;
 
 /// Kernel receive filter: a frame is delivered when `frame.id & mask == id & mask`.
@@ -84,6 +84,31 @@ impl SocketBus {
     }
 }
 
+/// Most sockets one `ppoll` waits on (its descriptor array lives on the stack).
+const MAX_POLLED: usize = 8;
+
+impl SocketBus {
+    /// Reads one waiting frame without blocking.
+    fn read_frame(&self) -> Result<Option<Frame>, IoError> {
+        // SAFETY: all-zero is a valid `can_frame`.
+        let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::can_frame>();
+        // SAFETY: the pointer and size describe `raw`.
+        let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut raw).cast(), size) };
+        match usize::try_from(n) {
+            Ok(n) if n == size => Ok(Some(Frame {
+                id: raw.can_id,
+                len: raw.can_dlc.min(8),
+                data: raw.data,
+            })),
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Ok(None),
+            _ => Err(IoError {
+                kind: "CAN read failed",
+            }),
+        }
+    }
+}
+
 impl FrameBus for SocketBus {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError> {
         // SAFETY: all-zero is a valid `can_frame`.
@@ -106,17 +131,35 @@ impl FrameBus for SocketBus {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
+        Self::recv_many(std::slice::from_mut(self), timeout)
+    }
+
+    /// One `ppoll` over every socket (up to [`MAX_POLLED`], more fall back to polling), so a loop on several interfaces wakes for whichever frame comes first.
+    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError> {
+        if buses.len() > MAX_POLLED {
+            return poll_many(buses, timeout);
+        }
+        let mut pfds = [libc::pollfd {
+            fd: -1,
             events: libc::POLLIN,
             revents: 0,
-        };
+        }; MAX_POLLED];
+        for (pfd, bus) in pfds.iter_mut().zip(buses.iter()) {
+            pfd.fd = bus.fd.as_raw_fd();
+        }
         let ts = libc::timespec {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_nsec: timeout.subsec_nanos() as libc::c_long,
         };
-        // SAFETY: `pfd` and `ts` are valid for the call; no signal mask is changed.
-        match unsafe { libc::ppoll(&raw mut pfd, 1, &ts, std::ptr::null()) } {
+        // SAFETY: `pfds` holds at least `buses.len()` valid entries and `ts` is valid for the call; no signal mask is changed.
+        match unsafe {
+            libc::ppoll(
+                pfds.as_mut_ptr(),
+                buses.len() as libc::nfds_t,
+                &ts,
+                std::ptr::null(),
+            )
+        } {
             0 => return Ok(None),
             n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {
                 return Ok(None)
@@ -128,21 +171,13 @@ impl FrameBus for SocketBus {
             }
             _ => {}
         }
-        // SAFETY: all-zero is a valid `can_frame`.
-        let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
-        let size = size_of::<libc::can_frame>();
-        // SAFETY: the pointer and size describe `raw`.
-        let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut raw).cast(), size) };
-        match usize::try_from(n) {
-            Ok(n) if n == size => Ok(Some(Frame {
-                id: raw.can_id,
-                len: raw.can_dlc.min(8),
-                data: raw.data,
-            })),
-            _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Ok(None),
-            _ => Err(IoError {
-                kind: "CAN read failed",
-            }),
+        for (pfd, bus) in pfds.iter().zip(buses.iter()) {
+            if pfd.revents != 0 {
+                if let Some(frame) = bus.read_frame()? {
+                    return Ok(Some(frame));
+                }
+            }
         }
+        Ok(None)
     }
 }

@@ -68,6 +68,8 @@ The loop is unchanged: `CanSensor` implements `SensorInput` and `CanMotor` imple
 - **Real-time mode.** `--rt` (`rt.rs`) puts the loop thread on SCHED_FIFO (`--rt-prio`, default 80), locks memory with `mlockall`, pins it to `--rt-cpu`, pre-faults the stack and the stats buffers, and sleeps to absolute deadlines with `clock_nanosleep(TIMER_ABSTIME)` plus a short spin. Every step the OS denies logs one `rt_degraded` warning and the run continues; pinning is skipped without SCHED_FIFO because it measured worse. Bring-up and measured numbers: [RT.md](RT.md).
 - **Several axes on one bus.** `can/bus_load.rs` computes the worst-case load (frames per second times worst-case stuffed bits, `47 + 8·len + ⌊(33 + 8·len)/4⌋`: 95 bits for a torque command, 135 for an 8-byte frame) and refuses a config over the utilisation limit (default 70 %) with an error that says how many axes or what loop rate would fit; `ODrive::traffic` derives each axis's streams from the codec's own encoders. `can/scenarios.rs` builds `Rig<N>` and `RigConfig`, which runs the check before starting anything, and `control_loop_demo --can ... --odrive ... --bitrate BPS` applies it to a real run. The model is rate arithmetic plus exact bit counts, not an arbitration simulation.
 - **Fast fault detection.** Faults reach the host only through the drives' cyclic messages, whose intervals are set per axis (`axis.config.can.heartbeat_msg_rate_ms` and `encoder_msg_rate_ms`, defaults 100 ms and 10 ms; ODrive CAN protocol docs). The heartbeat already carries `Axis_Error`, so the cyclic Get_Error message (0x003) is the same word in an equally long frame and is not used. `Detection` states the periods and how many silent periods count as loss, and gives the worst-case latency of each fault class for a given loop rate: axis error `heartbeat + T`, lost estimates `tolerance × estimate period + 2T`, lost heartbeat `tolerance × heartbeat period + 2T`, with `T` the loop period. `Detection::FAST` (5 ms estimates, 6 ms heartbeats, 2.5 periods) puts all three under 20 ms at 500 Hz. The faster frames are part of `ODrive::traffic`, so the budget check counts them. `--detect default|fast` (with `--est-ms`, `--hb-ms`, `--misses`) selects it in the demo; the drives must be configured to the same intervals (ODRIVE.md section 9b).
+- **Several buses.** `can/shard.rs` splits the axes over up to K buses in even contiguous blocks (axes 0.. on bus 0, the next block on bus 1, ...) and checks every bus against the same budget; if the fullest bus does not fit, the config is refused up front with the busiest bus's load and the number of buses that would carry it (24 axes with fast detection at 500 Hz: 7 axes per bus is the limit, so 2 and 3 buses are refused and 4 are needed). `FrameBus::recv_many` lets one `CanSensor` wait on all buses: the in-memory hub uses one condvar and returns frames in the order they were sent across buses (so one bus's backlog cannot hide another's feedback), `SocketBus` does one `ppoll` over up to 8 sockets and serves the lowest-numbered ready bus first (a flooded bus 0 can delay feedback on bus 1, which ends in a safe feedback-lost e-stop). `CanMotor::sharded` sends each joint's command and Estop on its own bus; an e-stop sends every joint's frame, so it reaches every axis on every bus, and the arrival spread between buses is measured. `SimOdrive::spawn_sharded` runs one drive thread per bus. Demo: `--buses K` with the `fleet-*` modes, `--policy bus` isolates only the faulted bus, `fleet-plan` prints the assignment and per-bus load. Not done: the real-socket path has not met a real interface (the two-bus vcan test is ignored without root), and axes are assumed identical, with the same speed on every bus.
+- **CAN FD.** The ODrive CAN protocol docs (v0.6.12) say CAN FD works with CANSimple on ODrive Pro, S1 and Micro from firmware 0.6.10 (0.6.12 or newer recommended: 0.6.10 and 0.6.11 could go bus-off with FD frames present), off by default (`can.config.tx_brs = True` sends every message as FD with bit-rate switching, `can.config.data_baud_rate` is marked experimental and must be an integer divisor of 10 Mbit/s, 10 Mbit/s on Pro only, arbitration rate at most 1 Mbit/s). The CANSimple payloads are the same and fit 8 bytes. Because they fit, `bus_load.rs` adds the FD frame-length arithmetic (`BusBudget::fd`: 11-bit id, BRS; arbitration phase about 34 bits at the nominal rate including worst-case stuffing, data phase 32 + 8·len bits plus dynamic stuffing at the data rate, from ISO 11898-1:2015 field sizes via the Linux kernel's frame-length helper) so a plan can be checked, for example 24 axes on 2 FD buses at 1 / 5 Mbit/s. It is planning arithmetic only: `SocketBus`, the in-memory buses and the simulated drive are classic CAN, so no FD measurement exists, and with a faster data phase the arbitration phase (34 bits at 1 Mbit/s) dominates, so FD saves less than the data rate suggests.
 - **Fault isolation.** `FaultPolicy::AllAxes` (default) makes any drive fault or lost heartbeat fail the read, so the loop e-stops every axis. `FaultPolicy::AxisGroups` (a group id per joint, for instance one per leg, per arm or per wheel pair) instead isolates only the faulted joint's group: the sensor stops waiting on those joints, the motor sends each of them one Estop and no more torque, and the other groups keep running. Clearing the drives' errors and `JointFaults::clear` brings the group back. Axis errors, lost heartbeats and lost encoder estimates are all contained per group this way; the policy applies to the sensor-side timeouts, not to a stall of the loop itself.
 - **Feedback timeout.** `CanSensor::read` waits at most its `timeout` (the demo uses a quarter period) for every joint to report. If one is silent it returns the previous sample unchanged, so the watchdog's sensor timeout trips `StaleSensor`; before any feedback it returns an error (`SensorError`). A drive fault flag is also a read error.
 - **E-stop.** `CanMotor::emergency_stop` sends one e-stop frame per joint; further calls do nothing, and `write` refuses until `rearm()`. Drives must latch the e-stop and treat repeats as no-ops.
@@ -123,7 +125,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-147 tests (plus 1 ignored vcan test), all passing locally and in CI:
+161 tests (plus 2 ignored vcan tests), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -134,10 +136,11 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
 | `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 17 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
 | `src/can/odrive.rs` | 16 | ODrive golden frames: Set_Axis_State and Set_Input_Vel bytes from the ODrive docs, Set_Input_Torque, Set_Input_Pos, Estop and Set_Controller_Mode from the documented field tables, the docs' candump heartbeats, error-bit heartbeats, non-finite estimates, ignored foreign frames, node-id validation, Clear_Errors and arm frames, and the drive-side decode and encode used by the simulator. |
-| `tests/no_alloc.rs` | 3 | A counting global allocator over whole ticks in steady state (wake-up, sense, control, safety, actuate, accounting): zero allocations on the simulated plant, through the ODrive codec and in-memory bus, with telemetry attached, and for 12 axes through fault detection and per-group isolation of a dying estimate feed. |
+| `tests/no_alloc.rs` | 5 | A counting global allocator over whole ticks in steady state (wake-up, sense, control, safety, actuate, accounting): zero allocations on the simulated plant, through the ODrive codec and in-memory bus, with telemetry attached, and for 12 axes through fault detection and per-group isolation of a dying estimate feed. |
 | `src/can/detection.rs` | 3 | The bound formulas, a slower loop stretching every bound, and the timeouts covering a tick of granularity at the rates used. |
-| `src/can/bus_load.rs` | 7 | Worst-case frame lengths against the standard formula, exact stuffed length between the unstuffed and worst-case bounds, runs of equal bits costing stuff bits, the meter's counts, a fitting config, a rejected one with its suggested axes and rate (which then do fit), and the inclusive limit. |
-| `tests/fleet.rs` | 12 | 12 axes at 500 Hz refused on 1 Mbit/s with the documented message, 6 axes refused on 500 kbit/s, measured load under the computed worst case and frame rates matching the rates, all-axes e-stop reaching every axis within 5 ms of each other, group isolation stopping only the faulted half with the loop still running, a contained fault not failing the read, one Estop per isolated axis with no torque, the bus cost of fast detection and the refusals it causes, no false trips on a healthy bus, every fault class (axis error, lost estimates, lost heartbeat) seen inside its bound and contained per policy, silent feedback contained per joint, and a stalled loop not blamed on the drives. |
+| `src/can/bus_load.rs` | 10 | Worst-case frame lengths against the standard formula, exact stuffed length between the unstuffed and worst-case bounds, runs of equal bits costing stuff bits, the meter's counts, a fitting config, a rejected one with its suggested axes and rate (which then do fit), and the inclusive limit. |
+| `src/can/shard.rs` | 5 | Even contiguous assignment, spare buses unused, one bus equal to the plain budget check, a refusal that names the buses it needs (24 axes on 2 buses), and the case where no bus count helps. |
+| `tests/fleet.rs` | 17 | 12 axes at 500 Hz refused on 1 Mbit/s with the documented message, 6 axes refused on 500 kbit/s, measured load under the computed worst case and frame rates matching the rates, all-axes e-stop reaching every axis within 5 ms of each other, group isolation stopping only the faulted half with the loop still running, a contained fault not failing the read, one Estop per isolated axis with no torque, the bus cost of fast detection and the refusals it causes, no false trips on a healthy bus, every fault class (axis error, lost estimates, lost heartbeat) seen inside its bound and contained per policy, silent feedback contained per joint, and a stalled loop not blamed on the drives. |
 | `tests/overrun_policy.rs` | 8 | The N-hold / M-e-stop policy on the watchdog (thresholds, recovery, disabled, latched) and in the loop with injected slow ticks, on the sim plant and against the simulated ODrive: held commands equal the last safe one, the alert and JSONL fields appear, the e-stop reaches the motor and the drive. |
 | `src/rt.rs` | 6 | Real-time mode: denied steps are reported and never fatal, pinning skipped without SCHED_FIFO, pinning restricts the CPU mask, the absolute sleep wakes at the deadline and not before, a past deadline returns at once, thread CPU time counts work but not sleep. |
 | `src/step.rs` | 2 | Rise, overshoot and settling metrics of a known trace, and no rise time for a response that never rises. |
@@ -261,6 +264,65 @@ Injection to the Estop frame reaching each drive, 30 injection phases per row, r
 | 12 | lost heartbeat | fault's half | 6 | 21.4 / 26.6 / 26.6 ms | 37.5 ms |
 
 In every row the loop e-stopped in 30 of 30 trials under all axes and in none under fault's half, and the Estop frames reached all stopped axes within 0.01 ms of each other. Compare the default rates (about 98 ms worst case for an axis error). With 12 axes on 1 Mbit/s the limit does not allow all three classes under 20 ms: an axis error is seen within 16 ms, lost estimates were seen within 16.7 ms but are only bounded at 25 ms, and a lost heartbeat takes up to 30 ms. Thread CPU per tick with fast rates (meter off, 10 s): 2 axes ` 500 Hz p50 6.6 / p99 19.6 / max 107 µs, 6 axes ` 500 Hz 8.3 / 30.1 / 53.7 µs, 12 axes ` 160 Hz 9.7 / 18.1 / 91.5 µs; zero allocations per tick, including the ticks that detect and isolate a fault (tested at 12 axes).
+
+### Several buses (`--buses K`, `fleet-plan`, `fleet-load`, `fleet-estop --policy all|bus`)
+
+Fast detection (5 ms estimates, 6 ms heartbeats), 500 Hz, 1 Mbit/s buses at 70 %. 7 axes per bus is the limit, so 12 axes need 2 buses and 24 need 4; 24 axes on 2 buses is refused at config time:
+
+```text
+bus budget: 24 axes over 2 buses leave 12 on the busiest: 12 axes at 500 Hz need 1164 kbit/s worst case, 116.4 % of a 1000 kbit/s bus; the limit is 70 %. Use at most 7 axes per bus, or a loop rate of at most 93 Hz, or a faster bus; 4 buses of this speed would carry them
+```
+
+| Axes on buses | Per bus | Computed worst case per bus | Measured per bus |
+|---|---|---|---|
+| 12 on 2 | 6 | 582.0 kbit/s (58.2 %) | 510.3 / 508.0 kbit/s (51.0 / 50.8 %) |
+| 12 on 4 | 3 | 291.0 kbit/s (29.1 %) | 254.0 to 256.2 kbit/s (25.4 to 25.6 %) |
+| 24 on 4 | 6 | 582.0 kbit/s (58.2 %) | 507.7 to 510.3 kbit/s (50.8 to 51.0 %) |
+
+Coordinated e-stop, all-axes policy (any fault e-stops every axis on every bus), 30 injection phases per row, release build. Latency is injection to the Estop frame reaching each drive; "between buses" is the spread of the first Estop arrival per bus. The goal was all three classes under 20 ms max, and it was met in every row:
+
+| Axes / buses | Fault | Axes stopped | p50 / p99 / max | Computed bound | Between buses p50 / max |
+|---|---|---|---|---|---|
+| 6 / 1 (reference) | axis error | 6 | 3.6 / 7.3 / 7.3 ms | 8.0 ms | |
+| 6 / 1 | lost estimates | 6 | 9.6 / 13.6 / 13.6 ms | 16.5 ms | |
+| 6 / 1 | lost heartbeat | 6 | 14.0 / 16.1 / 16.1 ms | 19.0 ms | |
+| 12 / 2 | axis error | 12 | 3.8 / 8.2 / 8.2 ms | 8.0 ms | 0.00 / 3.13 ms |
+| 12 / 2 | lost estimates | 12 | 11.1 / 16.8 / 16.8 ms | 16.5 ms | 0.01 / 3.01 ms |
+| 12 / 2 | lost heartbeat | 12 | 13.9 / 19.4 / 19.4 ms | 19.0 ms | 0.00 / 0.03 ms |
+| 12 / 4 | axis error | 12 | 3.2 / 11.1 / 12.0 ms | 8.0 ms | 0.01 / 2.78 ms |
+| 12 / 4 | lost estimates | 12 | 11.6 / 15.6 / 15.6 ms | 16.5 ms | 0.01 / 0.85 ms |
+| 12 / 4 | lost heartbeat | 12 | 13.4 / 16.7 / 16.7 ms | 19.0 ms | 0.01 / 0.90 ms |
+| 24 / 4 | axis error | 24 | 4.0 / 9.7 / 11.9 ms | 8.0 ms | 0.03 / 2.45 ms |
+| 24 / 4 | lost estimates | 24 | 11.4 / 17.4 / 17.4 ms | 16.5 ms | 0.03 / 4.68 ms |
+| 24 / 4 | lost heartbeat | 24 | 13.2 / 15.5 / 16.7 ms | 19.0 ms | 0.02 / 1.57 ms |
+
+In all 30 trials of every row the loop e-stopped and every axis on every bus got its Estop (24 of 24, 12 of 12). The Estop skew across all axes is 0.01 to 0.05 ms at p50. The maxima above the computed bound (and the few-millisecond between-bus maxima) are host scheduling, not the protocol: the box was shared with other jobs (load average 3 to 6 on 8 vCPUs), the bound assumes the loop and the simulated drive threads run on time, and the simulated drives are ordinary threads. The 3 to 4 ms between-bus maxima are single trials where a drive thread woke late.
+
+Group isolation by bus (`--policy bus`: a fault stops only the axes of its own bus; the table is the faulted bus's axes only, and the last column counts trials in which axes of a healthy bus were also stopped):
+
+| Axes / buses | Fault | Faulted bus's axes stopped | p50 / p99 / max | Computed bound | Other buses also stopped |
+|---|---|---|---|---|---|
+| 12 / 2 | axis error | 6 | 3.8 / 28.3 / 28.3 ms | 8.0 ms | 0 of 30 |
+| 12 / 2 | lost estimates | 6 | 10.6 / 13.6 / 13.6 ms | 16.5 ms | 0 of 30 |
+| 12 / 2 | lost heartbeat | 6 | 13.6 / 16.0 / 16.0 ms | 19.0 ms | 0 of 30 |
+| 12 / 4 | axis error | 3 | 3.8 / 6.3 / 6.3 ms | 8.0 ms | 2 of 30 |
+| 12 / 4 | lost estimates | 3 | 11.2 / 13.8 / 13.8 ms | 16.5 ms | 3 of 30 (loop e-stop in 1) |
+| 12 / 4 | lost heartbeat | 3 | 13.6 / 16.0 / 16.0 ms | 19.0 ms | 2 of 30 |
+| 24 / 4 | axis error | 6 | 4.0 / 7.4 / 7.4 ms | 8.0 ms | 4 of 30 |
+| 24 / 4 | lost estimates | 6 | 11.5 / 18.8 / 18.8 ms | 16.5 ms | 6 of 30 (loop e-stop in 1) |
+| 24 / 4 | lost heartbeat | 6 | 13.0 / 16.4 / 16.4 ms | 19.0 ms | 1 of 30 |
+
+Limits, stated plainly: in this mode the faulted bus's worst case stays under 20 ms in 8 of 9 rows; the exception is one 28 ms outlier (12 axes on 2 buses, axis error), a late-woken drive thread. The "other buses also stopped" column is the system working as specified on a false alarm: with more drive threads than spare cores, a thread that is not scheduled for more than the detection window (12.5 ms for estimates, 15 ms for heartbeats) looks like a silent drive, and the policy then e-stops that bus's group (and in 2 trials the whole loop). Real drives are timed by hardware, but this is the cost of 5 to 6 ms signalling on a host that stalls: the tighter the detection, the less scheduler noise it tolerates. Healthy 4 s runs with fast detection tripped in 0 of 10 runs at 6 axes / 1 bus, 12 / 2 and 24 / 4 on a quiet box, and in 2 to 6 of 8 runs at 12 / 2 and 24 / 4 while a video-processing job was running on the same machine (6 / 1 tripped in 1 of 14 on the commit before this one, too).
+
+Thread CPU time per tick (release, meter off, 5 s): 6 axes / 1 bus p50 10.9 / p99 49.2 µs, 12 / 2 17.6 / 70.4 µs, 12 / 4 21.7 / 56.8 µs, 24 / 4 26 to 33 / 53 to 102 µs; the tick makes zero allocations at 24 axes over 4 buses, including the ticks that detect and isolate a lost estimate feed (tested). The cost grows with axes (more frames per tick), not with buses.
+
+CAN FD planning (computed only; 1 Mbit/s arbitration, 70 % limit, fast detection, 500 Hz; `fleet-plan --fd-data-bitrate`):
+
+| Axes / buses | Data rate | Per bus | Worst case per bus |
+|---|---|---|---|
+| 24 / 1 | 5 Mbit/s | 24 | 108.1 %: refused, at most 15 axes per bus |
+| 24 / 2 | 5 Mbit/s | 12 | 540.6 kbit/s (54.1 %) |
+| 24 / 2 | classic | 12 | 116.4 %: refused |
 
 ### Step response (`examples/step_response.rs`)
 

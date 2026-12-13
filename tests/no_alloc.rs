@@ -227,3 +227,46 @@ fn a_twelve_axis_tick_through_fault_detection_and_isolation_allocates_nothing() 
         "12 axes through fault detection and isolation",
     );
 }
+
+/// 24 axes sharded over four buses at 500 Hz with fast detection, one group per bus, and one bus's estimate feed dying mid-run, so the multi-bus read and the per-bus isolation are inside what is measured.
+#[test]
+fn a_twenty_four_axis_tick_over_four_buses_allocates_nothing() {
+    let rig = Rig::<24>::build(RigConfig {
+        buses: 4,
+        detection: Detection::FAST,
+        policy: FaultPolicy::AxisGroups(std::array::from_fn(|i| (i / 6) as u8)),
+        ..Default::default()
+    })
+    .expect("6 axes per bus fit 1 Mbit/s");
+    let (cfg, mut controller) = (config(500.0, 1500), rig.controller());
+    let Rig {
+        node,
+        sensor,
+        mut motor,
+        faults,
+        ..
+    } = rig;
+    let mut sensor = Probe::new(sensor, 1500);
+    let report = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            node.mute_estimates(0, true);
+        });
+        run_loop(
+            &cfg,
+            &mut sensor,
+            &mut motor,
+            &mut controller,
+            &mut lenient(),
+            &mut |_| [1.0; 24],
+            &StopFlag::new(),
+        )
+        .0
+    });
+    assert_eq!(faults.mask(), 0b11_1111, "bus 0's group was isolated");
+    assert!(
+        report.estop_reason.is_none(),
+        "the other buses kept running"
+    );
+    assert_silent(&sensor, 1500, "24 axes over 4 buses");
+}

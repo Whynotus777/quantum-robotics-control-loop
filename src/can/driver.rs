@@ -39,7 +39,7 @@ impl JointFaults {
 /// waits at most `timeout` and returns the previous sample unchanged (same sequence, old timestamp),
 /// which the loop's watchdog turns into a `StaleSensor` e-stop.
 pub struct CanSensor<B, C, const N: usize> {
-    bus: B,
+    buses: Vec<B>,
     codec: C,
     timeout: Duration,
     position: [f64; N],
@@ -64,9 +64,14 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     };
 
     pub fn new(bus: B, codec: C, timeout: Duration) -> Self {
+        Self::sharded(vec![bus], codec, timeout)
+    }
+
+    /// Feedback from several buses at once: a read waits on all of `buses` and takes the first frame from any.
+    pub fn sharded(buses: Vec<B>, codec: C, timeout: Duration) -> Self {
         const { assert!(N > 0 && N <= MAX_JOINTS) };
         Self {
-            bus,
+            buses,
             codec,
             timeout,
             position: [0.0; N],
@@ -146,7 +151,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             } else {
                 deadline.saturating_duration_since(Instant::now())
             };
-            let Some(frame) = self.bus.recv(wait)? else {
+            let Some(frame) = B::recv_many(&mut self.buses, wait)? else {
                 break;
             };
             match self.codec.decode(&frame) {
@@ -203,7 +208,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
 /// Torque commands to CAN, one frame per joint. After `emergency_stop` succeeds, `write` refuses
 /// until `rearm`.
 pub struct CanMotor<B, C, const N: usize> {
-    bus: B,
+    buses: Vec<B>,
+    /// The bus of every joint.
+    bus_of: [u8; N],
     codec: C,
     estopped: bool,
     faults: JointFaults,
@@ -213,9 +220,19 @@ pub struct CanMotor<B, C, const N: usize> {
 
 impl<B: FrameBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
     pub fn new(bus: B, codec: C) -> Self {
+        Self::sharded(vec![bus], [0; N], codec)
+    }
+
+    /// Commands and e-stops on several buses: joint `j` is sent on `buses[bus_of[j]]`.
+    pub fn sharded(buses: Vec<B>, bus_of: [u8; N], codec: C) -> Self {
         const { assert!(N > 0 && N <= MAX_JOINTS) };
+        assert!(
+            bus_of.iter().all(|&b| usize::from(b) < buses.len()),
+            "every joint needs a bus"
+        );
         Self {
-            bus,
+            buses,
+            bus_of,
             codec,
             estopped: false,
             faults: JointFaults::default(),
@@ -246,12 +263,13 @@ impl<B: FrameBus, C: JointCodec, const N: usize> MotorOutput<N> for CanMotor<B, 
             let bit = 1 << joint;
             if faulted & bit != 0 {
                 if self.stopped & bit == 0 {
-                    self.bus.send(&self.codec.encode_estop(joint))?;
+                    self.buses[usize::from(self.bus_of[joint])]
+                        .send(&self.codec.encode_estop(joint))?;
                     self.stopped |= bit;
                 }
                 continue;
             }
-            self.bus.send(
+            self.buses[usize::from(self.bus_of[joint])].send(
                 &self
                     .codec
                     .encode_command(joint, &JointCommand::torque(torque_nm)),
@@ -268,7 +286,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> MotorOutput<N> for CanMotor<B, 
         }
         let mut result = Ok(());
         for joint in 0..N {
-            if let Err(e) = self.bus.send(&self.codec.encode_estop(joint)) {
+            if let Err(e) =
+                self.buses[usize::from(self.bus_of[joint])].send(&self.codec.encode_estop(joint))
+            {
                 result = Err(e);
             }
         }

@@ -8,10 +8,18 @@ use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::can::{CanMotor, CanSensor, FrameBus, JointFeedback};
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
-fn bus(filters: &[RxFilter]) -> SocketBus {
-    let ifname = std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into());
+fn bus_on(var: &str, default: &str, filters: &[RxFilter]) -> SocketBus {
+    let ifname = std::env::var(var).unwrap_or_else(|_| default.into());
     SocketBus::open(&ifname, filters)
         .unwrap_or_else(|e| panic!("open {ifname}: {e} (create it with scripts/run_vcan.sh)"))
+}
+
+fn bus(filters: &[RxFilter]) -> SocketBus {
+    bus_on("CAN_IF", "vcan0", filters)
+}
+
+fn second_bus(filters: &[RxFilter]) -> SocketBus {
+    bus_on("CAN_IF2", "vcan1", filters)
 }
 
 #[test]
@@ -66,4 +74,69 @@ fn commands_estop_and_feedback_cross_a_real_socket() {
         .filter(|f| matches!(GenericV1.decode_host(f), Some(DriveMsg::Estop(_))))
         .count();
     assert_eq!(estops, 2, "one frame per joint, sent once");
+}
+
+#[test]
+#[ignore = "needs two vcan interfaces: run scripts/run_vcan.sh"]
+fn one_loop_reads_and_commands_across_two_real_sockets() {
+    let feedback = [RxFilter {
+        id: 0x140,
+        mask: 0x7C0,
+    }];
+    let (mut drive0, mut drive1) = (bus(&[]), second_bus(&[]));
+    let mut sensor = CanSensor::<_, _, 2>::sharded(
+        vec![bus(&feedback), second_bus(&feedback)],
+        GenericV1,
+        Duration::from_millis(50),
+    );
+    let mut motor =
+        CanMotor::<_, _, 2>::sharded(vec![bus(&[]), second_bus(&[])], [0, 1], GenericV1);
+    let mut drive_rx = (
+        bus(&[RxFilter {
+            id: 0x100,
+            mask: 0x700,
+        }]),
+        second_bus(&[RxFilter {
+            id: 0x100,
+            mask: 0x700,
+        }]),
+    );
+
+    for (j, drive) in [&mut drive0, &mut drive1].into_iter().enumerate() {
+        let fb = JointFeedback {
+            position_rad: 0.25 * (j + 1) as f64,
+            ..Default::default()
+        };
+        drive.send(&GenericV1.encode_feedback(j, &fb)).unwrap();
+    }
+    assert_eq!(
+        sensor.read().unwrap().values,
+        [0.25, 0.5],
+        "one frame from each interface"
+    );
+
+    motor.write(&[1.5, -0.5]).unwrap();
+    let on0 = drive_rx
+        .0
+        .recv(Duration::from_millis(100))
+        .unwrap()
+        .expect("joint 0 on bus 0");
+    let on1 = drive_rx
+        .1
+        .recv(Duration::from_millis(100))
+        .unwrap()
+        .expect("joint 1 on bus 1");
+    assert!(matches!(
+        GenericV1.decode_host(&on0),
+        Some(DriveMsg::Command(0, _))
+    ));
+    assert!(matches!(
+        GenericV1.decode_host(&on1),
+        Some(DriveMsg::Command(1, _))
+    ));
+    assert!(drive_rx
+        .0
+        .recv(Duration::from_millis(20))
+        .unwrap()
+        .is_none());
 }

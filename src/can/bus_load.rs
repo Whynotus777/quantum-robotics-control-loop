@@ -1,8 +1,17 @@
-//! Classic-CAN bus-load arithmetic (worst-case and exact stuffed frame lengths, a utilisation budget checked when a rig is configured, and a meter for the frames actually sent), so a multi-axis config that cannot fit its bus is rejected with a clear error before anything runs.
+//! CAN bus-load arithmetic (worst-case and exact stuffed frame lengths for classic CAN and CAN FD, a utilisation budget checked when a rig is configured, and a meter for the frames actually sent), so a multi-axis config that cannot fit its bus is rejected with a clear error before anything runs.
 //!
-//! Frame length counts SOF to inter-frame space for an 11-bit id: `47 + 8 * len` bits unstuffed, plus up to
+//! Classic frame length counts SOF to inter-frame space for an 11-bit id: `47 + 8 * len` bits unstuffed, plus up to
 //! `floor((34 + 8 * len - 1) / 4)` stuff bits in the stuffed region (SOF to CRC), the standard worst case.
-//! The model is arithmetic on rates; it does not simulate arbitration or queueing delay.
+//!
+//! CAN FD frames with the bit-rate switch (ISO 11898-1 layout, as tabulated in the Linux kernel's `can/length.h`; ODrive
+//! Pro, S1 and Micro send them with `tx_brs`, payloads of at most 8 bytes) carry SOF to BRS (17 bits) and the tail from CRC
+//! delimiter to inter-frame space (13 bits) at the nominal bitrate, and ESI, DLC, data, the 4-bit stuff count, the 17-bit
+//! CRC and its 6 fixed stuff bits (`32 + 8 * len` bits) at the data bitrate: `62 + 8 * len` bits unstuffed. Dynamic stuff
+//! bits are bounded from above, 4 in the first part and `floor((5 + 8 * len) / 4)` in the second, which may exceed the
+//! standard's exact worst case by a bit or two; that only reserves a little more bus than needed.
+//!
+//! The model is arithmetic on rates; it does not simulate arbitration or queueing delay, and only the classic
+//! frame path is simulated and metered: FD is planning arithmetic.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -13,6 +22,12 @@ use super::Frame;
 pub const fn worst_case_bits(len: u8) -> u32 {
     let bits = 8 * len as u32;
     47 + bits + (34 + bits - 1) / 4
+}
+
+/// Worst-case bits of a CAN FD frame with bit-rate switch and 11-bit id, as (bits at the nominal bitrate, bits at the data bitrate); `len` is at most 8.
+pub const fn fd_worst_case_bits(len: u8) -> (u32, u32) {
+    let payload = 8 * len as u32;
+    (17 + 4 + 13, 32 + payload + (5 + payload) / 4)
 }
 
 /// Exact bits on the wire for `frame`: its real bit pattern with the CAN CRC-15 and the stuff bits it actually needs.
@@ -84,9 +99,20 @@ pub struct Stream {
 }
 
 impl Stream {
-    fn worst_bps(&self) -> f64 {
-        self.hz * f64::from(worst_case_bits(self.len))
+    /// Worst-case bits per second, as nominal-bitrate bit times (see `BusBudget::equivalent_bits`).
+    fn worst_bps(&self, budget: &BusBudget) -> f64 {
+        self.hz * budget.equivalent_bits(self.len)
     }
+}
+
+/// How frames travel on a bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Classic,
+    /// CAN FD frames with the bit-rate switch: the data phase runs at `data_bitrate_bps` (ODrive: an integer divisor of 10 Mbit/s).
+    Fd {
+        data_bitrate_bps: u32,
+    },
 }
 
 /// What each axis puts on the bus: one command stream at the loop rate, plus feedback and status streams.
@@ -99,8 +125,10 @@ pub struct AxisTraffic {
 /// A bus speed and the utilisation a configuration may use of it (the rest is headroom for retries, e-stop bursts and other nodes).
 #[derive(Debug, Clone, Copy)]
 pub struct BusBudget {
+    /// Nominal (arbitration) bitrate.
     pub bitrate_bps: u32,
     pub max_utilisation: f64,
+    pub framing: Framing,
 }
 
 impl BusBudget {
@@ -108,13 +136,34 @@ impl BusBudget {
         Self {
             bitrate_bps,
             max_utilisation,
+            framing: Framing::Classic,
+        }
+    }
+
+    /// A CAN FD bus: arbitration at `bitrate_bps`, data phase at `data_bitrate_bps`.
+    pub const fn fd(bitrate_bps: u32, data_bitrate_bps: u32, max_utilisation: f64) -> Self {
+        Self {
+            framing: Framing::Fd { data_bitrate_bps },
+            ..Self::new(bitrate_bps, max_utilisation)
+        }
+    }
+
+    /// Worst-case time of a frame with `len` data bytes, in bit times at the nominal bitrate.
+    pub fn equivalent_bits(&self, len: u8) -> f64 {
+        match self.framing {
+            Framing::Classic => f64::from(worst_case_bits(len)),
+            Framing::Fd { data_bitrate_bps } => {
+                let (nominal, data) = fd_worst_case_bits(len);
+                f64::from(nominal)
+                    + f64::from(data) * f64::from(self.bitrate_bps) / f64::from(data_bitrate_bps)
+            }
         }
     }
 
     /// Worst-case load of `axes` axes with `traffic`, or the reason it does not fit.
     pub fn check(&self, axes: usize, traffic: &AxisTraffic) -> Result<BusLoad, BusLoadError> {
-        let command_bps = traffic.command.worst_bps();
-        let background_bps: f64 = traffic.background.iter().map(Stream::worst_bps).sum();
+        let command_bps = traffic.command.worst_bps(self);
+        let background_bps: f64 = traffic.background.iter().map(|s| s.worst_bps(self)).sum();
         let usable = self.max_utilisation * f64::from(self.bitrate_bps);
         let worst_bps = axes as f64 * (command_bps + background_bps);
         let load = BusLoad {
@@ -131,7 +180,7 @@ impl BusBudget {
             command_hz: traffic.command.hz,
             max_axes: (usable / (command_bps + background_bps)).floor() as usize,
             max_command_hz: ((usable / axes as f64 - background_bps)
-                / f64::from(worst_case_bits(traffic.command.len)))
+                / self.equivalent_bits(traffic.command.len))
             .max(0.0),
         })
     }
@@ -161,12 +210,16 @@ impl fmt::Display for BusLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} axes at {:.0} Hz need {:.0} kbit/s worst case, {:.1} % of a {} kbit/s bus; the limit is {:.0} %. Use at most {} axes per bus, or a loop rate of at most {:.0} Hz, or a faster bus",
+            "{} axes at {:.0} Hz need {:.0} kbit/s worst case, {:.1} % of a {} kbit/s bus{}; the limit is {:.0} %. Use at most {} axes per bus, or a loop rate of at most {:.0} Hz, or a faster bus",
             self.axes,
             self.command_hz,
             self.load.worst_bps / 1e3,
             self.load.utilisation * 100.0,
             self.budget.bitrate_bps / 1000,
+            match self.budget.framing {
+                Framing::Classic => String::new(),
+                Framing::Fd { data_bitrate_bps } => format!(" (CAN FD, {} kbit/s data phase)", data_bitrate_bps / 1000),
+            },
             self.budget.max_utilisation * 100.0,
             self.max_axes,
             self.max_command_hz
@@ -193,6 +246,54 @@ mod tests {
     #[test]
     fn worst_case_lengths_match_the_standard_formula() {
         assert_eq!([0, 4, 8].map(worst_case_bits), [55, 95, 135]);
+    }
+
+    #[test]
+    fn fd_lengths_follow_the_iso_field_table() {
+        // 62 bits of fixed fields plus the payload, before dynamic stuffing (the kernel's CRC21 figure of 67 is 62 + 4 + 1).
+        for len in 0..=8u8 {
+            let (nominal, data) = fd_worst_case_bits(len);
+            let stuffing = 4 + (5 + 8 * u32::from(len)) / 4;
+            assert_eq!(nominal + data, 62 + 8 * u32::from(len) + stuffing);
+        }
+        assert_eq!(fd_worst_case_bits(8), (34, 113));
+    }
+
+    #[test]
+    fn fd_frames_take_less_bus_time_than_classic_but_more_than_the_data_phase_alone() {
+        let (classic, fd) = (
+            BusBudget::new(1_000_000, 0.7),
+            BusBudget::fd(1_000_000, 5_000_000, 0.7),
+        );
+        for len in [0, 4, 8] {
+            assert!(
+                fd.equivalent_bits(len) < classic.equivalent_bits(len),
+                "len {len}"
+            );
+            assert!(fd.equivalent_bits(len) > 34.0);
+        }
+        // Same data rate as nominal: only the longer header and the fixed stuff bits differ from classic.
+        let flat = BusBudget::fd(1_000_000, 1_000_000, 0.7);
+        assert!(flat.equivalent_bits(8) > classic.equivalent_bits(8));
+    }
+
+    #[test]
+    fn fd_carries_axes_a_classic_bus_refuses() {
+        let (classic, fd) = (
+            BusBudget::new(1_000_000, 0.7),
+            BusBudget::fd(1_000_000, 5_000_000, 0.7),
+        );
+        let traffic = odrive_like(500.0);
+        assert!(classic.check(12, &traffic).is_err());
+        let load = fd
+            .check(12, &traffic)
+            .expect("12 axes fit with a 5 Mbit/s data phase");
+        assert!(load.utilisation < 0.5, "{}", load.utilisation);
+        let err = fd.check(40, &traffic).unwrap_err();
+        assert!(
+            err.to_string().contains("CAN FD, 5000 kbit/s data phase"),
+            "{err}"
+        );
     }
 
     #[test]

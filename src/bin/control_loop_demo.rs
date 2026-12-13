@@ -17,17 +17,20 @@
 //! `--sim-odrive step|soak|heartbeat|axis-error` instead runs one end-to-end scenario through the ODrive codec against
 //! a simulated drive on an in-memory bus (`soak` takes `--sim-seconds S` and `--k COMPRESSION`, default 3600 and 6).
 //!
-//! Multi-axis on one bus: `--sim-odrive fleet-load|fleet-cpu|fleet-estop --axes N` (1, 2, 3, 4, 6, 8 or 12) with `--bitrate BPS`
+//! Multi-axis: `--sim-odrive fleet-load|fleet-cpu|fleet-estop|fleet-plan --axes N` (1, 2, 3, 4, 6, 8, 12 or 24) with `--buses K` (default 1)
+//! CAN buses the axes are split over automatically, `--bitrate BPS`
 //! (default 1000000), `--max-util F` (0.7) and `--loop-hz HZ` (500). The config is refused with an explanation if its worst-case
 //! bus load is over the limit. `fleet-load` also measures the load, `fleet-cpu` leaves the meter off to time the tick, and
 //! `fleet-estop` injects an axis fault `--trials T` times (default 20) under `--policy all|halves` (every axis, or only the
-//! fault's half of the axes). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
+//! fault's half of the axes, or the fault's bus with `bus`). `fleet-plan` only prints the axis-to-bus assignment and each bus's computed load, and with
+//! `--fd-data-bitrate BPS` computes it for CAN FD frames (planning arithmetic: the simulator and SocketCAN driver are classic CAN). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
 
 use std::time::Duration;
 
 use quantum_control_core::can::bus_load::BusBudget;
 use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
+use quantum_control_core::can::shard::{assign, Assignment};
 use quantum_control_core::can::ODrive;
 use quantum_control_core::rt::{self, RtConfig};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
@@ -183,7 +186,7 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
             );
             publish("soak", &run.report, k);
         }
-        "fleet-load" | "fleet-cpu" | "fleet-estop" => {
+        "fleet-load" | "fleet-cpu" | "fleet-estop" | "fleet-plan" => {
             let axes = arg(args, "--axes").map_or(2, |v| v.parse().expect("--axes"));
             match axes {
                 1 => fleet::<1>(mode, args),
@@ -193,8 +196,9 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
                 6 => fleet::<6>(mode, args),
                 8 => fleet::<8>(mode, args),
                 12 => fleet::<12>(mode, args),
+                24 => fleet::<24>(mode, args),
                 n => {
-                    eprintln!("--axes {n}: supported counts are 1, 2, 3, 4, 6, 8, 12");
+                    eprintln!("--axes {n}: supported counts are 1, 2, 3, 4, 6, 8, 12, 24");
                     std::process::exit(2);
                 }
             }
@@ -220,12 +224,19 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
     }
 }
 
-/// The bus budget from `--bitrate` and `--max-util`.
-fn bus_budget(args: &[String]) -> BusBudget {
-    BusBudget::new(
-        arg(args, "--bitrate").map_or(1_000_000, |v| v.parse().expect("--bitrate")),
-        arg(args, "--max-util").map_or(MAX_BUS_UTILISATION, |v| v.parse().expect("--max-util")),
-    )
+/// The bus budget from `--bitrate` and `--max-util`; with `plan`, `--fd-data-bitrate` makes it CAN FD (only planning is FD-aware).
+fn bus_budget(args: &[String], plan: bool) -> BusBudget {
+    let bitrate = arg(args, "--bitrate").map_or(1_000_000, |v| v.parse().expect("--bitrate"));
+    let max_util =
+        arg(args, "--max-util").map_or(MAX_BUS_UTILISATION, |v| v.parse().expect("--max-util"));
+    match arg(args, "--fd-data-bitrate") {
+        None => BusBudget::new(bitrate, max_util),
+        Some(v) if plan => BusBudget::fd(bitrate, v.parse().expect("--fd-data-bitrate"), max_util),
+        Some(_) => {
+            eprintln!("--fd-data-bitrate only plans (fleet-plan): the simulator and SocketCAN driver send classic CAN");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// Drive signal timing: `--detect default|fast` (10/100 ms or 5/6 ms estimate/heartbeat periods), then `--est-ms`, `--hb-ms` and `--misses` override.
@@ -248,6 +259,20 @@ fn detection(args: &[String]) -> Detection {
     d
 }
 
+/// The automatic axis-to-bus assignment for `N` axes (node ids 1..=N); a config no assignment fits exits with the reason.
+fn plan<const N: usize>(
+    budget: &BusBudget,
+    buses: usize,
+    hz: f64,
+    detection: &Detection,
+) -> Assignment<N> {
+    let codec = ODrive::new(std::array::from_fn::<_, N, _>(|i| i as u8 + 1)).expect("node ids");
+    assign::<N>(budget, buses, &codec.traffic(hz, detection)).unwrap_or_else(|e| {
+        eprintln!("bus budget: {e}");
+        std::process::exit(2)
+    })
+}
+
 /// One multi-axis scenario with `N` axes (see `can::fleet`); a config over its bus budget exits with the reason.
 fn fleet<const N: usize>(mode: &str, args: &[String]) {
     use quantum_control_core::can::driver::FaultPolicy;
@@ -255,25 +280,45 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
     use quantum_control_core::can::scenarios::{RigConfig, LOOP_HZ};
 
     let loop_hz = arg(args, "--loop-hz").map_or(LOOP_HZ, |v| v.parse().expect("--loop-hz"));
+    let buses = arg(args, "--buses").map_or(1, |v| v.parse().expect("--buses"));
     let (policy, label): (FaultPolicy<N>, &str) = match arg(args, "--policy").as_deref() {
         None | Some("all") => (FaultPolicy::AllAxes, "all axes"),
+        Some("bus") => (
+            FaultPolicy::AxisGroups(
+                plan::<N>(&bus_budget(args, false), buses, loop_hz, &detection(args)).bus_of,
+            ),
+            "fault's bus",
+        ),
         Some("halves") => (
             FaultPolicy::AxisGroups(std::array::from_fn(|i| u8::from(i >= N / 2))),
             "fault's half",
         ),
         Some(other) => {
-            eprintln!("--policy {other:?}: use all or halves");
+            eprintln!("--policy {other:?}: use all, halves or bus");
             std::process::exit(2);
         }
     };
     let cfg = RigConfig::<N> {
         policy,
         loop_hz,
-        budget: bus_budget(args),
+        budget: bus_budget(args, mode == "fleet-plan"),
+        buses,
         detection: detection(args),
         meter: mode == "fleet-load",
         ..Default::default()
     };
+    if mode == "fleet-plan" {
+        let a = plan::<N>(&cfg.budget, buses, loop_hz, &cfg.detection);
+        for (bus, (axes, load)) in a.loads.iter().enumerate() {
+            println!(
+                "bus {bus}: {axes:>2} axes, worst case {:6.1} kbit/s = {:5.1} % of {:.0} kbit/s",
+                load.worst_bps / 1e3,
+                load.utilisation * 100.0,
+                f64::from(cfg.budget.bitrate_bps) / 1e3
+            );
+        }
+        return;
+    }
     if mode == "fleet-estop" {
         let trials = arg(args, "--trials").map_or(20, |v| v.parse().expect("--trials"));
         let fault = match arg(args, "--fault").as_deref() {
@@ -324,11 +369,11 @@ fn check_bus(args: &[String], nodes: [u8; JOINTS], hz: f64) {
     }
     let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
     let detection = detection(args);
-    match bus_budget(args).check(JOINTS, &codec.traffic(hz, &detection)) {
+    match bus_budget(args, false).check(JOINTS, &codec.traffic(hz, &detection)) {
         Ok(load) => println!(
             "bus load      : {:.1} % worst case of the limit {:.0} %; {}",
             load.utilisation * 100.0,
-            bus_budget(args).max_utilisation * 100.0,
+            bus_budget(args, false).max_utilisation * 100.0,
             detection.bounds(hz)
         ),
         Err(e) => {

@@ -12,11 +12,12 @@ pub mod generic;
 pub mod mem;
 pub mod odrive;
 pub mod scenarios;
+pub mod shard;
 pub mod sim_odrive;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socket;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::traits::IoError;
 
@@ -26,6 +27,9 @@ pub use odrive::ODrive;
 
 /// Most joints one bus carries: the joint index is a 6-bit field in the frame id.
 pub const MAX_JOINTS: usize = 64;
+
+/// Longest sleep between polls of several buses by the default `recv_many`.
+const POLL_SLICE: Duration = Duration::from_micros(50);
 
 /// A classic CAN frame (11-bit id, up to 8 data bytes); `Copy` so sending never allocates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,6 +44,38 @@ pub trait FrameBus {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError>;
     /// Next frame, waiting at most `timeout` (zero = poll); `Ok(None)` on timeout.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError>;
+
+    /// Next frame from any of `buses` (the first bus with one waiting), within `timeout`. The default polls every
+    /// bus in turn with short sleeps; implementations that can wait on all of them at once should override it.
+    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError>
+    where
+        Self: Sized,
+    {
+        poll_many(buses, timeout)
+    }
+}
+
+/// The portable `recv_many`: poll each bus without waiting, then sleep a slice and repeat until `timeout`.
+pub fn poll_many<B: FrameBus>(
+    buses: &mut [B],
+    timeout: Duration,
+) -> Result<Option<Frame>, IoError> {
+    if let [bus] = buses {
+        return bus.recv(timeout);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        for bus in buses.iter_mut() {
+            if let Some(frame) = bus.recv(Duration::ZERO)? {
+                return Ok(Some(frame));
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(POLL_SLICE));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
