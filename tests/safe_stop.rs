@@ -16,7 +16,9 @@ use quantum_control_core::can::{
 };
 use quantum_control_core::clock::Clock;
 use quantum_control_core::events::spawn_logger;
-use quantum_control_core::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Tapped, Watch};
+use quantum_control_core::events_tap::{
+    tap_silent, ObservedMotor, ObservedSensor, Shared, Tapped, Watch,
+};
 use quantum_control_core::supervisor::Limits;
 use quantum_control_core::traits::{IoError, MotorOutput, Sample, SensorInput};
 
@@ -141,10 +143,19 @@ struct Rig {
     buffer: Buffer,
     logger: std::thread::JoinHandle<quantum_control_core::events::LogSummary>,
     velocity: Vec<[f64; 2]>,
+    modes: [ControlMode; 2],
 }
 
 /// Two CiA 402 velocity joints with the safe stop armed; 'tune' shapes the simulated drive (a jam, hard stops) and 'stops' are the limits the log knows.
 fn rig(tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>, stops: [(f64, f64); 2]) -> Rig {
+    rig_modes(tune, stops, [ControlMode::Velocity; 2])
+}
+
+fn rig_modes(
+    tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>,
+    stops: [(f64, f64); 2],
+    modes: [ControlMode; 2],
+) -> Rig {
     let sim = SimCia402::new([1, 2], [UNITS; 2]);
     let muted = Arc::new(AtomicBool::new(false));
     let drive = tune(SimDrive::new(Box::new(Mute {
@@ -158,15 +169,15 @@ fn rig(tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>, stops: [(f64, f64); 2]) ->
         configure(
             &mut setup,
             node,
-            ControlMode::Velocity,
+            modes[if node == 1 { 0 } else { 1 }],
             &UNITS,
             GUARD,
             20 * MS,
         )
         .unwrap();
     }
-    for joint in 0..2 {
-        for f in codec.arm(joint, ControlMode::Velocity) {
+    for (joint, mode) in modes.iter().enumerate() {
+        for f in codec.arm(joint, *mode) {
             setup.send(&f).unwrap();
         }
     }
@@ -186,15 +197,15 @@ fn rig(tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>, stops: [(f64, f64); 2]) ->
         },
         stops,
     );
-    let take: Take = tap;
+    let take: Take = |s, out| tap_silent(s, out, 15 * MS);
     let limits = Limits {
         decel_rad_s2: DECEL,
-        modes: [ControlMode::Velocity; 2],
+        modes,
         inertia_kg_m2: [0.02; 2],
         period_s: 1e-3,
     };
     let motor = CanMotor::new(world.endpoint(false), codec)
-        .with_modes([ControlMode::Velocity; 2])
+        .with_modes(modes)
         .with_faults(faults);
     Rig {
         tx: world.endpoint(false),
@@ -208,6 +219,7 @@ fn rig(tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>, stops: [(f64, f64); 2]) ->
         buffer,
         logger,
         velocity: Vec::new(),
+        modes,
     }
 }
 
@@ -215,7 +227,16 @@ impl Rig {
     fn run(&mut self, cycles: usize, mut at: impl FnMut(&mut Self, usize)) {
         for k in 0..cycles {
             at(self, k);
-            let _ = self.motor.write(&[1.0, 1.0]);
+            // A position-mode joint follows a setpoint moving at 1 rad/s; the others get 1 rad/s or 1 N m.
+            let position_target = 1.0 + k as f64 * 1e-3;
+            let command = std::array::from_fn(|j| {
+                if self.modes[j] == ControlMode::Position {
+                    position_target
+                } else {
+                    1.0
+                }
+            });
+            let _ = self.motor.write(&command);
             self.world
                 .sleep_until(self.world.now() + MS, Duration::ZERO);
             if let Ok(s) = self.sensor.read() {
@@ -357,6 +378,7 @@ fn tap_duo(d: &mut DuoSensor, out: &mut [Observation; 64]) -> Tapped {
     Tapped {
         observed: d.sa.take_observed(out),
         faults: d.sa.fault_mask() | (d.sb.fault_mask() << 1),
+        silent: d.sa.silent_mask(15 * MS),
     }
 }
 
@@ -470,12 +492,27 @@ fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints
     };
     // Both joints turn at 2 rad/s from 1 rad: stopping takes 0.5 s and 0.5 rad.
     let mut ramp = Ramp::start(&limits, &[0.0; 2], &[2.0, 2.0], &[1.0, 1.0]);
-    let (first, _) = ramp.step(&limits, &[0.0, 0.0], 0);
+    let (first, _) = ramp.step(&limits, &[2.0, 2.0], 0);
+    // Torque mode starts from the last command and moves toward the torque that decelerates at the limit; braking never exceeds J times the limit.
     assert!(
-        (first[1] - 0.02 * 4.0).abs() < 1e-12,
-        "torque is capped at J times the limit: {}",
+        first[1].abs() < 0.02 * 4.0,
+        "torque starts from the last command: {}",
         first[1]
     );
+    let mut ramp_brake = Ramp::start(&limits, &[0.0, 1.0], &[2.0, 2.0], &[1.0, 1.0]);
+    let mut peak: f64 = 0.0;
+    for k in 0..600 {
+        // Measured speed falls at twice the limit, so the controller asks for full braking.
+        let v = (2.0 - 0.008 * k as f64).max(0.0);
+        let (o, _) = ramp_brake.step(&limits, &[0.0, v], 0);
+        peak = peak.max(o[1].abs());
+        assert!(
+            o[1] >= -0.02 * 4.0 - 1e-12,
+            "braking capped at J times the limit: {}",
+            o[1]
+        );
+    }
+    assert!(peak > 0.0);
     let mut out = first;
     let mut at_rest = false;
     for _ in 0..600 {
@@ -483,8 +520,40 @@ fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints
     }
     assert!(at_rest);
     assert!(
-        (out[0] - 1.5).abs() < 0.01,
-        "position joint holds at its stopping point: {}",
+        (out[0] - 2.0 * 2.0 / (2.0 * 4.0 * 0.85)).abs() < 0.01,
+        "position joint holds at its stopping point from the last commanded position: {}",
         out[0]
     );
+}
+
+/// Runs joint 1 in 'mode' at a steady motion, trips joint 0 with an emergency at cycle 400, and returns the outcome.
+fn mode_run(mode: ControlMode) -> Outcome {
+    let mut r = rig_modes(|d| d, [FREE; 2], [ControlMode::Velocity, mode]);
+    r.run(6000, |r, k| {
+        if k == 400 {
+            r.sim.inject_fault(0);
+        }
+    });
+    r.finish()
+}
+
+fn check_mode(mode: ControlMode) {
+    let o = mode_run(mode);
+    let engage = o.engaged_by("emergency");
+    let from = o.velocity[engage - 1][1].abs();
+    assert!(
+        from > 0.3,
+        "{mode:?}: joint 1 was moving before the stop: {from}"
+    );
+    o.assert_stops(1, engage, from);
+}
+
+#[test]
+fn a_position_mode_joint_stops_within_its_decel_limit() {
+    check_mode(ControlMode::Position);
+}
+
+#[test]
+fn a_torque_mode_joint_stops_within_its_decel_limit() {
+    check_mode(ControlMode::Torque);
 }
