@@ -53,13 +53,14 @@ impl Detection {
         self.heartbeat_period.mul_f64(self.miss_tolerance)
     }
 
-    /// Worst-case detection latency of each fault class for a loop at `loop_hz`.
-    pub fn bounds(&self, loop_hz: f64) -> Bounds {
+    /// Worst-case detection latency of each fault class for a loop at `loop_hz` on a bus that adds up to `bus_delay`
+    /// ([`BusBudget::stop_delay`](super::bus_load::BusBudget::stop_delay)).
+    pub fn bounds(&self, loop_hz: f64, bus_delay: Duration) -> Bounds {
         let tick = Duration::from_secs_f64(loop_hz.recip());
         Bounds {
-            axis_error: self.heartbeat_period + tick,
-            estimates_lost: self.estimate_timeout() + 2 * tick,
-            heartbeat_lost: self.heartbeat_timeout() + 2 * tick,
+            axis_error: self.heartbeat_period + tick + bus_delay,
+            estimates_lost: self.estimate_timeout() + 2 * tick + bus_delay,
+            heartbeat_lost: self.heartbeat_timeout() + 2 * tick + bus_delay,
         }
     }
 }
@@ -91,19 +92,29 @@ mod tests {
 
     #[test]
     fn bounds_follow_the_stated_formulas() {
-        let b = Detection::FAST.bounds(500.0);
+        let b = Detection::FAST.bounds(500.0, Duration::ZERO);
         assert_eq!(b.axis_error, Duration::from_millis(8));
         assert_eq!(b.estimates_lost, Duration::from_micros(16_500));
         assert_eq!(b.heartbeat_lost, Duration::from_millis(19));
         assert_eq!(
-            Detection::ODRIVE_DEFAULT.bounds(500.0).axis_error,
+            Detection::ODRIVE_DEFAULT
+                .bounds(500.0, Duration::ZERO)
+                .axis_error,
             Duration::from_millis(102)
+        );
+        let bus = Duration::from_micros(300);
+        assert_eq!(
+            Detection::FAST.bounds(500.0, bus).axis_error,
+            Duration::from_micros(8_300)
         );
     }
 
     #[test]
     fn a_slow_loop_stretches_every_bound() {
-        let (fast, slow) = (Detection::FAST.bounds(500.0), Detection::FAST.bounds(125.0));
+        let (fast, slow) = (
+            Detection::FAST.bounds(500.0, Duration::ZERO),
+            Detection::FAST.bounds(125.0, Duration::ZERO),
+        );
         assert!(slow.axis_error > fast.axis_error && slow.estimates_lost > fast.estimates_lost);
     }
 

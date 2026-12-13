@@ -389,7 +389,10 @@ fn check_bus(args: &[String], nodes: [u8; JOINTS], hz: f64) {
             "bus load      : {:.1} % worst case of the limit {:.0} %; {}",
             load.utilisation * 100.0,
             bus_budget(args, false).max_utilisation * 100.0,
-            detection.bounds(hz)
+            detection.bounds(
+                hz,
+                bus_budget(args, false).stop_delay(JOINTS, &codec.traffic(hz, &detection))
+            )
         ),
         Err(e) => {
             eprintln!("bus budget: {e}");

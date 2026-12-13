@@ -125,7 +125,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-168 tests (plus 2 ignored vcan tests, and 4 over real descriptors with `--features socketcan`), all passing locally and in CI:
+171 tests (plus 2 ignored vcan tests, and 5 over real descriptors with `--features socketcan`), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -146,8 +146,8 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `src/step.rs` | 2 | Rise, overshoot and settling metrics of a known trace, and no rise time for a response that never rises. |
 | `tests/can_bus.rs` | 10 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint, and an ODrive axis error in a heartbeat tripping the same e-stop. |
 | `tests/sim_odrive.rs` | 8 | The simulated drive (idle until armed, axis error and Clear_Errors, latched Estop, rates and drops), then the loop through the ODrive codec: step response against the direct-sim path, a compressed soak with jitter and lost frames, heartbeat-loss e-stop with latency, axis-error e-stop with latency. |
-| `tests/socket_multibus.rs` | 4 | The multi-bus SocketCAN path over socketpair file descriptors (needs @--features socketcan@): a read takes the frame of whichever bus has one and times out when none does, a sharded sensor and motor use each joint's own bus, a flooded bus 0 delays bus 1's frame by one frame instead of its backlog, and a deep backlog on one bus does not keep a read from a complete sample. |
-| `tests/deterministic.rs` | 5 | The simulated-time gate: every fault class under 20 ms at 12 / 2, 12 / 4 and 24 / 4 under both policies with exactly the policy's axes stopped, healthy runs never tripping and never above the computed bus load, and a seed repeating its figures exactly. |
+| `tests/socket_multibus.rs` | 5 | The multi-bus SocketCAN path over socketpair file descriptors (needs @--features socketcan@): a read takes the frame of whichever bus has one and times out when none does, a sharded sensor and motor use each joint's own bus, a flooded bus 0 delays bus 1's frame by one frame instead of its backlog, a deep backlog on one bus does not keep a read from a complete sample, and a frame carries the instant it arrived. |
+| `tests/deterministic.rs` | 8 | The simulated-time gate: every fault class under 20 ms and inside its computed bound at 12 / 2, 12 / 4 and 24 / 4 under both policies with exactly the policy's axes stopped, healthy runs never tripping and never above the computed bus load, a seed repeating its figures exactly, a 50 and 80 ms start-up backlog isolating nothing, a second loop stall inside the grace window isolating nothing, and a dead drive behind a backlog isolated within its bound. |
 | `tests/can_vcan.rs` | 1 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
 | doctest | 1 | The quickstart in the crate docs. |
 
@@ -382,42 +382,42 @@ The goal held in 17 of 18 rows; one is exactly at the line (12 axes on 2 buses, 
 
 ### Deterministic simulated time (`--sim-time`, `tests/deterministic.rs`)
 
-Every wall-clock figure above moves with the load on the box. `--sim-time` (with `--seed S`) runs the same loop, `CanSensor`, `CanMotor`, codec, watchdog and detectors on virtual time, so a seed fixes every latency, skew and load figure. The loop takes its time from a `Clock` (`run_loop` is `run_loop_with` on the system clock, resolved at compile time: no simulation branch exists in the production path), and the sensor stamps frames with `FrameBus::now` (the system clock for SocketCAN and the in-memory bus). `SimWorld` supplies the other side: a virtual clock, ODrive axes stepped by events (the same `Axis` state machine as the threaded drives, each with a seeded phase of its periods), and a bus model that charges every frame its exact bit time from `bus_load` (stuff bits, CRC, inter-frame space at 1 Mbit/s) and arbitrates pending frames by id. Waiting for a release or a frame runs the world's events up to that moment; the loop's own work takes no virtual time.
+Every wall-clock figure above moves with the load on the box. `--sim-time` (with `--seed S`) runs the same loop, `CanSensor`, `CanMotor`, codec, watchdog and detectors on virtual time, so a seed fixes every latency, skew and load figure. The loop takes its time from a `Clock` (`run_loop` is `run_loop_with` on the system clock, resolved at compile time: no simulation branch exists in the production path), and every frame carries the instant it arrived (`FrameBus::recv_stamped`): the kernel's `SO_TIMESTAMPNS` stamp read from the `recvmsg` control data for SocketCAN, the send time for the in-memory bus, the bus model's delivery time here. The sensor judges silence by those arrival times, not by when it read the frame, and takes `FrameBus::now` for the rest. `SimWorld` supplies the other side: a virtual clock, ODrive axes stepped by events (the same `Axis` state machine as the threaded drives, each with a seeded phase of its periods), and a bus model that charges every frame its exact bit time from `bus_load` (stuff bits, CRC, inter-frame space at 1 Mbit/s) and arbitrates pending frames by id. Waiting for a release or a frame runs the world's events up to that moment; the loop's own work takes no virtual time.
 
-The gate (`cargo test --test deterministic`, in CI): every fault class under 20 ms at 12 axes on 2 and 4 buses and 24 axes on 4 buses, 500 Hz, fast detection, 30 injection phases, under all-axes and bus isolation, with the policy's axes (and only those) stopped; no false trip in 8 healthy 3 s runs at 24 / 4 (4 seeds, both policies), measured bus load never above the computed worst case; the same seed giving identical figures and another seed different ones. Release build, seed 1, 30 phases per row; "wall" is the last wall-clock table above (final code, ambient load 17), "worst of 8" the largest max over seeds 1 to 8. The table did not change when 8 busy loops ran alongside it (checked byte for byte).
+The gate (`cargo test --test deterministic`, in CI): every fault class under 20 ms at 12 axes on 2 and 4 buses and 24 axes on 4 buses, 500 Hz, fast detection, 30 injection phases, under all-axes and bus isolation, with the policy's axes (and only those) stopped; no false trip in 8 healthy 3 s runs at 24 / 4 (4 seeds, both policies), measured bus load never above the computed worst case; the same seed giving identical figures and another seed different ones. Release build, 30 phases per row; "worst of 8" is the largest max over seeds 1 to 8, "before" the same two figures with silence judged at read time and a bound that left bus time out (the wall-clock tables above keep that bound). The gate also asserts every max is within its row's bound. The table did not change when 8 busy loops ran alongside it (checked byte for byte).
 
-| Axes / buses | Policy | Fault | Simulated p50 / p99 / max | Worst of 8 seeds | Wall p50 / p99 / max | Bound |
+| Axes / buses | Policy | Fault | Simulated p50 / p99 / max, seed 1 | Worst of 8 seeds | Before: seed 1 max / worst of 8 | Bound |
 |---|---|---|---|---|---|---|
-| 12 / 2 | all axes | axis error | 3.6 / 6.6 / 7.0 ms | 7.4 | 3.7 / 7.9 / 7.9 | 8.0 |
-| 12 / 2 | all axes | lost estimates | 13.7 / 16.6 / 16.7 | 16.7 | 11.6 / 15.9 / 15.9 | 16.5 |
-| 12 / 2 | all axes | lost heartbeat | 14.1 / 17.0 / 17.1 | 18.1 | 13.1 / 18.2 / 18.2 | 19.0 |
-| 12 / 2 | bus | axis error | 4.0 / 7.0 / 7.1 | 8.0 | 3.8 / 8.0 / 8.0 | 8.0 |
-| 12 / 2 | bus | lost estimates | 13.7 / 16.6 / 16.7 | 16.7 | 11.0 / 15.9 / 15.9 | 16.5 |
-| 12 / 2 | bus | lost heartbeat | 14.1 / 17.0 / 17.1 | 17.9 | 13.7 / 20.0 / 20.0 | 19.0 |
-| 12 / 4 | all axes | axis error | 3.5 / 6.5 / 6.7 | 7.2 | 4.1 / 7.6 / 7.6 | 8.0 |
-| 12 / 4 | all axes | lost estimates | 12.1 / 14.5 / 14.6 | 15.8 | 9.9 / 15.1 / 15.1 | 16.5 |
-| 12 / 4 | all axes | lost heartbeat | 14.0 / 16.9 / 16.9 | 17.9 | 13.1 / 17.6 / 17.6 | 19.0 |
-| 12 / 4 | bus | axis error | 4.0 / 6.9 / 6.9 | 7.8 | 3.7 / 6.6 / 6.6 | 8.0 |
-| 12 / 4 | bus | lost estimates | 12.1 / 14.6 / 14.6 | 15.8 | 12.0 / 16.1 / 16.1 | 16.5 |
-| 12 / 4 | bus | lost heartbeat | 14.0 / 16.9 / 16.9 | 17.8 | 13.4 / 16.8 / 16.8 | 19.0 |
-| 24 / 4 | all axes | axis error | 3.8 / 6.9 / 7.0 | 7.9 | 3.9 / 8.1 / 8.1 | 8.0 |
-| 24 / 4 | all axes | lost estimates | 12.4 / 15.0 / 15.2 | 15.7 | 12.3 / 18.3 / 18.3 | 16.5 |
-| 24 / 4 | all axes | lost heartbeat | 14.3 / 17.2 / 17.5 | 18.3 | 13.7 / 19.0 / 19.0 | 19.0 |
-| 24 / 4 | bus | axis error | 4.3 / 7.2 / 7.3 | 8.3 | 2.5 / 11.0 / 11.0 | 8.0 |
-| 24 / 4 | bus | lost estimates | 12.3 / 15.0 / 15.1 | 15.4 | 11.1 / 13.6 / 13.6 | 16.5 |
-| 24 / 4 | bus | lost heartbeat | 14.3 / 17.2 / 17.3 | 18.1 | 12.2 / 17.8 / 17.8 | 19.0 |
+| 12 / 2 | all axes | axis error | 3.4 / 8.1 / 8.2 ms | 8.2 | 7.0 / 7.4 | 13.0 |
+| 12 / 2 | all axes | lost estimates | 10.5 / 13.2 / 13.3 ms | 14.7 | 16.7 / 16.7 | 21.5 |
+| 12 / 2 | all axes | lost heartbeat | 13.6 / 16.1 / 16.2 ms | 17.4 | 17.1 / 18.1 | 24.0 |
+| 12 / 2 | bus | axis error | 3.7 / 8.8 / 8.8 ms | 8.8 | 7.1 / 8.0 | 13.0 |
+| 12 / 2 | bus | lost estimates | 10.6 / 13.2 / 13.3 ms | 14.7 | 16.7 / 16.7 | 21.5 |
+| 12 / 2 | bus | lost heartbeat | 13.6 / 16.1 / 16.2 ms | 17.4 | 17.1 / 17.9 | 24.0 |
+| 12 / 4 | all axes | axis error | 3.3 / 8.0 / 8.1 ms | 8.1 | 6.7 / 7.2 | 10.6 |
+| 12 / 4 | all axes | lost estimates | 10.4 / 13.1 / 13.2 ms | 14.6 | 14.6 / 15.8 | 19.1 |
+| 12 / 4 | all axes | lost heartbeat | 13.5 / 16.0 / 16.0 ms | 17.0 | 16.9 / 17.9 | 21.6 |
+| 12 / 4 | bus | axis error | 3.5 / 8.6 / 8.6 ms | 8.6 | 6.9 / 7.8 | 10.6 |
+| 12 / 4 | bus | lost estimates | 10.3 / 13.2 / 13.2 ms | 14.6 | 14.6 / 15.8 | 19.1 |
+| 12 / 4 | bus | lost heartbeat | 13.5 / 16.0 / 16.0 ms | 16.9 | 16.9 / 17.8 | 21.6 |
+| 24 / 4 | all axes | axis error | 3.4 / 6.3 / 6.8 ms | 8.3 | 7.0 / 7.9 | 13.0 |
+| 24 / 4 | all axes | lost estimates | 10.5 / 13.2 / 13.4 ms | 14.8 | 15.2 / 15.7 | 21.5 |
+| 24 / 4 | all axes | lost heartbeat | 13.7 / 16.6 / 16.7 ms | 17.5 | 17.5 / 18.3 | 24.0 |
+| 24 / 4 | bus | axis error | 3.8 / 6.9 / 6.9 ms | 8.8 | 7.3 / 8.3 | 13.0 |
+| 24 / 4 | bus | lost estimates | 10.6 / 13.2 / 13.3 ms | 14.7 | 15.1 / 15.4 | 21.5 |
+| 24 / 4 | bus | lost heartbeat | 13.7 / 16.6 / 16.7 ms | 17.4 | 17.3 / 18.1 | 24.0 |
 
-Every row stopped the policy's axes in all 30 trials (all axes: the loop e-stopped 30 of 30; bus: 6, 3 or 6 axes of the faulted bus, the loop running, no axis of another bus stopped), and every seed's table is under 20 ms: the worst of 144 trial sets (18 rows, 8 seeds) is 18.3 ms. Healthy runs: 0 trips in 8 seeds of 5 s at 24 / 4, and the measured bus load is 507.8 to 510.3 kbit/s per bus (50.8 to 51.0 %) against 582.0 computed, the same as the wall-clock measurement.
+The bound now includes bus time: `BusBudget::stop_delay` charges the frame in flight plus every command and background frame all axes of the fullest bus could have pending, twice (once ahead of the last good frame, once ahead of the Estop frames), plus one empty frame per axis; that adds 5.0 ms at 6 axes per bus (12 / 2 and 24 / 4) and 2.6 ms at 3 (12 / 4). Every row stopped the policy's axes in all 30 trials (all axes: the loop e-stopped 30 of 30; bus: 6, 3 or 6 axes of the faulted bus, the loop running, no axis of another bus stopped), and every maximum is inside its bound with at least 2.0 ms to spare (axis error at 12 / 4); the worst of 144 trial sets (18 rows, 8 seeds) is 17.5 ms. Arrival stamping made lost estimates and lost heartbeat 0.8 to 3.4 ms faster at seed 1 (the read-time stamp lagged the arrival by up to a tick), and axis error 1.2 to 1.7 ms slower at 12 axes (6.7 to 7.1 ms became 8.1 to 8.8) and 0.2 to 0.4 ms faster at 24 (not isolated: the rig's timeline also moved when its listeners were created before warm-up). **The computed lost-heartbeat bound is 21.6 to 24.0 ms, above 20 ms**: it is a guarantee that holds with every frame queued behind every other, and the measured maxima stay under 17.6 ms; guaranteeing 20 ms on any of these shapes would take a smaller `miss_tolerance` or fewer axes per bus. Healthy runs: 0 trips in 8 seeds of 5 s at 24 / 4, and the measured bus load is 507.8 to 510.3 kbit/s per bus (50.8 to 51.0 %) against 582.0 computed, the same as the wall-clock measurement.
 
 Where the two disagree, and why:
 
 - **Tails and false trips.** Wall-clock maxima reach the bound (20.0 ms at 12 / 2, lost heartbeat, bus isolation) and 3 of 30 trials stopped a healthy bus at 24 / 4; simulated time has neither, because nothing on the host stalls. Those wall-clock tails are the host, not the protocol. The wall-clock fleet tests also failed once during this work (a false `SensorError` and a loop e-stop in a 3-trial run, at load average 6 to 10) and passed on rerun; the simulated gate cannot.
-- **Between-axis skew.** Simulated 0.10 to 0.60 ms against about 0.01 to 0.05 ms wall at p50: the model charges the Estop frames their time on the wire (a bus's 3 to 12 frames of about 50 us each, in id order), which the in-memory bus does not. That serialisation is also why simulated maxima exceed the computed bound by up to 0.3 ms (lost estimates 16.7 against 16.5 ms, axis error 8.3 against 8.0 ms): `Detection::bounds` leaves bus time out. All stay under 20 ms; the tightest is lost heartbeat at 18.3 ms.
+- **Between-axis skew.** Simulated 0.10 to 0.60 ms against about 0.01 to 0.05 ms wall at p50: the model charges the Estop frames their time on the wire (a bus's 3 to 12 frames of about 50 us each, in id order), which the in-memory bus does not. The bound now carries that bus time, so no simulated maximum exceeds it. All stay under 20 ms; the tightest is lost heartbeat at 17.5 ms.
 - **Between-bus skew.** 0.00 to 0.11 ms simulated (every bus is serialised alike); wall-clock maxima of 0.9 to 5.4 ms were drive threads waking late.
 - **Medians.** Simulated lost-estimate p50 is 12.1 to 13.7 ms against 9.9 to 12.3 ms wall. I have not isolated this. Both keep the same ends of the range; the simulated drives have independent phases (the threaded ones emit all axes in one burst), so their range is narrower and centred higher.
 - **Not modelled.** Host stalls, scheduler jitter, CAN error frames and retransmissions, drive firmware latency, and the loop's own compute time. These figures bound the protocol and the detectors on an ideal host, so the wall-clock tables remain the measure of a loaded one.
 
-A defect found by the first simulated run: after warm-up the sensor started with a backlog of about 50 ms of drive frames, drains at most 4 frames per axis per tick and stamps silence at read time, so three of the four buses (axes 0 to 17) were isolated as silent at the first cycle under bus isolation. The rig now builds its listeners after warm-up and primes the sensor, as a bring-up does. The same mechanism would hit a real host that backs up frames for longer than a detection window and then resumes (the loop-stall grace covers only a gap in the loop's own reads). Stamping frames with their arrival time (SocketCAN `SO_TIMESTAMP`) would remove it; that is not done here.
+A defect found by the first simulated run, now fixed: after warm-up the sensor started with a backlog of about 50 ms of drive frames, drained at most 4 frames per axis per tick and stamped silence at read time, so three of the four buses (axes 0 to 17) were isolated as silent at the first cycle under bus isolation (18 axes, mask 0x3FFFF). A host that backs up frames for longer than a detection window and then resumes would have done the same. Frames now carry their arrival time and silence is judged by it. Per bus the sensor keeps a horizon, the newest arrival read so far, advanced to now once the bus is drained and never more than 100 ms behind (so a bus that has gone quiet still trips, and a bus whose backlog is unread is not judged ahead of what was read). Frames that arrived before the sensor existed cannot report a fault. `a_backlog_of_drive_frames_at_start_does_not_isolate_healthy_buses` (50 and 80 ms) failed before the change and passes; `a_dead_drive_behind_a_start_up_backlog_is_isolated_within_budget` keeps a genuinely dead drive inside its bound; the sim rig no longer primes the sensor. Not verified here: the kernel's arrival stamp on a real CAN_RAW socket (no vcan on this box; the socketpair test only checks the stamp is plausible).
 
 ### Step response (`examples/step_response.rs`)
 

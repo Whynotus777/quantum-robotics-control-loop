@@ -5,6 +5,7 @@
 //! axis count leaves the extra buses unused.
 
 use std::fmt;
+use std::time::Duration;
 
 use super::bus_load::{AxisTraffic, BusBudget, BusLoad, BusLoadError};
 
@@ -14,6 +15,8 @@ pub struct Assignment<const N: usize> {
     pub bus_of: [u8; N],
     /// Axes carried and worst-case load, per bus.
     pub loads: Vec<(usize, BusLoad)>,
+    /// Worst-case bus time the fullest bus adds to fault detection (see [`BusBudget::stop_delay`]).
+    pub stop_delay: Duration,
 }
 
 impl<const N: usize> Assignment<N> {
@@ -84,7 +87,11 @@ pub fn assign<const N: usize>(
         loads.push((size, load));
         next += size;
     }
-    Ok(Assignment { bus_of, loads })
+    Ok(Assignment {
+        bus_of,
+        loads,
+        stop_delay: budget.stop_delay(busiest, traffic),
+    })
 }
 
 #[cfg(test)]

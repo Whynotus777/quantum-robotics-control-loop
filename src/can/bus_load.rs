@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 use super::Frame;
 
@@ -158,6 +159,21 @@ impl BusBudget {
                     + f64::from(data) * f64::from(self.bitrate_bps) / f64::from(data_bitrate_bps)
             }
         }
+    }
+
+    /// Worst-case bus time added to fault detection on a bus of `axes` axes: a frame in flight plus every frame all axes could
+    /// have pending at one instant (a command and one frame of each background stream per axis) delays the last good frame of a
+    /// silent drive, and delays the Estop frames again by the same, which then take their own time one after another.
+    pub fn stop_delay(&self, axes: usize, traffic: &AxisTraffic) -> Duration {
+        let per_axis = self.equivalent_bits(traffic.command.len)
+            + traffic
+                .background
+                .iter()
+                .map(|s| self.equivalent_bits(s.len))
+                .sum::<f64>();
+        let flush = self.equivalent_bits(8) + axes as f64 * per_axis;
+        let bits = 2.0 * flush + axes as f64 * self.equivalent_bits(0);
+        Duration::from_secs_f64(bits / f64::from(self.bitrate_bps))
     }
 
     /// Worst-case load of `axes` axes with `traffic`, or the reason it does not fit.

@@ -7,16 +7,16 @@
 
 use std::time::Duration;
 
+use super::detection::Bounds;
 use super::driver::{CanMotor, CanSensor, JointFaults};
 use super::fleet::{Fault, FleetRun, Isolation, Measured, Tally};
 use super::odrive::ODrive;
-use super::scenarios::{watchdog, RigConfig, DAMPING, INERTIA, KD, KP, SENSOR_TIMEOUT};
-use super::shard::{assign, Assignment, ShardError};
+use super::scenarios::{plan, watchdog, RigConfig, DAMPING, INERTIA, KD, KP, SENSOR_TIMEOUT};
+use super::shard::{Assignment, ShardError};
 use super::sim_odrive::SimOdriveConfig;
 use super::simtime::{SimBus, SimWorld};
 use super::ControlMode;
 use crate::clock::Clock;
-use crate::traits::SensorInput;
 use crate::{run_loop_with, LoopConfig, PdController, StopFlag, Watchdog};
 
 /// Virtual time the drives talk before the host starts judging them, as a bring-up waits for every axis to report.
@@ -32,6 +32,7 @@ pub struct SimRig<const N: usize> {
     pub motor: CanMotor<SimBus, ODrive<N>, N>,
     pub faults: JointFaults,
     pub assignment: Assignment<N>,
+    pub bounds: Bounds,
     loop_hz: f64,
 }
 
@@ -48,12 +49,7 @@ impl<const N: usize> SimRig<N> {
         seed: u64,
         backlog: Duration,
     ) -> Result<Self, ShardError> {
-        let codec = ODrive::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
-        let assignment = assign::<N>(
-            &cfg.budget,
-            cfg.buses,
-            &codec.traffic(cfg.loop_hz, &cfg.detection),
-        )?;
+        let (codec, assignment, bounds) = plan(&cfg)?;
         let used = assignment.buses();
         let world = SimWorld::new(
             used,
@@ -83,24 +79,18 @@ impl<const N: usize> SimRig<N> {
         world.run_until(start + backlog);
         let faults = JointFaults::default();
         let period = Duration::from_secs_f64(1.0 / cfg.loop_hz);
-        let mut sensor = CanSensor::sharded(listeners, codec, period / 4)
+        let sensor = CanSensor::sharded(listeners, codec, period / 4)
             .with_health_timeout(cfg.detection.heartbeat_timeout())
             .with_feedback_timeout(cfg.detection.estimate_timeout())
             .with_fault_policy(cfg.policy, faults.clone());
         let motor = CanMotor::sharded(hosts, assignment.bus_of, codec).with_faults(faults.clone());
-        // Like a real bring-up, hand the loop a sensor that already holds a complete sample.
-        while sensor.read().is_err() {
-            assert!(
-                world.now() < start + 2 * backlog,
-                "the drives never reported"
-            );
-        }
         Ok(Self {
             world,
             sensor,
             motor,
             faults,
             assignment,
+            bounds,
             loop_hz: cfg.loop_hz,
         })
     }
@@ -138,7 +128,8 @@ pub fn isolation<const N: usize>(
         .detection
         .heartbeat_period
         .max(cfg.detection.estimate_period);
-    let settle = 2 * fault.bound(&cfg.detection, cfg.loop_hz) + Duration::from_millis(50);
+    let (.., bounds) = plan(&cfg)?;
+    let settle = 2 * fault.bound(&bounds) + Duration::from_millis(50);
     for trial in 0..trials {
         let mut rig = SimRig::<N>::build(cfg, seed)?;
         let injected_at =
@@ -164,7 +155,7 @@ pub fn isolation<const N: usize>(
             report.estop_reason.is_some(),
         );
     }
-    Ok(tally.finish(&cfg, label, fault))
+    Ok(tally.finish(&cfg, label, fault, &bounds))
 }
 
 /// A fault-free run: the fleet figures plus how many axes any Estop frame or fault isolation touched.
@@ -226,6 +217,7 @@ pub fn run<const N: usize>(
                     + d.heartbeat_period.as_secs_f64().recip()),
             measured,
             report,
+            bounds: rig.bounds,
         },
     })
 }

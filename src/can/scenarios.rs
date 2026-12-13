@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::bus_load::{BusBudget, BusLoad, BusMeter};
-use super::detection::Detection;
+use super::detection::{Bounds, Detection};
 use super::driver::{CanMotor, CanSensor, FaultPolicy, JointFaults};
 use super::mem::{MemBus, MemHub};
 use super::odrive::{ODrive, ESTOP_REQUESTED};
@@ -86,6 +86,8 @@ pub struct Rig<const N: usize> {
     pub assignment: Assignment<N>,
     /// The computed worst-case load of the busiest bus.
     pub load: BusLoad,
+    /// Worst-case detection latency of each fault class on this bus, at the loop's rate.
+    pub bounds: Bounds,
     pub k: f64,
     loop_hz: f64,
 }
@@ -104,12 +106,7 @@ impl<const N: usize> Rig<N> {
     /// Checks the bus budget first, then starts the drives; the error says what would fit.
     pub fn build(cfg: RigConfig<N>) -> Result<Self, ShardError> {
         let k = cfg.k;
-        let codec = ODrive::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
-        let assignment = assign::<N>(
-            &cfg.budget,
-            cfg.buses,
-            &codec.traffic(cfg.loop_hz, &cfg.detection),
-        )?;
+        let (codec, assignment, bounds) = plan(&cfg)?;
         let used = assignment.buses();
         let node = SimOdriveConfig {
             estimate_period: cfg.detection.estimate_period,
@@ -161,6 +158,7 @@ impl<const N: usize> Rig<N> {
             faults,
             meters,
             load: assignment.loads[0].1,
+            bounds,
             assignment,
             k,
             loop_hz: cfg.loop_hz,
@@ -185,6 +183,20 @@ impl<const N: usize> Rig<N> {
     pub fn watchdog(&self) -> Watchdog<N> {
         watchdog(scaled(SENSOR_TIMEOUT, self.k))
     }
+}
+
+/// The codec for axes `1..=N`, their assignment to buses within `cfg.budget` and the detection bounds that gives, or why it does not fit.
+pub(crate) fn plan<const N: usize>(
+    cfg: &RigConfig<N>,
+) -> Result<(ODrive<N>, Assignment<N>, Bounds), ShardError> {
+    let codec = ODrive::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
+    let assignment = assign::<N>(
+        &cfg.budget,
+        cfg.buses,
+        &codec.traffic(cfg.loop_hz, &cfg.detection),
+    )?;
+    let bounds = cfg.detection.bounds(cfg.loop_hz, assignment.stop_delay);
+    Ok((codec, assignment, bounds))
 }
 
 fn scaled(timeout: Duration, k: f64) -> Duration {

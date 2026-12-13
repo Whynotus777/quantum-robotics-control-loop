@@ -11,10 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::bus_load::BusLoad;
-use super::detection::Detection;
+use super::detection::Bounds;
 use super::driver::FaultPolicy;
 use super::odrive::ESTOP_REQUESTED;
-use super::scenarios::{Rig, RigConfig};
+use super::scenarios::{plan, Rig, RigConfig};
 use super::shard::ShardError;
 use super::sim_odrive::SimOdrive;
 use super::simtime::Injection;
@@ -39,6 +39,8 @@ pub struct FleetRun<const N: usize> {
     /// What each bus really carried; empty unless metered.
     pub measured: Vec<Measured>,
     pub report: LoopReport,
+    /// Worst-case detection latency of each fault class, including the bus's share.
+    pub bounds: Bounds,
 }
 
 impl<const N: usize> FleetRun<N> {
@@ -99,6 +101,7 @@ pub fn run<const N: usize>(cfg: RigConfig<N>, sim_seconds: f64) -> Result<FleetR
                 + d.heartbeat_period.as_secs_f64().recip()),
         measured,
         report,
+        bounds: rig.bounds,
     })
 }
 
@@ -153,7 +156,7 @@ impl<const N: usize> fmt::Display for FleetRun<N> {
             f,
             "
 {}",
-            self.cfg.detection.bounds(self.cfg.loop_hz)
+            self.bounds
         )?;
         if let Some(reason) = self.report.estop_reason {
             write!(
@@ -195,8 +198,7 @@ impl Fault {
         }
     }
 
-    pub(crate) fn bound(self, detection: &Detection, loop_hz: f64) -> Duration {
-        let b = detection.bounds(loop_hz);
+    pub(crate) fn bound(self, b: &Bounds) -> Duration {
         match self {
             Self::AxisError => b.axis_error,
             Self::EstimatesLost => b.estimates_lost,
@@ -325,6 +327,7 @@ impl Tally {
         cfg: &RigConfig<N>,
         label: &'static str,
         fault: Fault,
+        bounds: &Bounds,
     ) -> Isolation {
         self.latencies.sort();
         self.skews.sort();
@@ -335,7 +338,7 @@ impl Tally {
             policy: label,
             fault,
             trials: self.trials,
-            bound: fault.bound(&cfg.detection, cfg.loop_hz),
+            bound: fault.bound(bounds),
             latencies: self.latencies,
             skews: self.skews,
             bus_skews: self.bus_skews,
@@ -360,7 +363,8 @@ pub fn isolation<const N: usize>(
         .heartbeat_period
         .max(cfg.detection.estimate_period);
     // Long enough for the fault to be seen and acted on, with room for a slow trial.
-    let settle = 2 * fault.bound(&cfg.detection, cfg.loop_hz) + Duration::from_millis(50);
+    let (.., bounds) = plan(&cfg)?;
+    let settle = 2 * fault.bound(&bounds) + Duration::from_millis(50);
     for trial in 0..trials {
         let mut rig = Rig::<N>::build(cfg)?;
         let (loop_cfg, mut controller, mut guard) =
@@ -405,7 +409,7 @@ pub fn isolation<const N: usize>(
             report.estop_reason.is_some(),
         );
     }
-    Ok(tally.finish(&cfg, label, fault))
+    Ok(tally.finish(&cfg, label, fault, &bounds))
 }
 
 /// The value at quantile `q` (0 to 1) of an ascending list, nearest rank.
