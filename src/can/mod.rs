@@ -18,6 +18,7 @@ pub mod odrive;
 pub mod queuing;
 pub mod scenarios;
 pub mod shard;
+pub mod sim_drive;
 pub mod sim_odrive;
 pub mod simrun;
 pub mod simtime;
@@ -168,6 +169,23 @@ pub struct JointCommand {
 }
 
 impl JointCommand {
+    /// The command that sends `value` as the setpoint of `mode`: N m, rad/s or rad.
+    pub fn setpoint(mode: ControlMode, value: f64) -> Self {
+        match mode {
+            ControlMode::Torque => Self::torque(value),
+            ControlMode::Velocity => Self {
+                velocity_rad_s: value,
+                mode,
+                ..Self::default()
+            },
+            ControlMode::Position => Self {
+                position_rad: value,
+                mode,
+                ..Self::default()
+            },
+        }
+    }
+
     pub fn torque(torque_nm: f64) -> Self {
         Self {
             torque_nm,

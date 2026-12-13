@@ -1,4 +1,8 @@
-//! The `Controller` trait plus a PD law: a statically dispatched seam, so a learned policy can replace PD without changing the loop or adding per-cycle overhead.
+//! The `Controller` trait plus a PD law and a per-joint mode wrapper: a statically dispatched seam, so a learned policy can replace PD without changing the loop or adding per-cycle overhead.
+
+use crate::can::ControlMode;
+use crate::safety::{Channel, SafetyConfig};
+use crate::traits::Sample;
 
 pub trait Controller<const N: usize> {
     /// Compute a command from the latest measurement and the target.
@@ -41,5 +45,78 @@ impl<const N: usize> Controller<N> for PdController<N> {
             out[i] = self.kp[i] * (target[i] - measured[i]) - self.kd[i] * velocity[i];
         }
         out
+    }
+}
+
+/// Runs each joint in its own control mode: torque joints take the inner controller's torque, speed and position joints pass the
+/// setpoint (rad/s or rad) through for the drive to track, so one loop drives a mix of modes.
+#[derive(Debug, Clone, Copy)]
+pub struct ModeController<const N: usize, C> {
+    inner: C,
+    modes: [ControlMode; N],
+}
+
+impl<const N: usize, C> ModeController<N, C> {
+    pub fn new(inner: C, modes: [ControlMode; N]) -> Self {
+        Self { inner, modes }
+    }
+
+    pub fn modes(&self) -> &[ControlMode; N] {
+        &self.modes
+    }
+
+    /// Default safety limits per channel in its mode's unit: the torque clamp of `safety`, a speed limit of 20 rad/s with 400 rad/s^2 of
+    /// acceleration, or a position range of 6.3 rad with a speed limit of 10 rad/s, per cycle at `hz`. Pass them to `Watchdog::set_channels`.
+    pub fn channels(&self, safety: &SafetyConfig, hz: f64) -> [Channel; N] {
+        self.modes.map(|mode| match mode {
+            ControlMode::Torque => Channel {
+                max: safety.max_command,
+                max_delta_per_cycle: safety.max_delta_per_cycle,
+            },
+            ControlMode::Velocity => Channel {
+                max: 20.0,
+                max_delta_per_cycle: 400.0 / hz,
+            },
+            ControlMode::Position => Channel {
+                max: 6.3,
+                max_delta_per_cycle: 10.0 / hz,
+            },
+        })
+    }
+
+    /// Where each channel starts: the measured speed or position of speed and position joints, zero torque otherwise. Pass it to
+    /// `Watchdog::seed` so the slew limit does not ramp the first setpoint from zero.
+    pub fn start(&self, sample: &Sample<N>) -> [f64; N] {
+        let mut out = [0.0; N];
+        for (i, mode) in self.modes.iter().enumerate() {
+            out[i] = match mode {
+                ControlMode::Torque => 0.0,
+                ControlMode::Velocity => sample.velocities[i],
+                ControlMode::Position => sample.values[i],
+            };
+        }
+        out
+    }
+}
+
+impl<const N: usize, C: Controller<N>> Controller<N> for ModeController<N, C> {
+    fn step(
+        &mut self,
+        measured: &[f64; N],
+        velocity: &[f64; N],
+        target: &[f64; N],
+        dt: f64,
+    ) -> [f64; N] {
+        let mut out = self.inner.step(measured, velocity, target, dt);
+        for (o, (mode, t)) in out.iter_mut().zip(self.modes.iter().zip(target)) {
+            if *mode != ControlMode::Torque {
+                *o = *t;
+            }
+        }
+        out
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 }

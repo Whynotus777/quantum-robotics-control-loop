@@ -59,7 +59,7 @@ pub mod step;
 pub mod telemetry;
 pub mod traits;
 
-pub use controller::{Controller, PdController};
+pub use controller::{Controller, ModeController, PdController};
 pub use loop_rt::{run_loop, run_loop_with, LoopConfig, LoopReport, SetpointSource, StopFlag};
 pub use safety::{SafetyAction, SafetyConfig, SafetyState, Watchdog};
 pub use sim::{SimMotor, SimSensor};

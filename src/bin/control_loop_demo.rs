@@ -2,11 +2,12 @@
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
 //!                          [--freeze-sensor-at 2.0] [--rt [--rt-prio 80] [--rt-cpu N]] [--jsonl PATH]
-//!                          [--can IFACE [--odrive N0,N1,N2 [--odrive-arm]] [--vendor generic|ak|rmd]] [--max-torque NM]
+//!                          [--can IFACE [--odrive N0,N1,N2 [--odrive-arm]] [--vendor generic|ak|rmd|ak-servo] [--modes torque,velocity,position]] [--max-torque NM]
 //!
 //! `--can` runs the loop over SocketCAN (build with `--features socketcan`): against `examples/can_sim_drive`, or
 //! with `--odrive` against three ODrive axes with those node ids (see ODRIVE.md). `--odrive-arm` first puts each
-//! axis in torque control and closed loop. `--max-torque` lowers the command clamp (default 5.0 N*m).
+//! axis in torque control and closed loop. `--modes m0,m1,m2` runs each joint in its own mode (torque, velocity or position, default torque); the
+//! setpoint is then a speed (rad/s) or a position (rad) that the drive tracks, within per-mode safety limits. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
 //! `--cpu-time` also records thread CPU time per cycle (valid on a loaded host). `--hold-after N` and `--max-overruns M` set the
 //! overrun policy: N consecutive overruns hold the last safe command, more than M e-stop (defaults 2 and 5).
@@ -35,12 +36,13 @@ use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
 use quantum_control_core::can::shard::{assign, Assignment};
 use quantum_control_core::can::sim_odrive::SimOdriveConfig;
+use quantum_control_core::can::ControlMode;
 use quantum_control_core::can::ODrive;
 use quantum_control_core::rt::{self, RtConfig};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::{
-    run_loop, telemetry, LoopConfig, LoopReport, PdController, SafetyConfig, SetpointSource,
-    StopFlag, Watchdog,
+    run_loop, telemetry, LoopConfig, LoopReport, ModeController, PdController, SafetyConfig,
+    SetpointSource, StopFlag, Watchdog,
 };
 
 const JOINTS: usize = 3;
@@ -48,7 +50,25 @@ const JOINTS: usize = 3;
 #[cfg(feature = "socketcan")]
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The loop's controller: PD for torque joints, the setpoint passed through for speed and position joints.
+type DemoController = ModeController<JOINTS, PdController<JOINTS>>;
+
 type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
+
+fn parse_modes(list: &str) -> [ControlMode; JOINTS] {
+    let modes: Vec<ControlMode> = list
+        .split(',')
+        .map(|m| match m.trim() {
+            "torque" => ControlMode::Torque,
+            "velocity" => ControlMode::Velocity,
+            "position" => ControlMode::Position,
+            other => panic!("--modes {other}: expected torque, velocity or position"),
+        })
+        .collect();
+    modes
+        .try_into()
+        .unwrap_or_else(|_| panic!("--modes needs {JOINTS} comma-separated modes"))
+}
 
 fn parse_nodes(list: &str) -> [u8; JOINTS] {
     let nodes: Vec<u8> = list
@@ -75,7 +95,7 @@ fn run_can(
     vendor: Option<&str>,
     odrive: Option<Odrive>,
     cfg: &LoopConfig,
-    controller: &mut PdController<JOINTS>,
+    controller: &mut DemoController,
     watchdog: &mut Watchdog<JOINTS>,
     setpoints: &mut impl SetpointSource<JOINTS>,
 ) -> Run {
@@ -87,7 +107,7 @@ fn run_can(
         Some("ak-servo") => {
             let codec = quantum_control_core::can::AkServo::new(
                 [1, 2, 3],
-                quantum_control_core::can::ak_servo::ServoScale::default(),
+                quantum_control_core::can::ak_servo::ServoScale::AK70_10,
             )
             .expect("AK ids");
             return run_over(
@@ -132,16 +152,17 @@ fn run_can(
     )
 }
 
-/// Sends each joint's arming frames (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
+/// Sends each joint's arming frames for its own mode (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
 #[cfg(feature = "socketcan")]
 fn arm_all<C: quantum_control_core::can::JointCodec>(
     bus: &mut quantum_control_core::can::socket::Commander,
     codec: &C,
+    modes: &[ControlMode; JOINTS],
 ) {
-    use quantum_control_core::can::{ControlMode, FrameBus};
+    use quantum_control_core::can::FrameBus;
 
-    for joint in 0..JOINTS {
-        for frame in codec.arm(joint, ControlMode::Torque) {
+    for (joint, &mode) in modes.iter().enumerate() {
+        for frame in codec.arm(joint, mode) {
             bus.send(&frame).expect("send arm frame");
         }
     }
@@ -156,12 +177,13 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     arm: bool,
     detection: Option<Detection>,
     cfg: &LoopConfig,
-    controller: &mut PdController<JOINTS>,
+    controller: &mut DemoController,
     watchdog: &mut Watchdog<JOINTS>,
     setpoints: &mut impl SetpointSource<JOINTS>,
 ) -> Run {
     use quantum_control_core::can::socket::{RxFilter, SocketBus};
     use quantum_control_core::can::{CanMotor, CanSensor};
+    use quantum_control_core::traits::SensorInput;
 
     let filters: Vec<RxFilter> = codec
         .feedback_filters()
@@ -180,13 +202,17 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     // The motor transmits through the sensor's own socket, so the sensor never hears the host's commands (AK commands share the reply id).
     let mut motor_bus = motor_bus;
     if arm {
-        arm_all(&mut motor_bus, &codec);
+        arm_all(&mut motor_bus, &codec, controller.modes());
     }
-    let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec);
+    let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec).with_modes(*controller.modes());
     // Startup: the drives may not have streamed yet, and a read waits only a quarter period, so wait (bounded) for the first feedback.
     if let Err(e) = sensor.wait_for_feedback(STARTUP_TIMEOUT) {
         eprintln!("CAN startup on {ifname}: {}", e.kind);
         std::process::exit(1);
+    }
+    // Slew-limit speed and position setpoints from where the joints are, not from zero.
+    if let Ok(s) = sensor.read() {
+        watchdog.seed(controller.start(&s));
     }
     run_loop(
         cfg,
@@ -205,7 +231,7 @@ fn run_can(
     _: Option<&str>,
     _: Option<Odrive>,
     _: &LoopConfig,
-    _: &mut PdController<JOINTS>,
+    _: &mut DemoController,
     _: &mut Watchdog<JOINTS>,
     _: &mut impl SetpointSource<JOINTS>,
 ) -> Run {
@@ -572,8 +598,14 @@ fn main() {
     if let Some(f) = freeze_at {
         sensor.freeze_after = Some(t0 + Duration::from_secs_f64(f));
     }
-    let mut controller = PdController::<JOINTS>::uniform(4.0, 0.4);
+    let modes = arg(&args, "--modes").map_or([ControlMode::Torque; JOINTS], |v| parse_modes(&v));
+    if can_if.is_none() && modes.iter().any(|&m| m != ControlMode::Torque) {
+        eprintln!("--modes needs --can: the simulated plant takes torque only");
+        std::process::exit(2);
+    }
+    let mut controller = ModeController::new(PdController::<JOINTS>::uniform(4.0, 0.4), modes);
     let mut watchdog = Watchdog::<JOINTS>::new(safety);
+    watchdog.set_channels(controller.channels(&safety, hz));
 
     // Step target: joints move to [1.0, -0.5, 0.25] rad after 0.2 s.
     let mut setpoints = |t: Duration| {

@@ -38,7 +38,7 @@ const DEG_PER_RAD: f64 = 180.0 / PI;
 pub const STATUS_HZ: f64 = 500.0;
 
 impl Detection {
-    /// The AK servo drive uploads one status frame, carrying the error code and the measurements, at `STATUS`; modelled as both of an ODrive's
+    /// The AK servo drive uploads one status frame, carrying the error code and the measurements, at `STATUS_HZ`; modelled as both of an ODrive's
     /// streams so the queuing and bound checks apply unchanged, with FAST_1KHZ tolerances.
     pub const AK_SERVO: Self = Self {
         estimate_period: Duration::from_millis(2),
@@ -47,23 +47,21 @@ impl Detection {
     };
 }
 
-/// Torque the simulated drive applies to follow `c` from its measured position and velocity: the command itself in torque mode,
-/// and a P or PD law in the drive's own velocity and position modes, within 5 N m.
-pub fn tracking_torque(c: &JointCommand, position_rad: f64, velocity_rad_s: f64) -> f64 {
-    match c.mode {
-        ControlMode::Torque => c.torque_nm,
-        ControlMode::Velocity => 0.5 * (c.velocity_rad_s - velocity_rad_s),
-        ControlMode::Position => 20.0 * (c.position_rad - position_rad) - 0.5 * velocity_rad_s,
-    }
-    .clamp(-5.0, 5.0)
-}
-
 /// Conversion between the servo protocol's electrical units and the joint's SI units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServoScale {
     pub pole_pairs: f64,
     pub gear_ratio: f64,
     pub nm_per_amp: f64,
+}
+
+impl ServoScale {
+    /// 21 pole pairs and 10:1 gearing, so a joint speed of 0.5 rad/s is about 1000 electrical rpm and clears the status frame's 10 rpm resolution. The torque constant stays at 1 N*m/A: set it before trusting torque.
+    pub const AK70_10: Self = Self {
+        pole_pairs: 21.0,
+        gear_ratio: 10.0,
+        nm_per_amp: 1.0,
+    };
 }
 
 impl Default for ServoScale {

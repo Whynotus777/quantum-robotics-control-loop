@@ -29,6 +29,13 @@ impl Default for SafetyConfig {
     }
 }
 
+/// Clamp and slew limit of one command channel, in the unit of that joint's control mode (N m, rad/s or rad).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Channel {
+    pub max: f64,
+    pub max_delta_per_cycle: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetyState {
     Running,
@@ -58,6 +65,7 @@ pub enum SafetyAction {
 #[derive(Debug, Clone)]
 pub struct Watchdog<const N: usize> {
     cfg: SafetyConfig,
+    channels: [Channel; N],
     state: SafetyState,
     reason: Option<EstopReason>,
     last_command: [f64; N],
@@ -74,6 +82,10 @@ impl<const N: usize> Watchdog<N> {
     pub fn new(cfg: SafetyConfig) -> Self {
         Self {
             cfg,
+            channels: [Channel {
+                max: cfg.max_command,
+                max_delta_per_cycle: cfg.max_delta_per_cycle,
+            }; N],
             state: SafetyState::Running,
             reason: None,
             last_command: [0.0; N],
@@ -83,6 +95,16 @@ impl<const N: usize> Watchdog<N> {
             held_cycles: 0,
             longest_overrun_streak: 0,
         }
+    }
+
+    /// Limits per channel instead of the config's one torque limit, for joints whose command is a speed or a position.
+    pub fn set_channels(&mut self, channels: [Channel; N]) {
+        self.channels = channels;
+    }
+
+    /// Starts the slew limit from `command` (the measured positions of position-mode joints), so the first setpoint does not ramp from zero.
+    pub fn seed(&mut self, command: [f64; N]) {
+        self.last_command = command;
     }
 
     pub fn state(&self) -> SafetyState {
@@ -160,9 +182,12 @@ impl<const N: usize> Watchdog<N> {
             return SafetyAction::Estop(EstopReason::NonFiniteCommand);
         }
         let mut clamped = false;
-        let lim = self.cfg.max_command;
-        let d = self.cfg.max_delta_per_cycle;
-        for (out, &prev) in command.iter_mut().zip(self.last_command.iter()) {
+        for ((out, &prev), ch) in command
+            .iter_mut()
+            .zip(self.last_command.iter())
+            .zip(&self.channels)
+        {
+            let (lim, d) = (ch.max, ch.max_delta_per_cycle);
             let mut v = *out;
             if v > lim {
                 v = lim;

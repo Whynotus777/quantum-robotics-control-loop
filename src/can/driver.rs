@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Arrival, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
+use super::{Arrival, ControlMode, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Frames absorbed per read per joint, so a flooding bus cannot stretch a cycle.
@@ -300,6 +300,8 @@ pub struct CanMotor<B, C, const N: usize> {
     /// The bus of every joint.
     bus_of: [u8; N],
     codec: C,
+    /// What each joint's value in `write` is: a torque, a speed or a position.
+    modes: [ControlMode; N],
     estopped: bool,
     faults: JointFaults,
     /// Isolated joints that already got their e-stop frame.
@@ -322,10 +324,17 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
             buses,
             bus_of,
             codec,
+            modes: [ControlMode::Torque; N],
             estopped: false,
             faults: JointFaults::default(),
             stopped: 0,
         }
+    }
+
+    /// Runs each joint in its own mode: the value `write` gets for joint `j` is a torque (N m), a speed (rad/s) or a position (rad) as `modes[j]` says, sent to a drive that tracks it itself.
+    pub fn with_modes(mut self, modes: [ControlMode; N]) -> Self {
+        self.modes = modes;
+        self
     }
 
     /// Stop the joints the sensor isolates in `faults` (one e-stop frame each, then no torque) while the rest keep their commands.
@@ -347,7 +356,7 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
             return Err(IoError { kind: "e-stopped" });
         }
         let faulted = self.faults.mask();
-        for (joint, &torque_nm) in command.iter().enumerate() {
+        for (joint, &value) in command.iter().enumerate() {
             let bit = 1 << joint;
             if faulted & bit != 0 {
                 if self.stopped & bit == 0 {
@@ -360,7 +369,7 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
             self.buses[usize::from(self.bus_of[joint])].send(
                 &self
                     .codec
-                    .encode_command(joint, &JointCommand::torque(torque_nm)),
+                    .encode_command(joint, &JointCommand::setpoint(self.modes[joint], value)),
             )?;
         }
         Ok(())

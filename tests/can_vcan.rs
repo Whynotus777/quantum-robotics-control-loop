@@ -1,6 +1,8 @@
 //! Ignored integration test of the SocketCAN driver against a Linux virtual CAN interface, run by scripts/run_vcan.sh because creating vcan0 needs root.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
+mod common;
+
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -290,4 +292,26 @@ fn the_commander_from_open_pair_is_echo_safe_on_an_ak_drive() {
         read.is_err(),
         "the sensor read the host's own command as feedback: {read:?}"
     );
+}
+
+/// Per-joint modes over a real socket: the loop's sensor and commander share one socket, and a position, a speed and a torque joint of an AK servo drive each track their target.
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn ak_servo_joints_track_position_speed_and_torque_over_vcan() {
+    use quantum_control_core::can::ak_servo::ServoScale;
+    use quantum_control_core::can::{AkServo, JointCodec};
+
+    let codec = AkServo::new([1, 2, 3], ServoScale::AK70_10).unwrap();
+    let filters: Vec<RxFilter> = codec
+        .feedback_filters()
+        .into_iter()
+        .map(|(id, mask)| RxFilter { id, mask })
+        .collect();
+    let (sensor_bus, commander) = pair(&filters);
+    let drive = bus(&[RxFilter {
+        id: 0x8000_0000,
+        mask: 0x8000_0000,
+    }]);
+    let t = common::track(sensor_bus, commander, drive, codec);
+    common::assert_tracked(&t, 0.05, 0.07);
 }
