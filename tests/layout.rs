@@ -299,3 +299,82 @@ fn periods_that_never_realign_within_the_limit_are_refused() {
         "{message}"
     );
 }
+
+#[test]
+fn calibration_and_homing_fields_reach_the_runtime_and_survive_a_rewrite() {
+    use quantum_control_core::homing::Method;
+    let text = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\n\
+joint 0 odrive id=1 mode=position bus=0 hz=500 offset=1.5 dir=-1 min=-1 max=2 home=index home_speed=0.3 home_timeout=5\n\
+joint 1 ak id=1 mode=torque bus=0 hz=500 home=stop home_torque=1 home_dir=-1\n\
+joint 2 rmd id=1 mode=velocity bus=0 hz=500 home=current\n";
+    let layout = Layout::parse(text).unwrap();
+    assert_eq!(
+        Layout::parse(&layout.to_text()).unwrap().joints,
+        layout.joints
+    );
+    let rt = layout
+        .runtime::<3>(&quantum_control_core::SafetyConfig::default())
+        .unwrap();
+    let c = rt.calibration[0];
+    assert_eq!(
+        (c.offset_rad, c.sign, c.min_rad, c.max_rad),
+        (1.5, -1.0, -1.0, 2.0)
+    );
+    assert!(rt.calibration[1].min_rad.is_infinite());
+    let h = rt.homing[0].unwrap();
+    assert_eq!(
+        (h.method, h.speed_rad_s, h.torque_nm, h.timeout.as_secs()),
+        (Method::Index, 0.3, 0.5, 5)
+    );
+    let stop = rt.homing[1].unwrap();
+    assert_eq!(
+        (stop.method, stop.direction, stop.torque_nm),
+        (Method::HardStop, -1.0, 1.0)
+    );
+    assert_eq!(rt.homing[2].unwrap().method, Method::Current);
+}
+
+#[test]
+fn bad_calibration_and_homing_fields_are_refused() {
+    let head = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\n";
+    let cases = [
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 dir=2",
+            "dir= must be 1 or -1",
+        ),
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 min=1 max=1",
+            "min= must be below max=",
+        ),
+        (
+            "rmd id=1 mode=torque bus=0 hz=500 home=index",
+            "only odrive joints have one",
+        ),
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 home_speed=1",
+            "need home=",
+        ),
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 home=stop home_torque=6",
+            "5 N m command clamp",
+        ),
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 home=stop home_speed=30",
+            "at most 20 rad/s",
+        ),
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 home=stop home_timeout=90",
+            "at most 60 s",
+        ),
+        (
+            "odrive id=1 mode=torque bus=0 hz=500 home=spin",
+            "expected current, index or stop",
+        ),
+    ];
+    for (joint, expect) in cases {
+        let message = Layout::parse(&format!("{head}joint 0 {joint}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(expect), "{expect:?} not in {message:?}");
+    }
+}

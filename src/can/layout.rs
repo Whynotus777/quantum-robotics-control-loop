@@ -14,6 +14,8 @@
 //! every `k`th cycle, in the cycle `slot` of `k` (spread over the cycles when not given). `kp` and `kd` are the host PD gains of a torque joint; `torque`, `speed` or
 //! `position` is the clamp of the joint's command channel, the one that matches its mode (N m, rad/s or rad); `model` names the CubeMars AK
 //! model of an `ak` or `ak-servo` joint (default AK70-10) and `pole_pairs` the servo drive's pole pairs where the model's are not known.
+//! Calibration (see [`crate::calibration`]): `offset` is the encoder reading at joint zero (rad), `dir` is `1` or `-1`, and `min` and `max` are soft position limits in joint
+//! radians. Homing (see [`crate::homing`]): `home=current|index|stop`, with `home_dir`, `home_speed` (rad/s), `home_torque` (N m, hard stop) and `home_timeout` (s).
 //!
 //! A version 1 file has no slots, gains or limits and every joint at `loop_hz`: it loads as the same layout in version 2 ([`Layout::source_version`]
 //! says it was migrated) and [`Layout::to_text`] writes it out as version 2.
@@ -31,7 +33,9 @@ use super::queuing::{QueuingError, Responses};
 use super::scenarios::MAX_BUS_UTILISATION;
 use super::schedule::{hyperperiod, spread, Schedule, MAX_HYPERPERIOD};
 use super::ControlMode;
+use crate::calibration::Calibration;
 use crate::controller::{ModeController, PdController, MAX_POSITION_RAD, MAX_SPEED_RAD_S};
+use crate::homing::{self, Method};
 use crate::safety::{Channel, SafetyConfig};
 
 /// The layout format this build writes, and reads together with every version down to [`OLDEST`].
@@ -107,6 +111,99 @@ pub struct Limits {
     pub position_rad: Option<f64>,
 }
 
+/// Calibration and homing fields of a joint, all optional in the file: encoder offset and direction sign, soft position limits (joint frame), and how the joint finds its zero.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Setup {
+    pub offset_rad: Option<f64>,
+    /// +1 or -1.
+    pub dir: Option<f64>,
+    pub min_rad: Option<f64>,
+    pub max_rad: Option<f64>,
+    pub home: Option<Method>,
+    /// +1 or -1, in the joint frame.
+    pub home_dir: Option<f64>,
+    pub home_speed_rad_s: Option<f64>,
+    pub home_torque_nm: Option<f64>,
+    pub home_timeout_s: Option<f64>,
+}
+
+impl Setup {
+    const HOME_SPEED: f64 = 0.2;
+    const HOME_TORQUE: f64 = 0.5;
+    const HOME_TIMEOUT_S: f64 = 10.0;
+
+    fn calibration(&self) -> Calibration {
+        Calibration {
+            offset_rad: self.offset_rad.unwrap_or(0.0),
+            sign: self.dir.unwrap_or(1.0),
+            min_rad: self.min_rad.unwrap_or(f64::NEG_INFINITY),
+            max_rad: self.max_rad.unwrap_or(f64::INFINITY),
+        }
+    }
+
+    fn homing(&self) -> Option<homing::Spec> {
+        Some(homing::Spec {
+            method: self.home?,
+            direction: self.home_dir.unwrap_or(1.0),
+            speed_rad_s: self.home_speed_rad_s.unwrap_or(Self::HOME_SPEED),
+            torque_nm: self.home_torque_nm.unwrap_or(Self::HOME_TORQUE),
+            timeout: Duration::from_secs_f64(self.home_timeout_s.unwrap_or(Self::HOME_TIMEOUT_S)),
+        })
+    }
+
+    fn check(&self, vendor: Vendor, safety: &SafetyConfig) -> Result<(), String> {
+        for (key, dir) in [("dir", self.dir), ("home_dir", self.home_dir)] {
+            if dir.is_some_and(|d| d.abs() != 1.0) {
+                return Err(format!("{key}= must be 1 or -1"));
+            }
+        }
+        if self
+            .min_rad
+            .zip(self.max_rad)
+            .is_some_and(|(lo, hi)| lo >= hi)
+        {
+            return Err("min= must be below max=".into());
+        }
+        let Some(method) = self.home else {
+            let given = [
+                self.home_dir,
+                self.home_speed_rad_s,
+                self.home_torque_nm,
+                self.home_timeout_s,
+            ];
+            return match given.iter().any(Option::is_some) {
+                true => Err("home_dir=, home_speed=, home_torque= and home_timeout= need home=current, index or stop".into()),
+                false => Ok(()),
+            };
+        };
+        if method == Method::Index && vendor != Vendor::Odrive {
+            return Err(
+                "home=index needs a drive with an index search: only odrive joints have one".into(),
+            );
+        }
+        let (speed, torque, timeout) = (
+            self.home_speed_rad_s.unwrap_or(Self::HOME_SPEED),
+            self.home_torque_nm.unwrap_or(Self::HOME_TORQUE),
+            self.home_timeout_s.unwrap_or(Self::HOME_TIMEOUT_S),
+        );
+        if !(0.0 < speed && speed <= MAX_SPEED_RAD_S) {
+            return Err(format!(
+                "home_speed= must be above 0 and at most {MAX_SPEED_RAD_S} rad/s"
+            ));
+        }
+        if !(0.0 < torque && torque <= safety.max_command) {
+            return Err(format!(
+                "home_torque= must be above 0 and at most the {} N m command clamp",
+                safety.max_command
+            ));
+        }
+        if !(0.0 < timeout && timeout <= 60.0) {
+            return Err("home_timeout= must be above 0 and at most 60 s".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Joint {
     pub vendor: Vendor,
@@ -123,6 +220,7 @@ pub struct Joint {
     pub kp: Option<f64>,
     pub kd: Option<f64>,
     pub limits: Limits,
+    pub setup: Setup,
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +447,7 @@ impl Joint {
                 "model= names a CubeMars AK model: only ak and ak-servo joints take it".into(),
             );
         }
+        self.setup.check(self.vendor, safety)?;
         if self.pole_pairs.is_some() && self.vendor != Vendor::AkServo {
             return Err("pole_pairs= only applies to an ak-servo joint".into());
         }
@@ -435,6 +534,10 @@ pub struct Runtime<const N: usize> {
     /// The model range of each `ak` joint and the scale of each `ak-servo` joint (the AK70-10's where a joint is another vendor).
     pub ak_ranges: [Range; N],
     pub servo_scales: [ServoScale; N],
+    /// Encoder offset, direction and soft limits of each joint, for [`crate::calibration::CalibratedSensor`] and [`crate::calibration::CalibratedMotor`].
+    pub calibration: [Calibration; N],
+    /// How each joint homes, if the file says.
+    pub homing: [Option<homing::Spec>; N],
 }
 
 impl Layout {
@@ -489,10 +592,21 @@ impl Layout {
                 ("torque", j.limits.torque_nm),
                 ("speed", j.limits.speed_rad_s),
                 ("position", j.limits.position_rad),
+                ("offset", j.setup.offset_rad),
+                ("dir", j.setup.dir),
+                ("min", j.setup.min_rad),
+                ("max", j.setup.max_rad),
+                ("home_dir", j.setup.home_dir),
+                ("home_speed", j.setup.home_speed_rad_s),
+                ("home_torque", j.setup.home_torque_nm),
+                ("home_timeout", j.setup.home_timeout_s),
             ] {
                 if let Some(v) = value {
                     let _ = write!(out, " {key}={v}");
                 }
+            }
+            if let Some(method) = j.setup.home {
+                let _ = write!(out, " home={}", method_name(method));
             }
             out.push('\n');
         }
@@ -851,8 +965,18 @@ impl Layout {
             channels,
             schedule,
             ak_ranges: joints.each_ref().map(Joint::range),
+            calibration: joints.each_ref().map(|j| j.setup.calibration()),
+            homing: joints.each_ref().map(|j| j.setup.homing()),
             servo_scales,
         })
+    }
+}
+
+fn method_name(method: Method) -> &'static str {
+    match method {
+        Method::Current => "current",
+        Method::Index => "index",
+        Method::HardStop => "stop",
     }
 }
 
@@ -880,6 +1004,7 @@ fn parse_joint(
         slot: 0,
         model: None,
         pole_pairs: None,
+        setup: Setup::default(),
         kp: None,
         kd: None,
         limits: Limits::default(),
@@ -931,7 +1056,7 @@ fn parse_joint(
                     return Err(syntax(line, "hz must be above zero"));
                 }
             }
-            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs"
+            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout"
                 if version < 2 =>
             {
                 return Err(syntax(line, format!("{key}= needs layout version 2")))
@@ -943,6 +1068,22 @@ fn parse_joint(
             "speed" => joint.limits.speed_rad_s = Some(float()?),
             "position" => joint.limits.position_rad = Some(float()?),
             "pole_pairs" => joint.pole_pairs = Some(float()?),
+            "offset" => joint.setup.offset_rad = Some(float()?),
+            "dir" => joint.setup.dir = Some(float()?),
+            "min" => joint.setup.min_rad = Some(float()?),
+            "max" => joint.setup.max_rad = Some(float()?),
+            "home_dir" => joint.setup.home_dir = Some(float()?),
+            "home_speed" => joint.setup.home_speed_rad_s = Some(float()?),
+            "home_torque" => joint.setup.home_torque_nm = Some(float()?),
+            "home_timeout" => joint.setup.home_timeout_s = Some(float()?),
+            "home" => {
+                joint.setup.home = Some(match v {
+                    "current" => Method::Current,
+                    "index" => Method::Index,
+                    "stop" => Method::HardStop,
+                    other => return Err(syntax(line, format!("home {other:?}: expected current, index or stop"))),
+                })
+            }
             "model" => {
                 joint.model = Some(Model::parse(v).ok_or_else(|| {
                     let known: Vec<&str> = Model::ALL.iter().map(|m| m.name()).collect();
@@ -952,7 +1093,7 @@ fn parse_joint(
             other => {
                 return Err(syntax(
                     line,
-                    format!("unknown joint field {other:?}: expected id, mode, bus, hz, slot, kp, kd, torque, speed, position, model or pole_pairs"),
+                    format!("unknown joint field {other:?}: expected id, mode, bus, hz, slot, kp, kd, torque, speed, position, model, pole_pairs, offset, dir, min, max, home, home_dir, home_speed, home_torque or home_timeout"),
                 ))
             }
         }

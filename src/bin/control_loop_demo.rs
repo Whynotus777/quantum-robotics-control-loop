@@ -218,7 +218,10 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     // The motor socket only transmits.
     let (sensor_bus, motor_bus) =
         SocketBus::open_pair(ifname, &filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
-    let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec, cfg.period() / 4);
+    // Bus load is counted as the bus carries each frame (exact stuffed length), at the bitrate the load is reported against.
+    let budgets = vec![BusBudget::new(cfg.bus_bps as u32, MAX_BUS_UTILISATION)];
+    let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec, cfg.period() / 4)
+        .with_budgets(budgets.clone());
     if let Some(d) = detection {
         sensor = sensor
             .with_health_timeout(d.heartbeat_timeout())
@@ -229,7 +232,9 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     if arm {
         arm_all(&mut motor_bus, &codec, controller.modes());
     }
-    let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec).with_modes(*controller.modes());
+    let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec)
+        .with_modes(*controller.modes())
+        .with_budgets(budgets);
     // Startup: the drives may not have streamed yet, and a read waits only a quarter period, so wait (bounded) for the first feedback.
     if let Err(e) = sensor.wait_for_feedback(STARTUP_TIMEOUT) {
         eprintln!("CAN startup on {ifname}: {}", e.kind);

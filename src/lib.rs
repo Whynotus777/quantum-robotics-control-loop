@@ -46,9 +46,11 @@
 //! Everything here is `std`-only apart from the optional tokio telemetry task.
 
 pub mod alerts;
+pub mod calibration;
 pub mod can;
 pub mod clock;
 pub mod controller;
+pub mod homing;
 pub mod loop_rt;
 pub mod report;
 pub mod rt;
