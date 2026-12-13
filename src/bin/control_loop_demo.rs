@@ -26,7 +26,7 @@
 //! `--sim-time` (with `--seed S`, default 1) runs `fleet-load` and `fleet-estop` on deterministic simulated time instead of the wall clock: the same loop, codec and detectors over
 //! a bus model with exact frame timing, so a seed fixes every figure whatever else the host is doing.
 //! `fleet-healthy --runs R` repeats a fault-free run and prints how many tripped a detector (the false-trip rate); `--fw-jitter` gives the simulated drives assumed firmware timing noise (1 ms jitter, 0.5 % of frames up to 3 ms late).
-//! `--fd-data-bitrate BPS` computes it for CAN FD frames (planning arithmetic: the simulator and SocketCAN driver are classic CAN). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
+//! `--fd-data-bitrate BPS` computes it for CAN FD frames (planning arithmetic, and with --sim-time a bus model charging FD frames their stuffed worst case; the wall-clock simulator and SocketCAN driver are classic CAN). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
 
 use std::time::Duration;
 
@@ -228,16 +228,18 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
     }
 }
 
-/// The bus budget from `--bitrate` and `--max-util`; with `plan`, `--fd-data-bitrate` makes it CAN FD (only planning is FD-aware).
+/// The bus budget from `--bitrate` and `--max-util`; with `plan` or `--sim-time`, `--fd-data-bitrate` makes it CAN FD.
 fn bus_budget(args: &[String], plan: bool) -> BusBudget {
     let bitrate = arg(args, "--bitrate").map_or(1_000_000, |v| v.parse().expect("--bitrate"));
     let max_util =
         arg(args, "--max-util").map_or(MAX_BUS_UTILISATION, |v| v.parse().expect("--max-util"));
     match arg(args, "--fd-data-bitrate") {
         None => BusBudget::new(bitrate, max_util),
-        Some(v) if plan => BusBudget::fd(bitrate, v.parse().expect("--fd-data-bitrate"), max_util),
+        Some(v) if plan || args.iter().any(|a| a == "--sim-time") => {
+            BusBudget::fd(bitrate, v.parse().expect("--fd-data-bitrate"), max_util)
+        }
         Some(_) => {
-            eprintln!("--fd-data-bitrate only plans (fleet-plan): the simulator and SocketCAN driver send classic CAN");
+            eprintln!("--fd-data-bitrate needs fleet-plan or --sim-time: the wall-clock simulator and SocketCAN driver send classic CAN");
             std::process::exit(2);
         }
     }

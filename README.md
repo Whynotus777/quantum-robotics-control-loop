@@ -532,6 +532,37 @@ Healthy wall-clock runs under 8 busy loops (`scripts/load_stress.sh`), 24 axes, 
 
 Read with care: the two rows of the same effective setting (500 Hz FAST, all cores busy) differ, 30 % and 13 %, so run-to-run spread on this shared box is that large; the only clear signal is 1 kHz with the longer tolerances unpinned, 0 of 30. The pinned rows are inconclusive: other jobs on the box can still land on cpus 6 and 7, and the pinned 1 kHz row tripped 3 times where the unpinned one did not. The runner section above covers SCHED_FIFO, `mlockall` and vcan; still untested: a `PREEMPT_RT` kernel with an isolated CPU (`isolcpus`, `nohz_full`), and any real CAN interface, which need the RT Linux/CAN machine.
 
+### Bus timing: wire time, arbitration and queuing (`can/queuing.rs`, `examples/bus_capacity.rs`)
+
+The bus model has three layers. **Wire time:** classic frames are charged their exact stuffed length (CRC-15 and the stuff bits that frame needs); CAN FD frames with bit-rate switch (1 Mbit/s arbitration, 5 Mbit/s data) are charged the stuffed worst case, since the exact CRC-17/21 and fixed stuff bits are not modelled (`BusBudget::wire_bits`; the simulated bus, `--sim-time` with `--fd-data-bitrate`, now times FD this way). **Arbitration:** the simulated bus already picks the lowest id among the frames pending each time the bus goes idle, and never preempts a frame on the wire. **Queuing:** `BusBudget::responses` is the worst-case response-time analysis for exactly that bus (Davis, Burns, Bril and Lukkien, 2007: critical instant, blocking by one lower-priority frame, several releases per busy period), and `Detection::check_queuing` rejects a config whose healthy frames can be later than the detector tolerates. A test releases every stream at once on an idle bus and holds the analysis to within one blocking frame above the simulation.
+
+Most axes per bus, each column adding a limit to the one before it (load is the existing 70 % rule; queuing deadlines mean no frame ever waits longer than its own period; the tolerance column is `check_queuing`; the last is the 20 ms bound with the bus time of `stop_delay`), and the worst response at the last axis count:
+
+| Loop | Bus | Detection | 70 % load | + queuing deadlines | + detector tolerance | + 20 ms bound | Worst command / estimates / heartbeat response at the last |
+|---|---|---|---|---|---|---|---|
+| 500 Hz | classic 1 Mbit/s | FAST | 7 | 5 | 5 | 5 | 1.82 / 1.73 / 1.82 ms at 5 axes |
+| 500 Hz | FD 1 / 5 Mbit/s | FAST | 15 | 12 | 12 | 12 | 1.94 / 1.89 / 1.94 ms at 12 axes |
+| 1000 Hz | classic 1 Mbit/s | FAST_1KHZ | 4 | 2 | 2 | 2 | 0.73 / 0.64 / 0.73 ms at 2 axes |
+| 1000 Hz | FD 1 / 5 Mbit/s | FAST_1KHZ | 10 | 6 | 6 | 6 | 0.97 / 0.92 / 0.97 ms at 6 axes |
+| 1000 Hz | classic 1 Mbit/s | FAST | 4 | 2 | 2 | 2 | 0.73 / 0.64 / 0.73 ms at 2 axes |
+| 1000 Hz | FD 1 / 5 Mbit/s | FAST | 10 | 6 | 6 | 6 | 0.97 / 0.92 / 0.97 ms at 6 axes |
+
+Worst command response in ms against the loop period (the lowest-priority axis's command, every stream released together):
+
+| Loop (period) | Bus | 2 axes | 3 axes | 4 axes | 5 axes | 6 axes | 8 axes | 10 axes | 12 axes |
+|---|---|---|---|---|---|---|---|---|---|
+| 500 Hz (2 ms) | classic | 0.73 | 1.09 | 1.46 | 1.82 | 2.67 | 3.58 | 9.77 | overload |
+| 500 Hz (2 ms) | FD 1 / 5 | 0.32 | 0.49 | 0.65 | 0.81 | 0.97 | 1.29 | 1.62 | 1.94 |
+| 1000 Hz (1 ms) | classic | 0.73 | 1.28 | 1.75 | 2.58 | 3.62 | overload | overload | overload |
+| 1000 Hz (1 ms) | FD 1 / 5 | 0.32 | 0.49 | 0.65 | 0.81 | 0.97 | 1.63 | 2.49 | 3.01 |
+
+What this says:
+
+- **Load, bound and tolerance are not what limits classic CAN at 1 kHz; the command deadline is.** The 70 % rule allows 4 axes per classic bus at 1 kHz (and 24 axes need 6 buses, which still holds on load and on the 20 ms bounds: 24 axes on 6 buses gave a simulated worst lost heartbeat of 15.2 ms against a bound of 19.8 ms). But if every axis's frames can arrive together, the lowest-priority axis's command waits 1.75 ms at 4 axes, longer than the 1 ms period, and only 2 axes per bus keep every frame inside its period. The same is true at 500 Hz classic: 7 axes pass 70 %, 6 pass the 19.8 ms bound, **5** keep every command inside 2 ms (6 axes: 2.67 ms).
+- **What a late command costs.** It is not unsafe and the detectors are not affected (the estimates and heartbeat lateness stays far inside the tolerance in every row, so the tolerance column equals the deadline column), but the last axes of a full bus run on a command one or more ticks old, and at 4 axes and 1 kHz that is up to 1.75 ticks. Choose by which you need: the load and bound columns say a bus is safe; the deadline column says it is also prompt.
+- **The 6-bus claim.** Holds for load and for guaranteed detection (24 axes need 6 classic buses at 1 kHz; 5 are refused with "6 buses would carry them", under test). With a one-tick command deadline it needs 12 classic buses, or 4 with CAN FD (6 axes per FD bus), and 3 FD buses carry them on load and bound alone (10 per bus). With FD 1 / 5 Mbit/s at 1 kHz, 24 axes on 3 buses gave a simulated worst lost heartbeat of 15.3 ms against a bound of 19.4 ms.
+- **Not modelled:** the host's own send order (the driver's TX queue is FIFO, not by id, unless the adapter's hardware orders it), drift between drives' clocks beyond the critical instant, error frames and retransmission, and the exact FD CRC and stuff bits. The analysis assumes ODrive-like ids with an axis's own streams ranked estimates, heartbeat, command rather than by command id.
+
 ### Step response (`examples/step_response.rs`)
 
 ```

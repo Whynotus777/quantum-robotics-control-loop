@@ -1,0 +1,113 @@
+//! Prints how many axes one CAN bus carries at 500 Hz and 1 kHz on classic CAN (1 Mbit/s) and CAN FD (1 Mbit/s arbitration, 5 Mbit/s data), for each limit separately (70 % load, queuing, detector tolerance, 20 ms bound), so the axes-per-bus claim is one computed table instead of hand arithmetic.
+
+use std::time::Duration;
+
+use quantum_control_core::can::bus_load::{AxisTraffic, BusBudget};
+use quantum_control_core::can::detection::Detection;
+use quantum_control_core::can::odrive::ODrive;
+use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
+
+const LIMIT: Duration = Duration::from_millis(20);
+const MOST: usize = 24;
+
+/// Whether `axes` axes of `traffic` meet each limit: (load, deadlines and queuing, detector tolerance, 20 ms bound).
+fn limits(
+    budget: &BusBudget,
+    loop_hz: f64,
+    detection: &Detection,
+    traffic: &AxisTraffic,
+    axes: usize,
+) -> [bool; 4] {
+    let load = budget.check(axes, traffic).is_ok();
+    let Ok(r) = budget.responses(axes, traffic) else {
+        return [load, false, false, false];
+    };
+    let deadlines = r.command.as_secs_f64() <= loop_hz.recip()
+        && r.background
+            .iter()
+            .zip(&traffic.background)
+            .all(|(r, s)| r.as_secs_f64() <= s.hz.recip());
+    let tolerated = detection.check_queuing(budget, axes, traffic).is_ok();
+    let bound = detection.bounds(loop_hz, budget.stop_delay(axes, traffic));
+    let bounded = bound.estimates_lost.max(bound.heartbeat_lost) < LIMIT;
+    [load, deadlines, tolerated, bounded]
+}
+
+/// Worst command response in ms at each axis count, so the deadline column can be read against the period.
+fn command_responses() {
+    let codec = ODrive::<1>::new([1]).expect("node id");
+    let counts = [2, 3, 4, 5, 6, 8, 10, 12];
+    println!();
+    println!(
+        "| Loop (period) | Bus | {} |",
+        counts.map(|n| format!("{n} axes")).join(" | ")
+    );
+    println!("|---|---|{}", "---|".repeat(counts.len()));
+    for (loop_hz, detection) in [(500.0, Detection::FAST), (1000.0, Detection::FAST_1KHZ)] {
+        let traffic = codec.traffic(loop_hz, &detection);
+        for (bus, budget) in [
+            ("classic", BusBudget::new(1_000_000, MAX_BUS_UTILISATION)),
+            (
+                "FD 1 / 5",
+                BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION),
+            ),
+        ] {
+            let cells = counts.map(|n| match budget.responses(n, &traffic) {
+                Ok(r) => format!("{:.2}", r.command.as_secs_f64() * 1e3),
+                Err(_) => "overload".into(),
+            });
+            println!(
+                "| {loop_hz} Hz ({:.0} ms) | {bus} | {} |",
+                1e3 / loop_hz,
+                cells.join(" | ")
+            );
+        }
+    }
+}
+
+fn main() {
+    let codec = ODrive::<1>::new([1]).expect("node id");
+    println!("| Loop | Bus | Detection | 70 % load | + queuing deadlines | + detector tolerance | + 20 ms bound | Worst command / estimates / heartbeat response at the last |");
+    println!("|---|---|---|---|---|---|---|---|");
+    for (loop_hz, detection, name) in [
+        (500.0, Detection::FAST, "FAST"),
+        (1000.0, Detection::FAST_1KHZ, "FAST_1KHZ"),
+        (1000.0, Detection::FAST, "FAST"),
+    ] {
+        let traffic = codec.traffic(loop_hz, &detection);
+        for (bus, budget) in [
+            (
+                "classic 1 Mbit/s",
+                BusBudget::new(1_000_000, MAX_BUS_UTILISATION),
+            ),
+            (
+                "FD 1 / 5 Mbit/s",
+                BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION),
+            ),
+        ] {
+            let fits: Vec<[bool; 4]> = (1..=MOST)
+                .map(|n| limits(&budget, loop_hz, &detection, &traffic, n))
+                .collect();
+            // Cumulative: the most axes meeting every limit up to and including column `c`.
+            let most = |c: usize| {
+                fits.iter()
+                    .take_while(|f| f[..=c].iter().all(|ok| *ok))
+                    .count()
+            };
+            let last = most(3).max(1);
+            let r = budget.responses(last, &traffic).expect("converges");
+            println!(
+                "| {} Hz | {bus} | {name} | {} | {} | {} | {} | {:.2} / {:.2} / {:.2} ms at {last} axes |",
+                loop_hz,
+                most(0),
+                most(1),
+                most(2),
+                most(3),
+                r.command.as_secs_f64() * 1e3,
+                r.background[0].as_secs_f64() * 1e3,
+                r.background[1].as_secs_f64() * 1e3,
+            );
+        }
+    }
+    command_responses();
+}

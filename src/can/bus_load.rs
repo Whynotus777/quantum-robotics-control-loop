@@ -10,8 +10,8 @@
 //! bits are bounded from above, 4 in the first part and `floor((5 + 8 * len) / 4)` in the second, which may exceed the
 //! standard's exact worst case by a bit or two; that only reserves a little more bus than needed.
 //!
-//! The model is arithmetic on rates; it does not simulate arbitration or queueing delay, and only the classic
-//! frame path is simulated and metered: FD is planning arithmetic.
+//! This module is arithmetic on rates; arbitration and queuing are in [`super::queuing`] (analysis) and
+//! [`super::simtime`] (simulation). Classic frames are timed exactly there; CAN FD frames by the stuffed worst case above.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -158,6 +158,14 @@ impl BusBudget {
                 f64::from(nominal)
                     + f64::from(data) * f64::from(self.bitrate_bps) / f64::from(data_bitrate_bps)
             }
+        }
+    }
+
+    /// Bits `frame` occupies on this bus, in nominal-rate bit times: its exact stuffed length on classic CAN, the stuffed worst case on CAN FD (whose exact CRC and stuff bits are not modelled).
+    pub fn wire_bits(&self, frame: &Frame) -> u64 {
+        match self.framing {
+            Framing::Classic => u64::from(exact_bits(frame)),
+            Framing::Fd { .. } => self.equivalent_bits(frame.len.min(8)).ceil() as u64,
         }
     }
 

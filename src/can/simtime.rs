@@ -1,4 +1,4 @@
-//! Deterministic simulated time for the CAN stack: a virtual clock, a bus model that charges every frame its exact bit time and arbitrates by id, and ODrive axes stepped by events, so a seed fixes every latency, skew and load figure while the loop, sensor, motor and codec run unchanged.
+//! Deterministic simulated time for the CAN stack: a virtual clock, a bus model that charges every frame its bit time (exact on classic CAN, the stuffed worst case on CAN FD) and arbitrates by id, and ODrive axes stepped by events, so a seed fixes every latency, skew and load figure while the loop, sensor, motor and codec run unchanged.
 //!
 //! Everything advances only inside the loop's own calls: waiting for a release or for a frame ([`SimBus::recv_many`])
 //! runs the world's events up to that moment in time order, and the loop's work takes no virtual time except that
@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use super::bus_load::exact_bits;
+use super::bus_load::BusBudget;
 use super::odrive::{decode_host, encode_estimates, encode_heartbeat};
 use super::sim_odrive::{uniform, Axis, Reaction, SimOdriveConfig, Tick};
 use super::{Arrival, Frame, FrameBus};
@@ -82,7 +82,7 @@ impl Drive {
 
 struct World {
     now: Instant,
-    bitrate_bps: u32,
+    budget: BusBudget,
     cfg: SimOdriveConfig,
     /// (inertia, damping) of every axis.
     plant: (f64, f64),
@@ -234,7 +234,7 @@ impl World {
 
     /// The bus wins arbitration for the lowest id among what is pending and occupies itself for that frame's exact bits.
     fn start(&mut self, bus: usize) {
-        let (now, bitrate) = (self.now, u64::from(self.bitrate_bps));
+        let (now, bitrate) = (self.now, u64::from(self.budget.bitrate_bps));
         let b = &mut self.buses[bus];
         b.start = None;
         let Some(winner) =
@@ -243,7 +243,7 @@ impl World {
             return;
         };
         let sent = b.pending.swap_remove(winner);
-        let bits = u64::from(exact_bits(&sent.frame));
+        let bits = self.budget.wire_bits(&sent.frame);
         b.frames += 1;
         b.bits += bits;
         b.inflight = Some((
@@ -279,7 +279,7 @@ impl SimWorld {
     /// seed. Each axis starts at a seeded phase of its periods, as independent drives do.
     pub fn new(
         buses: usize,
-        bitrate_bps: u32,
+        budget: BusBudget,
         bus_of: &[u8],
         nodes: &[u8],
         cfg: SimOdriveConfig,
@@ -310,7 +310,7 @@ impl SimWorld {
             .collect();
         Self(Rc::new(RefCell::new(World {
             now,
-            bitrate_bps,
+            budget,
             cfg,
             plant,
             rng,

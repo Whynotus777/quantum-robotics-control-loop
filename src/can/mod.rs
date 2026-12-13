@@ -11,6 +11,7 @@ pub mod fleet;
 pub mod generic;
 pub mod mem;
 pub mod odrive;
+pub mod queuing;
 pub mod scenarios;
 pub mod shard;
 pub mod sim_odrive;

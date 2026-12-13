@@ -54,7 +54,7 @@ impl<const N: usize> SimRig<N> {
         let used = assignment.buses();
         let world = SimWorld::new(
             used,
-            cfg.budget.bitrate_bps,
+            cfg.budget,
             &assignment.bus_of,
             &codec.nodes(),
             SimOdriveConfig {

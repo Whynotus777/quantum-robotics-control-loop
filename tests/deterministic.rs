@@ -128,6 +128,28 @@ fn twenty_four_axes_on_six_buses_at_1_khz_meet_the_bound() {
 }
 
 #[test]
+fn a_config_beyond_a_buss_capacity_is_refused_and_the_buses_it_needs_are_named() {
+    let codec = ODrive::<1>::new([1]).expect("node id");
+    let traffic = codec.traffic(1000.0, &Detection::FAST_1KHZ);
+    let classic = BusBudget::new(1_000_000, MAX_BUS_UTILISATION);
+    let fd = BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION);
+    for (budget, per_bus, buses) in [(classic, 4, 6), (fd, 10, 3)] {
+        let err = assign::<24>(&budget, buses - 1, &traffic).expect_err("one bus short");
+        assert_eq!(
+            (err.source.max_axes, err.min_buses),
+            (per_bus, Some(buses)),
+            "{err}"
+        );
+        let fits = assign::<24>(&budget, buses, &traffic).expect("fits");
+        let bound = Detection::FAST_1KHZ.bounds(1000.0, fits.stop_delay);
+        assert!(
+            bound.estimates_lost.max(bound.heartbeat_lost) < LIMIT,
+            "{bound}"
+        );
+    }
+}
+
+#[test]
 fn healthy_runs_never_trip_and_carry_no_more_than_computed() {
     for seed in 1..=4 {
         for bus_policy in [false, true] {
