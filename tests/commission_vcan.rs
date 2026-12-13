@@ -11,7 +11,9 @@ use quantum_control_core::can::cia402::Units;
 use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
 use quantum_control_core::can::sim_cia402::SimCia402;
 use quantum_control_core::can::sim_drive::SimDrive;
-use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
+use quantum_control_core::can::sim_odrive::{
+    sim_flat_endpoints_json, SimOdrive, SimOdriveConfig, SIM_WATCHDOG_ENDPOINTS,
+};
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::can::{DriveSide, Rmd};
 use quantum_control_core::sim::shared_plant;
@@ -46,7 +48,10 @@ fn start(vendor: &str, ids: [u8; 3]) -> Drives {
             bus,
             ids,
             shared_plant::<3>(0.02, 0.05),
-            SimOdriveConfig::default(),
+            SimOdriveConfig {
+                watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
+                ..SimOdriveConfig::default()
+            },
         ));
     }
     let side: Box<dyn DriveSide + Send> = match vendor {
@@ -157,21 +162,17 @@ fn the_binary_commissions_each_simulated_vendor_on_vcan() {
     }
     {
         let _drives = start("odrive", [1, 2, 3]);
-        let (code, doc) = commission("odrive", "odrive", 3, &[]);
-        // The crate configures no ODrive watchdog yet, so host silence cannot be proved and the rig cannot pass.
-        assert_eq!((code, doc["verdict"].as_str()), (1, Some("fail")), "{doc}");
-        expect(
-            &doc,
-            &[
-                ("scan", "pass"),
-                ("firmware", "pass"),
-                ("configure", "skipped"),
-                ("confirm", "pass"),
-                ("jog", "pass"),
-                ("host_silence", "unsupported"),
-                ("safe_stop", "pass"),
-            ],
+        // Given the build's endpoint file the watchdog is set and proved, so the rig passes; without it (the unit tests) host silence stays unsupported.
+        let file = std::env::temp_dir().join("odrive_sim_flat_endpoints.json");
+        std::fs::write(&file, sim_flat_endpoints_json()).expect("write the sim endpoints file");
+        let (code, doc) = commission(
+            "odrive",
+            "odrive",
+            3,
+            &["--endpoints", file.to_str().expect("utf-8 path")],
         );
+        assert_eq!((code, doc["verdict"].as_str()), (0, Some("pass")), "{doc}");
+        expect(&doc, &all("pass", "pass"));
     }
     {
         // The bus has node 3 but the layout names only 1 and 2: refused before any motion.

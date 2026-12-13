@@ -2,7 +2,9 @@
 
 use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::mem::{MemBus, MemHub};
-use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
+use quantum_control_core::can::sim_odrive::{
+    sim_flat_endpoints_json, SimOdrive, SimOdriveConfig, SIM_WATCHDOG_ENDPOINTS,
+};
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::commission::{run, Options, Report, Site};
 use quantum_control_core::sim::shared_plant;
@@ -24,11 +26,6 @@ impl Site for Mem {
     }
 }
 
-/// The flat_endpoints.json of the simulated drive's build (ids chosen for the test, the way a real file carries its own).
-const FLAT: &str = r#"{"fw_version":"0.6.12-1","hw_version":"4.4.58","endpoints":{
-  "axis0.config.enable_watchdog":{"id":301,"type":"bool"},
-  "axis0.config.watchdog_timeout":{"id":302,"type":"float"}}}"#;
-
 fn commission(drive_honours_watchdog: bool, endpoints: Option<&str>) -> Report {
     let hub = MemHub::new();
     let _drives = SimOdrive::spawn(
@@ -36,7 +33,7 @@ fn commission(drive_honours_watchdog: bool, endpoints: Option<&str>) -> Report {
         [1, 2, 3],
         shared_plant::<3>(0.02, 0.05),
         SimOdriveConfig {
-            watchdog_endpoints: drive_honours_watchdog.then_some((301, 302)),
+            watchdog_endpoints: drive_honours_watchdog.then_some(SIM_WATCHDOG_ENDPOINTS),
             ..SimOdriveConfig::default()
         },
     );
@@ -76,9 +73,8 @@ fn status<'a>(r: &'a Report, stage: &str) -> &'a str {
 }
 
 #[test]
-#[ignore = "open: the simulated ODrive watchdog fires, but the host-silence read still sees a speed from before it"]
 fn an_odrive_watchdog_is_set_from_the_builds_endpoint_file_and_proved_by_silence() {
-    let r = commission(true, Some(FLAT));
+    let r = commission(true, Some(&sim_flat_endpoints_json()));
     assert_eq!(
         (
             status(&r, "configure"),
@@ -93,13 +89,13 @@ fn an_odrive_watchdog_is_set_from_the_builds_endpoint_file_and_proved_by_silence
 
 #[test]
 fn an_odrive_that_does_not_act_on_its_watchdog_fails_the_silence_proof() {
-    let r = commission(false, Some(FLAT));
+    let r = commission(false, Some(&sim_flat_endpoints_json()));
     assert_eq!(status(&r, "host_silence"), "fail", "{}", r.to_json());
 }
 
 #[test]
 fn an_endpoint_file_of_another_build_is_refused_before_anything_is_written() {
-    let other = FLAT.replace("0.6.12-1", "0.6.11");
+    let other = sim_flat_endpoints_json().replace("0.6.12", "0.6.11");
     let r = commission(true, Some(&other));
     assert_eq!(status(&r, "configure"), "fail", "{}", r.to_json());
     assert!(r

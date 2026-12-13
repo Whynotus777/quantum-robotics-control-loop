@@ -349,6 +349,26 @@ impl Axis {
     }
 }
 
+/// The flat-endpoint ids of 'enable_watchdog' and 'watchdog_timeout' on the simulated drive. SIM ONLY: invented for the simulation, they are not any real ODrive build's ids.
+pub const SIM_WATCHDOG_ENDPOINTS: (u16, u16) = (60001, 60002);
+
+/// The 'flat_endpoints.json' of the simulated drive, in the format ODrive publishes for each build (its default version, the two watchdog parameters). SIM ONLY: the ids are [SIM_WATCHDOG_ENDPOINTS]; a real drive needs the file of its own build.
+pub fn sim_flat_endpoints_json() -> String {
+    let (enable, timeout) = SIM_WATCHDOG_ENDPOINTS;
+    let (hw, fw, _) = SimOdriveConfig::default().version;
+    let dotted = |v: [u8; 3]| format!("{}.{}.{}", v[0], v[1], v[2]);
+    serde_json::json!({
+        "_comment": "SIM ONLY: generated for the simulated ODrive, not a real build's endpoint ids",
+        "fw_version": dotted(fw),
+        "hw_version": dotted(hw),
+        "endpoints": {
+            "axis0.config.enable_watchdog": {"id": enable, "type": "bool"},
+            "axis0.config.watchdog_timeout": {"id": timeout, "type": "float"},
+        },
+    })
+    .to_string()
+}
+
 /// ODrive.Error.WATCHDOG_TIMER_EXPIRED.
 const WATCHDOG_EXPIRED: u32 = 0x0100_0000;
 

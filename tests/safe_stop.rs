@@ -558,8 +558,13 @@ fn a_torque_mode_joint_stops_within_its_decel_limit() {
     check_mode(ControlMode::Torque);
 }
 
-/// Brakes a torque joint turning at 0.3 rad/s whose drive reports every 'every' periods (the reading held between), and returns the fastest speed it reaches after the stop and the periods until it is at rest. 'blind' reads every held reading as new, as the ramp did before it knew about fresh ones.
-fn brake_with_slow_feedback(every: usize, blind: bool) -> (f64, Option<usize>) {
+/// A report every 'n' periods.
+fn every_n(n: usize) -> Vec<bool> {
+    (0..1500).map(|k| k % n == 0).collect()
+}
+
+/// Brakes a torque joint turning at 0.3 rad/s whose drive reports on the periods 'schedule' marks (the reading held between), and returns the fastest speed it reaches after the stop and the periods until it is at rest. 'blind' reads every held reading as new, as the ramp did before it knew about fresh ones.
+fn brake_with_slow_feedback(schedule: &[bool], blind: bool) -> (f64, Option<usize>) {
     use quantum_control_core::supervisor::Ramp;
     let limits = Limits {
         decel_rad_s2: [5.0],
@@ -573,8 +578,7 @@ fn brake_with_slow_feedback(every: usize, blind: bool) -> (f64, Option<usize>) {
     let mut ramp = Ramp::start(&limits, &[torque], &[v], &[0.0]);
     let mut fastest: f64 = 0.0;
     let mut still = 0;
-    for k in 0..1500 {
-        let fresh = k % every == 0;
+    for (k, &fresh) in schedule.iter().enumerate() {
         if fresh {
             reading = v;
         }
@@ -592,8 +596,8 @@ fn brake_with_slow_feedback(every: usize, blind: bool) -> (f64, Option<usize>) {
 
 #[test]
 fn a_drive_that_reports_every_ten_periods_is_braked_to_rest_never_accelerated() {
-    for every in [1, 4, 10, 20] {
-        let (fastest, rest) = brake_with_slow_feedback(every, false);
+    for every in [1, 4, 10, 20, 40, 50] {
+        let (fastest, rest) = brake_with_slow_feedback(&every_n(every), false);
         assert!(
             fastest <= 0.3 + 1e-9,
             "every {every}: reached {fastest} rad/s"
@@ -603,9 +607,35 @@ fn a_drive_that_reports_every_ten_periods_is_braked_to_rest_never_accelerated() 
             "every {every}: rest at {rest:?}"
         );
     }
-    let (fastest, rest) = brake_with_slow_feedback(10, true);
+    let (fastest, rest) = brake_with_slow_feedback(&every_n(10), true);
     assert!(
         fastest > 0.3 + 1e-3 || rest.is_none(),
         "reading held values as new ones must show the old fault: {fastest} {rest:?}"
     );
+}
+
+#[test]
+fn a_drive_whose_reports_arrive_in_lumps_with_irregular_gaps_is_still_braked_to_rest() {
+    // Gaps of 1 to 45 periods from a fixed generator: bursts of reports, then long silences.
+    for seed in [1_u64, 7, 99, 2024, 31337] {
+        let mut state = seed;
+        let mut schedule = vec![false; 1500];
+        let mut k = 0;
+        while k < schedule.len() {
+            schedule[k] = true;
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            k += 1 + (state >> 33) as usize % 45;
+        }
+        let (fastest, rest) = brake_with_slow_feedback(&schedule, false);
+        assert!(
+            fastest <= 0.3 + 1e-9,
+            "seed {seed}: reached {fastest} rad/s"
+        );
+        assert!(
+            rest.is_some_and(|k| k < 1200),
+            "seed {seed}: rest at {rest:?}"
+        );
+    }
 }
