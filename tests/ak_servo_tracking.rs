@@ -15,8 +15,12 @@ fn track(command: JointCommand, steps: usize) -> JointFeedback {
     let codec = AkServo::<1>::new([1], ServoScale::AK70_10).unwrap();
     let (mut host, mut bus) = SocketBus::pair().unwrap();
     let mut drive = SimDrive::<1>::new(Box::new(codec));
+    let mut now = std::time::Instant::now();
+    drive.set_time(now);
     let mut last = JointFeedback::default();
     for _ in 0..steps {
+        now += Duration::from_millis(1);
+        drive.set_time(now);
         host.send(&codec.encode_command(0, &command)).unwrap();
         drive.tick(&mut bus).unwrap();
         while let Some(frame) = host.recv(Duration::ZERO).unwrap() {
@@ -24,7 +28,6 @@ fn track(command: JointCommand, steps: usize) -> JointFeedback {
                 last = fb;
             }
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     last
 }

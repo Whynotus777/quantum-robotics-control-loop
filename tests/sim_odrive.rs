@@ -6,11 +6,17 @@ use std::time::{Duration, Instant};
 
 use quantum_control_core::can::mem::{MemBus, MemHub};
 use quantum_control_core::can::odrive::{ODrive, ESTOP_REQUESTED};
-use quantum_control_core::can::scenarios::{axis_error, heartbeat_loss, step_comparison};
+use quantum_control_core::can::scenarios::step_comparison;
+use quantum_control_core::can::scenarios::RigConfig;
 use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
+use quantum_control_core::can::simrun::SimRig;
+use quantum_control_core::can::simtime::Injection;
 use quantum_control_core::can::{ControlMode, FrameBus, JointCodec, JointCommand};
+use quantum_control_core::clock::Clock;
+use quantum_control_core::run_loop_with;
 use quantum_control_core::safety::EstopReason;
 use quantum_control_core::sim::{shared_plant, SimMotor};
+use quantum_control_core::StopFlag;
 
 const NODE: u8 = 5;
 
@@ -223,15 +229,38 @@ fn a_soak_with_jitter_and_lost_frames_never_estops_on_simulated_time() {
     );
 }
 
+/// Runs one axis holding 1 rad on simulated time, injects WHAT 530 ms in, and reports the e-stop and how long the Estop frame took to reach the drive.
+fn estop_after(what: Injection) -> (Option<EstopReason>, Option<Duration>) {
+    let mut rig = SimRig::<1>::build(RigConfig::default(), 1).expect("fits");
+    let injected_at = rig.world.now() + Duration::from_millis(530);
+    rig.world.schedule(injected_at, 0, what);
+    let cfg = rig.loop_config(3.0);
+    let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+    let (report, ..) = run_loop_with(
+        &rig.world,
+        &cfg,
+        &mut rig.sensor,
+        &mut rig.motor,
+        &mut controller,
+        &mut guard,
+        &mut |_| [1.0],
+        &StopFlag::new(),
+    );
+    rig.world
+        .run_until(rig.world.now() + Duration::from_millis(20));
+    let latency = rig.world.estop_times()[0].map(|at| at.saturating_duration_since(injected_at));
+    (report.estop_reason, latency)
+}
+
 #[test]
 fn lost_heartbeats_estop_within_the_health_timeout_even_while_estimates_flow() {
-    let run = heartbeat_loss();
+    let (reason, latency) = estop_after(Injection::MuteHeartbeats);
     assert_eq!(
-        run.reason,
+        reason,
         Some(EstopReason::SensorError),
         "not StaleSensor: estimates never stopped"
     );
-    let latency = run.latency.expect("the Estop frame reached the drive");
+    let latency = latency.expect("the Estop frame reached the drive");
     // The timeout is 350 ms counted from the last heartbeat, which was 0 to 100 ms before the injection.
     assert!(
         (Duration::from_millis(240)..=Duration::from_millis(420)).contains(&latency),
@@ -241,8 +270,8 @@ fn lost_heartbeats_estop_within_the_health_timeout_even_while_estimates_flow() {
 
 #[test]
 fn an_axis_error_estops_within_one_heartbeat_period() {
-    let run = axis_error();
-    assert_eq!(run.reason, Some(EstopReason::SensorError));
-    let latency = run.latency.expect("the Estop frame reached the drive");
+    let (reason, latency) = estop_after(Injection::AxisError(ESTOP_REQUESTED));
+    assert_eq!(reason, Some(EstopReason::SensorError));
+    let latency = latency.expect("the Estop frame reached the drive");
     assert!(latency <= Duration::from_millis(160), "{latency:?}");
 }

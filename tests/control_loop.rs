@@ -1,8 +1,9 @@
 //! End-to-end tests of the loop on the simulated plant (convergence, rate, e-stop on frozen or failing sensor), catching integration regressions unit tests cannot.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use quantum_control_core::clock::{Clock, VirtualClock};
 use quantum_control_core::controller::{Controller, PdController};
 use quantum_control_core::safety::{
     EstopReason, SafetyAction, SafetyConfig, SafetyState, Watchdog,
@@ -10,7 +11,7 @@ use quantum_control_core::safety::{
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use quantum_control_core::stats::LoopStats;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
-use quantum_control_core::{run_loop, LoopConfig, StopFlag};
+use quantum_control_core::{run_loop_with, LoopConfig, StopFlag};
 
 /// Safety config that never e-stops on late cycles, so these tests check the behaviour they
 /// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
@@ -85,10 +86,12 @@ fn stats_percentiles() {
 #[test]
 fn sim_sensor_and_motor_roundtrip() {
     let plant: Arc<Mutex<SimMotor<1>>> = shared_plant(0.02, 0.05);
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
     let mut motor = SharedMotor(plant.clone());
     let mut sensor = SimSensor::new(plant.clone());
     motor.write(&[1.0]).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
+    clock.advance(Duration::from_millis(20));
     let s = sensor.read().unwrap();
     assert!(s.values[0] > 0.0, "plant should move under positive torque");
     let s2 = sensor.read().unwrap();
@@ -100,6 +103,8 @@ fn sim_sensor_and_motor_roundtrip() {
 #[test]
 fn loop_converges_to_setpoint_at_500hz() {
     let plant = shared_plant::<2>(0.02, 0.05);
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
     let mut motor = SharedMotor(plant.clone());
     let mut sensor = SimSensor::new(plant.clone());
     let mut pd = PdController::<2>::uniform(4.0, 0.4);
@@ -110,7 +115,8 @@ fn loop_converges_to_setpoint_at_500hz() {
         duration: Duration::from_secs(2),
         ..Default::default()
     };
-    let (report, _cmd, pos) = run_loop(
+    let (report, _cmd, pos) = run_loop_with(
+        &clock,
         &cfg,
         &mut sensor,
         &mut motor,
@@ -134,9 +140,11 @@ fn loop_converges_to_setpoint_at_500hz() {
 #[test]
 fn loop_estops_when_sensor_freezes() {
     let plant = shared_plant::<1>(0.02, 0.05);
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
     let mut motor = SharedMotor(plant.clone());
     let mut sensor = SimSensor::new(plant.clone());
-    sensor.freeze_after = Some(Instant::now() + Duration::from_millis(300));
+    sensor.freeze_after = Some(clock.now() + Duration::from_millis(300));
     let mut pd = PdController::<1>::uniform(4.0, 0.4);
     let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
@@ -145,7 +153,8 @@ fn loop_estops_when_sensor_freezes() {
         duration: Duration::from_secs(1),
         ..Default::default()
     };
-    let (report, cmd, _pos) = run_loop(
+    let (report, cmd, _pos) = run_loop_with(
+        &clock,
         &cfg,
         &mut sensor,
         &mut motor,
@@ -165,6 +174,8 @@ fn loop_estops_when_sensor_freezes() {
 #[test]
 fn loop_estops_on_sensor_error() {
     let plant = shared_plant::<1>(0.02, 0.05);
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
     let mut motor = SharedMotor(plant.clone());
     let mut sensor = SimSensor::new(plant.clone());
     sensor.fail_reads = true;
@@ -176,7 +187,8 @@ fn loop_estops_on_sensor_error() {
         duration: Duration::from_millis(100),
         ..Default::default()
     };
-    let (report, _cmd, _pos) = run_loop(
+    let (report, _cmd, _pos) = run_loop_with(
+        &clock,
         &cfg,
         &mut sensor,
         &mut motor,

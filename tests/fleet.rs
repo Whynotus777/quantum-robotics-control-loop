@@ -5,7 +5,23 @@ use std::time::{Duration, Instant};
 use quantum_control_core::can::bus_load::BusBudget;
 use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::driver::{CanMotor, CanSensor, FaultPolicy, JointFaults};
-use quantum_control_core::can::fleet::{isolation, quantile, run, Fault};
+use quantum_control_core::can::fleet::{quantile, Fault, FleetRun, Isolation};
+use quantum_control_core::can::shard::ShardError;
+use quantum_control_core::can::simrun;
+
+/// The wall-clock fleet scenarios on simulated time, so their results do not depend on host load.
+fn run<const N: usize>(cfg: RigConfig<N>, sim_seconds: f64) -> Result<FleetRun<N>, ShardError> {
+    simrun::run(cfg, sim_seconds, 1).map(|f| f.run)
+}
+
+fn isolation<const N: usize>(
+    cfg: RigConfig<N>,
+    fault: Fault,
+    label: &'static str,
+    trials: usize,
+) -> Result<Isolation, ShardError> {
+    simrun::isolation(cfg, fault, label, trials, 1)
+}
 use quantum_control_core::can::mem::{MemBus, MemHub};
 use quantum_control_core::can::odrive::{
     decode_host, encode_estimates, encode_heartbeat, AxisState, HostMsg, ESTOP_REQUESTED,

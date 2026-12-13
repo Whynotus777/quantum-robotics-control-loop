@@ -1,12 +1,13 @@
 //! On virtual time, tests the overrun safety policy (N consecutive deadline overruns hold the last safe command and raise an alert, more than M e-stop) on the watchdog alone and in the running loop with injected slow ticks, on the simulated plant and against the simulated ODrive.
 
 use std::ops::Range;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use quantum_control_core::alerts::{evaluate, AlertRules};
-use quantum_control_core::can::scenarios::Rig;
-use quantum_control_core::can::sim_odrive::SimOdriveConfig;
+use quantum_control_core::can::scenarios::RigConfig;
+use quantum_control_core::can::simrun::SimRig;
+use quantum_control_core::can::simtime::SimWorld;
+use quantum_control_core::clock::Clock;
 use quantum_control_core::clock::VirtualClock;
 use quantum_control_core::controller::Controller;
 use quantum_control_core::report::HostInfo;
@@ -14,7 +15,7 @@ use quantum_control_core::safety::EstopReason;
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::traits::{IoError, MotorOutput};
 use quantum_control_core::{
-    run_loop, run_loop_with, LoopConfig, LoopReport, SafetyConfig, SafetyState, StopFlag, Watchdog,
+    run_loop_with, LoopConfig, LoopReport, SafetyConfig, SafetyState, StopFlag, Watchdog,
 };
 
 const PERIOD: Duration = Duration::from_millis(2);
@@ -90,6 +91,7 @@ struct Script {
     slow: Range<u64>,
     delay: Duration,
     clock: Option<VirtualClock>,
+    world: Option<SimWorld>,
 }
 
 impl Controller<1> for Script {
@@ -97,9 +99,11 @@ impl Controller<1> for Script {
         let call = self.calls;
         self.calls += 1;
         if self.slow.contains(&call) {
-            match &self.clock {
-                Some(clock) => clock.advance(self.delay),
-                None => thread::sleep(self.delay),
+            if let Some(clock) = &self.clock {
+                clock.advance(self.delay);
+            }
+            if let Some(world) = &self.world {
+                world.run_until(world.now() + self.delay);
             }
         }
         [call as f64 * 0.001]
@@ -145,11 +149,16 @@ fn config(ticks: u64) -> LoopConfig {
 }
 
 fn script(burst_periods: u32, clock: Option<&VirtualClock>) -> Script {
+    script_on(burst_periods, clock, None)
+}
+
+fn script_on(burst_periods: u32, clock: Option<&VirtualClock>, world: Option<&SimWorld>) -> Script {
     Script {
         calls: 0,
         slow: 100..101,
         delay: PERIOD * burst_periods,
         clock: clock.cloned(),
+        world: world.cloned(),
     }
 }
 
@@ -184,39 +193,29 @@ fn on_the_sim_plant(burst_periods: u32, safety: SafetyConfig) -> Outcome {
 }
 
 fn against_sim_odrive(burst_periods: u32, safety: SafetyConfig) -> (Outcome, Option<Instant>) {
-    let rig = Rig::<1>::new(1.0, SimOdriveConfig::default());
-    let Rig {
-        node,
-        mut sensor,
-        motor,
-        ..
-    } = rig;
+    let mut rig = SimRig::<1>::build(RigConfig::default(), 1).expect("fits");
+    let world = rig.world.clone();
     let mut motor = Recording {
-        inner: motor,
+        inner: rig.motor,
         written: Vec::with_capacity(400),
     };
-    let (report, ..) = run_loop(
+    let (report, ..) = run_loop_with(
+        &world,
         &config(300),
-        &mut sensor,
+        &mut rig.sensor,
         &mut motor,
-        &mut script(burst_periods, None),
+        &mut script_on(burst_periods, None, Some(&world)),
         &mut Watchdog::new(safety),
         &mut |_| [0.0],
         &StopFlag::new(),
     );
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while node.estop_received_at().is_none()
-        && report.estop_reason.is_some()
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_micros(200));
-    }
+    world.run_until(world.now() + Duration::from_millis(20));
     (
         Outcome {
             report,
             written: motor.written,
         },
-        node.estop_received_at(),
+        world.estop_times()[0],
     )
 }
 

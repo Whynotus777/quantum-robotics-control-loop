@@ -4,10 +4,13 @@
 
 use std::time::{Duration, Instant};
 
+use quantum_control_core::clock::{Clock, VirtualClock};
 use quantum_control_core::controller::Controller;
 use quantum_control_core::safety::{EstopReason, SafetyConfig, SafetyState, Watchdog};
 use quantum_control_core::traits::{IoError, MotorOutput, Sample, SensorInput};
-use quantum_control_core::{run_loop, LoopConfig, LoopReport, PdController, StopFlag};
+use quantum_control_core::{
+    run_loop, run_loop_with, LoopConfig, LoopReport, PdController, StopFlag,
+};
 
 /// Safety config that never e-stops on late cycles, so these tests check the behaviour they
 /// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
@@ -27,6 +30,10 @@ struct ScriptSensor {
     stall: Option<std::ops::Range<u64>>,
     /// How old each fresh sample already is when it is read (acquisition latency).
     latency: Duration,
+    /// The clock the loop runs on, so sample times and loop time agree.
+    clock: VirtualClock,
+    /// Stamp samples with the system clock, for the one test that runs the loop on it.
+    wall: bool,
     frozen: Option<Sample<1>>,
 }
 
@@ -38,6 +45,8 @@ impl ScriptSensor {
             fail_always: false,
             stall: None,
             latency: Duration::ZERO,
+            clock: VirtualClock::new(),
+            wall: false,
             frozen: None,
         }
     }
@@ -78,7 +87,11 @@ impl SensorInput<1> for ScriptSensor {
         let s = Sample {
             values: [0.0],
             velocities: [0.0],
-            captured_at: Instant::now() - self.latency,
+            captured_at: if self.wall {
+                Instant::now()
+            } else {
+                self.clock.now()
+            } - self.latency,
             sequence: self.reads,
             torques: [f64::NAN; 1],
         };
@@ -145,7 +158,9 @@ fn run(
 ) -> LoopReport {
     let mut wd = Watchdog::<1>::new(safety);
     let mut sp = |_t: Duration| [1.0];
-    run_loop(
+    let clock = sensor.clock.clone();
+    run_loop_with(
+        &clock,
         cfg,
         sensor,
         motor,
@@ -191,8 +206,17 @@ fn preset_stop_flag_runs_zero_cycles() {
     let mut sp = |_t: Duration| [1.0];
     let stop = StopFlag::new();
     stop.stop();
-    let (r, last_cmd, last_pos) =
-        run_loop(&cfg(200), &mut s, &mut m, &mut c, &mut wd, &mut sp, &stop);
+    let clock = s.clock.clone();
+    let (r, last_cmd, last_pos) = run_loop_with(
+        &clock,
+        &cfg(200),
+        &mut s,
+        &mut m,
+        &mut c,
+        &mut wd,
+        &mut sp,
+        &stop,
+    );
     assert_eq!(r.stats.cycles, 0);
     assert!(m.writes.is_empty());
     assert_eq!(m.estops, 0);
@@ -203,7 +227,10 @@ fn preset_stop_flag_runs_zero_cycles() {
 #[test]
 fn stop_flag_set_from_another_thread_ends_the_loop_early() {
     let (mut s, mut m, mut c) = (
-        ScriptSensor::healthy(),
+        ScriptSensor {
+            wall: true,
+            ..ScriptSensor::healthy()
+        },
         RecordingMotor::default(),
         ConstController {
             value: 0.5,
@@ -385,7 +412,9 @@ fn estopped_loop_reports_a_zero_last_command() {
     );
     let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
-    let (r, last_cmd, _) = run_loop(
+    let clock = s.clock.clone();
+    let (r, last_cmd, _) = run_loop_with(
+        &clock,
         &cfg(300),
         &mut s,
         &mut m,
@@ -419,7 +448,9 @@ fn setpoint_source_is_called_once_per_cycle_with_non_decreasing_time() {
         times.push(t);
         [0.0]
     };
-    let (r, ..) = run_loop(
+    let clock = s.clock.clone();
+    let (r, ..) = run_loop_with(
+        &clock,
         &cfg(100),
         &mut s,
         &mut m,
@@ -469,7 +500,9 @@ fn pd_controller_in_the_loop_pushes_toward_the_target() {
     let mut pd = PdController::<1>::uniform(0.8, 0.1);
     let mut wd = Watchdog::<1>::new(tolerant());
     let mut sp = |_t: Duration| [1.0];
-    let _ = run_loop(
+    let clock = s.clock.clone();
+    let _ = run_loop_with(
+        &clock,
         &cfg(100),
         &mut s,
         &mut m,
@@ -560,11 +593,11 @@ fn acquisition_latency_counts_against_sensor_freshness() {
 }
 
 /// Controller whose work takes longer than the loop period.
-struct SlowController(Duration);
+struct SlowController(Duration, VirtualClock);
 
 impl Controller<1> for SlowController {
     fn step(&mut self, _m: &[f64; 1], _v: &[f64; 1], _t: &[f64; 1], _dt: f64) -> [f64; 1] {
-        std::thread::sleep(self.0);
+        self.1.advance(self.0);
         [0.5]
     }
 }
@@ -574,10 +607,12 @@ fn a_controller_slower_than_the_period_trips_the_deadline_miss_estop() {
     // 8 ms of work in a 5 ms period: every cycle overruns, so the sixth consecutive miss
     // (more than the default limit of 5) latches an e-stop; the next cycle acts on it.
     let (mut s, mut m) = (ScriptSensor::healthy(), RecordingMotor::default());
-    let mut c = SlowController(Duration::from_millis(8));
+    let mut c = SlowController(Duration::from_millis(8), s.clock.clone());
     let mut wd = Watchdog::<1>::new(SafetyConfig::default());
     let mut sp = |_t: Duration| [1.0];
-    let (r, ..) = run_loop(
+    let clock = s.clock.clone();
+    let (r, ..) = run_loop_with(
+        &clock,
         &cfg(300),
         &mut s,
         &mut m,

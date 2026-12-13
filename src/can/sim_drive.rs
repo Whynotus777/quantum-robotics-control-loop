@@ -31,6 +31,8 @@ pub struct SimDrive<const N: usize> {
     target: [JointCommand; N],
     /// Per joint, the torque (N m) a jammed mechanism makes the drive draw while the joint is pinned against a stop; 0 for none.
     jam_nm: [f64; N],
+    /// The plant's time is set by the caller through set_time, not read from the bus.
+    manual_time: bool,
 }
 
 impl<const N: usize> SimDrive<N> {
@@ -42,6 +44,7 @@ impl<const N: usize> SimDrive<N> {
             sensor: SimSensor::new(plant),
             target: [JointCommand::default(); N],
             jam_nm: [0.0; N],
+            manual_time: false,
         }
     }
 
@@ -62,11 +65,17 @@ impl<const N: usize> SimDrive<N> {
         self.motor.0.lock().expect("plant poisoned").set_clock(now);
     }
 
+    /// Sets the plant's virtual time, for a test that steps the drive itself instead of pacing it on the wall clock.
+    pub fn set_time(&mut self, now: Instant) {
+        self.manual_time = true;
+        self.motor.0.lock().expect("plant poisoned").set_clock(now);
+    }
+
     /// One tick, meant to run every millisecond: takes the host frames waiting on `bus`, applies each joint's tracking torque to the
     /// plant and sends every joint's feedback. An e-stop frame cuts the plant's torque for good.
     pub fn tick<B: FrameBus>(&mut self, bus: &mut B) -> Result<(), IoError> {
         if let Ok(mut p) = self.motor.0.lock() {
-            if p.clock.is_some() {
+            if p.clock.is_some() && !self.manual_time {
                 p.set_clock(bus.now());
             }
         }

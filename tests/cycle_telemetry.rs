@@ -1,20 +1,20 @@
 //! Per-cycle telemetry: a CAN loop emits one versioned JSON line per cycle with its latency, bus load and stale feedback count, and the bus bit counters behind it are exact.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use quantum_control_core::can::bus_load::{
     exact_fd_bits, worst_case_bits, worst_case_bits_extended, BusBudget,
 };
 use quantum_control_core::can::mem::MemHub;
-use quantum_control_core::can::sim_drive::SimDrive;
+use quantum_control_core::can::stepped::StepWorld;
 use quantum_control_core::can::{AkServo, CanMotor, CanSensor, FrameBus, GenericV1};
 use quantum_control_core::telemetry::{spawn_jsonl_collector, SCHEMA};
 use quantum_control_core::traits::MotorOutput;
-use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
+use quantum_control_core::{
+    run_loop_with, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog,
+};
 
 /// A writer the test can read back after the collector thread has flushed it.
 #[derive(Clone, Default)]
@@ -75,22 +75,10 @@ fn a_motor_on_a_can_fd_bus_counts_each_frame_with_its_data_phase_at_the_data_rat
 
 #[test]
 fn every_cycle_reports_latency_bus_load_and_stale_feedback_as_a_versioned_line() {
-    let hub = MemHub::new();
-    let alive = Arc::new(AtomicBool::new(true));
-    let drive = {
-        let (alive, mut bus) = (alive.clone(), hub.endpoint());
-        thread::spawn(move || {
-            let mut sim = SimDrive::<3>::new(Box::new(GenericV1));
-            let mut next = Instant::now();
-            while alive.load(Ordering::SeqCst) {
-                sim.tick(&mut bus).unwrap();
-                next += Duration::from_millis(1);
-                thread::sleep(next.saturating_duration_since(Instant::now()));
-            }
-        })
-    };
-    let mut sensor = CanSensor::<_, _, 3>::new(hub.endpoint(), GenericV1, Duration::from_millis(2));
-    let mut motor = CanMotor::<_, _, 3>::new(hub.endpoint(), GenericV1);
+    let world = StepWorld::<3>::new(Box::new(GenericV1));
+    let mut sensor =
+        CanSensor::<_, _, 3>::new(world.endpoint(true), GenericV1, Duration::from_millis(2));
+    let mut motor = CanMotor::<_, _, 3>::new(world.endpoint(false), GenericV1);
     sensor.wait_for_feedback(Duration::from_secs(2)).unwrap();
     let sink = Sink::default();
     let (tx, collector) = spawn_jsonl_collector(sink.clone());
@@ -105,7 +93,8 @@ fn every_cycle_reports_latency_bus_load_and_stale_feedback_as_a_versioned_line()
         max_consecutive_overruns: 50,
         ..SafetyConfig::default()
     };
-    let (_, _, _) = run_loop(
+    let (_, _, _) = run_loop_with(
+        &world,
         &cfg,
         &mut sensor,
         &mut motor,
@@ -116,8 +105,6 @@ fn every_cycle_reports_latency_bus_load_and_stale_feedback_as_a_versioned_line()
     );
     drop(cfg);
     let summary = collector.join().unwrap();
-    alive.store(false, Ordering::SeqCst);
-    drive.join().unwrap();
 
     let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<serde_json::Value> = text
@@ -129,7 +116,8 @@ fn every_cycle_reports_latency_bus_load_and_stale_feedback_as_a_versioned_line()
     assert!(lines
         .iter()
         .all(|l| l["schema"] == SCHEMA && l["event"] == "cycle"));
-    assert!(lines.iter().all(|l| l["latency_ns"].as_u64().unwrap() > 0));
+    // Latency is the loop's own work, which takes no virtual time, so only its presence is checked.
+    assert!(lines.iter().all(|l| l["latency_ns"].is_u64()));
     // Three commands out and about two feedback rounds of three frames in per 2 ms cycle, each 135 bits worst case, on a 1 Mbit/s bus.
     let load: f64 = lines
         .iter()
