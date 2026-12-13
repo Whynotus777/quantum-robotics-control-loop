@@ -7,11 +7,11 @@
 //! A host that only looks at the bus once per loop tick (period `T`) detects:
 //!
 //! - an axis error in the next heartbeat: at most `heartbeat_period + T`;
-//! - lost encoder estimates, by their per-axis silence timeout: at most `miss_tolerance * estimate_period + 2T`
+//! - lost encoder estimates, by their per-axis silence timeout: at most `estimate_tolerance * estimate_period + 2T`
 //!   (one `T` more than the timeout, because arrival is only noticed at the next tick);
-//! - a heartbeat producer that died while estimates continue: at most `miss_tolerance * heartbeat_period + 2T`.
+//! - a heartbeat producer that died while estimates continue: at most `heartbeat_tolerance * heartbeat_period + 2T`.
 //!
-//! `miss_tolerance` above 1 lets a frame be late or lost once without a false trip; it must stay above
+//! A tolerance above 1 lets a frame be late or lost once without a false trip; it must stay above
 //! `1 + T / period` or ordinary tick granularity trips the timeout.
 
 use std::fmt;
@@ -23,8 +23,10 @@ pub struct Detection {
     pub estimate_period: Duration,
     /// Heartbeat interval the drives are configured with.
     pub heartbeat_period: Duration,
-    /// Periods of silence tolerated before a stream counts as lost.
-    pub miss_tolerance: f64,
+    /// Periods of silence tolerated before the estimates count as lost.
+    pub estimate_tolerance: f64,
+    /// Periods of silence tolerated before the heartbeat counts as lost.
+    pub heartbeat_tolerance: f64,
 }
 
 impl Detection {
@@ -32,25 +34,27 @@ impl Detection {
     pub const ODRIVE_DEFAULT: Self = Self {
         estimate_period: Duration::from_millis(10),
         heartbeat_period: Duration::from_millis(100),
-        miss_tolerance: 3.5,
+        estimate_tolerance: 3.5,
+        heartbeat_tolerance: 3.5,
     };
 
-    /// 5 ms estimates and 6 ms heartbeats, tolerating 1.8 periods of silence (9 ms and 10.8 ms): every fault class is
+    /// 5 ms estimates and 6 ms heartbeats, tolerating 2.1 and 1.8 periods of silence (10.5 ms and 10.8 ms, both about 5 ms of lateness): every fault class is
     /// guaranteed in under 20 ms by a loop of 500 Hz on up to 6 axes per bus, for about 49 kbit/s of drive traffic per axis.
     pub const FAST: Self = Self {
         estimate_period: Duration::from_millis(5),
         heartbeat_period: Duration::from_millis(6),
-        miss_tolerance: 1.8,
+        estimate_tolerance: 2.1,
+        heartbeat_tolerance: 1.8,
     };
 
     /// Silence after which a joint's estimates count as lost.
     pub fn estimate_timeout(&self) -> Duration {
-        self.estimate_period.mul_f64(self.miss_tolerance)
+        self.estimate_period.mul_f64(self.estimate_tolerance)
     }
 
     /// Silence after which a joint's heartbeat counts as lost.
     pub fn heartbeat_timeout(&self) -> Duration {
-        self.heartbeat_period.mul_f64(self.miss_tolerance)
+        self.heartbeat_period.mul_f64(self.heartbeat_tolerance)
     }
 
     /// Worst-case detection latency of each fault class for a loop at `loop_hz` on a bus that adds up to `bus_delay`
@@ -94,7 +98,7 @@ mod tests {
     fn bounds_follow_the_stated_formulas() {
         let b = Detection::FAST.bounds(500.0, Duration::ZERO);
         assert_eq!(b.axis_error, Duration::from_millis(8));
-        assert_eq!(b.estimates_lost, Duration::from_millis(13));
+        assert_eq!(b.estimates_lost, Duration::from_micros(14_500));
         assert_eq!(b.heartbeat_lost, Duration::from_micros(14_800));
         assert_eq!(
             Detection::ODRIVE_DEFAULT

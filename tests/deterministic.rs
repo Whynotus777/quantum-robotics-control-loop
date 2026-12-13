@@ -10,7 +10,8 @@ use quantum_control_core::can::fleet::{quantile, Fault, Isolation};
 use quantum_control_core::can::odrive::ODrive;
 use quantum_control_core::can::scenarios::{RigConfig, MAX_BUS_UTILISATION};
 use quantum_control_core::can::shard::assign;
-use quantum_control_core::can::simrun::{isolation, run, SimRig};
+use quantum_control_core::can::sim_odrive::SimOdriveConfig;
+use quantum_control_core::can::simrun::{healthy_runs, isolation, run, SimRig};
 use quantum_control_core::can::simtime::{Injection, SimWorld};
 use quantum_control_core::clock::Clock;
 use quantum_control_core::traits::SensorInput;
@@ -254,4 +255,30 @@ fn a_host_stall_does_not_starve_the_drives_with_a_burst_of_catch_up_commands() {
             "{who}: nothing was coalesced"
         );
     }
+}
+
+#[test]
+fn estimates_tolerate_the_lateness_that_trips_a_single_tolerance_of_1_8() {
+    // Drives with the assumed firmware noise and frames up to 4 ms late (beyond the default 3 ms): 16 healthy 2 s runs.
+    let fleet = |detection| {
+        let node = SimOdriveConfig {
+            late_delay: Duration::from_millis(4),
+            ..SimOdriveConfig::default().with_firmware_jitter()
+        };
+        let cfg = RigConfig::<24> {
+            node,
+            detection,
+            ..config::<24>(4, false)
+        };
+        healthy_runs(cfg, 2.0, 1..17).expect("fits").tripped
+    };
+    let one_tolerance = Detection {
+        estimate_tolerance: 1.8,
+        ..Detection::FAST
+    };
+    assert!(
+        fleet(one_tolerance) > 0,
+        "the case no longer separates the two"
+    );
+    assert_eq!(fleet(Detection::FAST), 0);
 }

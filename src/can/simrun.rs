@@ -5,11 +5,12 @@
 //! periods, frames really queue behind each other on the bus and arbitrate by id, the loop's work takes no time of its
 //! own, and nothing on the host can stall. So these figures bound the protocol and the detectors, not a loaded host.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use super::detection::Bounds;
 use super::driver::{CanMotor, CanSensor, JointFaults};
-use super::fleet::{Fault, FleetRun, Isolation, Measured, Tally};
+use super::fleet::{Fault, FleetRun, HealthyRuns, Isolation, Measured, Tally};
 use super::odrive::ODrive;
 use super::scenarios::{plan, watchdog, RigConfig, DAMPING, INERTIA, KD, KP, SENSOR_TIMEOUT};
 use super::shard::{Assignment, ShardError};
@@ -156,6 +157,21 @@ pub fn isolation<const N: usize>(
         );
     }
     Ok(tally.finish(&cfg, label, fault, &bounds))
+}
+
+/// [`run`] on every seed of `seeds`, counting the runs in which the loop e-stopped or any axis was isolated.
+pub fn healthy_runs<const N: usize>(
+    cfg: RigConfig<N>,
+    sim_seconds: f64,
+    seeds: Range<u64>,
+) -> Result<HealthyRuns, ShardError> {
+    let runs = seeds.clone().count();
+    let mut tripped = 0;
+    for seed in seeds {
+        let fleet = run(cfg, sim_seconds, seed)?;
+        tripped += usize::from(fleet.run.report.estop_reason.is_some() || fleet.isolated > 0);
+    }
+    Ok(HealthyRuns { runs, tripped })
 }
 
 /// A fault-free run: the fleet figures plus how many axes any Estop frame or fault isolation touched.

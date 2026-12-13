@@ -25,6 +25,7 @@
 //! fault's half of the axes, or the fault's bus with `bus`). `fleet-plan` only prints the axis-to-bus assignment and each bus's computed load, and with
 //! `--sim-time` (with `--seed S`, default 1) runs `fleet-load` and `fleet-estop` on deterministic simulated time instead of the wall clock: the same loop, codec and detectors over
 //! a bus model with exact frame timing, so a seed fixes every figure whatever else the host is doing.
+//! `fleet-healthy --runs R` repeats a fault-free run and prints how many tripped a detector (the false-trip rate); `--fw-jitter` gives the simulated drives assumed firmware timing noise (1 ms jitter, 0.5 % of frames up to 3 ms late).
 //! `--fd-data-bitrate BPS` computes it for CAN FD frames (planning arithmetic: the simulator and SocketCAN driver are classic CAN). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
 
 use std::time::Duration;
@@ -188,7 +189,7 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
             );
             publish("soak", &run.report, k);
         }
-        "fleet-load" | "fleet-cpu" | "fleet-estop" | "fleet-plan" => {
+        "fleet-load" | "fleet-cpu" | "fleet-estop" | "fleet-plan" | "fleet-healthy" => {
             let axes = arg(args, "--axes").map_or(2, |v| v.parse().expect("--axes"));
             match axes {
                 1 => fleet::<1>(mode, args),
@@ -241,7 +242,7 @@ fn bus_budget(args: &[String], plan: bool) -> BusBudget {
     }
 }
 
-/// Drive signal timing: `--detect default|fast` (10/100 ms or 5/6 ms estimate/heartbeat periods), then `--est-ms`, `--hb-ms` and `--misses` override.
+/// Drive signal timing: `--detect default|fast` (10/100 ms or 5/6 ms estimate/heartbeat periods), then `--est-ms`, `--hb-ms`, `--misses` (both streams) and `--est-misses` / `--hb-misses` override.
 fn detection(args: &[String]) -> Detection {
     let mut d = match arg(args, "--detect").as_deref() {
         None | Some("default") => Detection::ODRIVE_DEFAULT,
@@ -256,8 +257,14 @@ fn detection(args: &[String]) -> Detection {
     };
     d.estimate_period = ms("--est-ms").unwrap_or(d.estimate_period);
     d.heartbeat_period = ms("--hb-ms").unwrap_or(d.heartbeat_period);
-    d.miss_tolerance =
-        arg(args, "--misses").map_or(d.miss_tolerance, |v| v.parse().expect("--misses"));
+    let tolerance = |name: &str| arg(args, name).map(|v| v.parse().expect("tolerance in periods"));
+    let both = tolerance("--misses");
+    d.estimate_tolerance = tolerance("--est-misses")
+        .or(both)
+        .unwrap_or(d.estimate_tolerance);
+    d.heartbeat_tolerance = tolerance("--hb-misses")
+        .or(both)
+        .unwrap_or(d.heartbeat_tolerance);
     d
 }
 
@@ -278,8 +285,9 @@ fn plan<const N: usize>(
 /// One multi-axis scenario with `N` axes (see `can::fleet`); a config over its bus budget exits with the reason.
 fn fleet<const N: usize>(mode: &str, args: &[String]) {
     use quantum_control_core::can::driver::FaultPolicy;
-    use quantum_control_core::can::fleet::{isolation, run, Fault};
+    use quantum_control_core::can::fleet::{healthy_runs, isolation, run, Fault};
     use quantum_control_core::can::scenarios::{RigConfig, LOOP_HZ};
+    use quantum_control_core::can::sim_odrive::SimOdriveConfig;
     use quantum_control_core::can::simrun;
 
     let loop_hz = arg(args, "--loop-hz").map_or(LOOP_HZ, |v| v.parse().expect("--loop-hz"));
@@ -308,6 +316,15 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
         buses,
         detection: detection(args),
         meter: mode == "fleet-load",
+        node: if args.iter().any(|a| a == "--fw-jitter") {
+            let mut node = SimOdriveConfig::default().with_firmware_jitter();
+            if let Some(ms) = arg(args, "--late-ms") {
+                node.late_delay = Duration::from_millis(ms.parse().expect("--late-ms"));
+            }
+            node
+        } else {
+            SimOdriveConfig::default()
+        },
         ..Default::default()
     };
     if mode == "fleet-plan" {
@@ -326,6 +343,23 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
         args.iter().any(|a| a == "--sim-time"),
         arg(args, "--seed").map_or(1, |v| v.parse().expect("--seed")),
     );
+    if mode == "fleet-healthy" {
+        let runs = arg(args, "--runs").map_or(20, |v| v.parse().expect("--runs"));
+        let seconds = arg(args, "--sim-seconds").map_or(3.0, |v| v.parse().expect("--sim-seconds"));
+        let result = if sim_time {
+            simrun::healthy_runs::<N>(cfg, seconds, seed..seed + runs as u64)
+        } else {
+            healthy_runs::<N>(cfg, seconds, runs)
+        };
+        match result {
+            Ok(tally) => println!("{tally}"),
+            Err(e) => {
+                eprintln!("bus budget: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if mode == "fleet-estop" {
         let trials = arg(args, "--trials").map_or(20, |v| v.parse().expect("--trials"));
         let fault = match arg(args, "--fault").as_deref() {

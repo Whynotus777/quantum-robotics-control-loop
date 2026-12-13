@@ -33,6 +33,9 @@ pub struct SimOdriveConfig {
     pub heartbeat_period: Duration,
     /// Each periodic frame is sent up to this long after its nominal time.
     pub jitter: Duration,
+    /// Probability that a periodic frame is additionally late, by up to `late_delay`.
+    pub late_probability: f64,
+    pub late_delay: Duration,
     /// Probability that a periodic frame is lost on the bus.
     pub drop_probability: f64,
     pub seed: u64,
@@ -44,6 +47,8 @@ impl Default for SimOdriveConfig {
             estimate_period: Duration::from_millis(10),
             heartbeat_period: Duration::from_millis(100),
             jitter: Duration::ZERO,
+            late_probability: 0.0,
+            late_delay: Duration::ZERO,
             drop_probability: 0.0,
             seed: 1,
         }
@@ -56,7 +61,27 @@ impl SimOdriveConfig {
         self.estimate_period = self.estimate_period.div_f64(factor);
         self.heartbeat_period = self.heartbeat_period.div_f64(factor);
         self.jitter = self.jitter.div_f64(factor);
+        self.late_delay = self.late_delay.div_f64(factor);
         self
+    }
+
+    /// A drive with firmware timing noise: 1 ms of jitter on every periodic frame (the cyclic rates are set in whole
+    /// milliseconds) and 0.5 % of frames a further 0 to 3 ms late. ODrive publishes no timing spec for its cyclic CAN
+    /// messages, so both figures are assumptions, not measurements; they are set once here and not tuned to any result.
+    pub fn with_firmware_jitter(mut self) -> Self {
+        self.jitter = Duration::from_millis(1);
+        self.late_probability = 0.005;
+        self.late_delay = Duration::from_millis(3);
+        self
+    }
+
+    /// How long after its nominal time the next periodic frame goes out; draws one random number, or three for a late frame.
+    pub(crate) fn delay(&self, rng: &mut u64) -> Duration {
+        let mut delay = self.jitter.mul_f64(uniform(rng));
+        if self.late_probability > 0.0 && uniform(rng) < self.late_probability {
+            delay += self.late_delay.mul_f64(uniform(rng));
+        }
+        delay
     }
 }
 
@@ -221,9 +246,9 @@ impl Tick {
         }
     }
 
-    pub(crate) fn advance(&mut self, jitter: Duration, rand: f64) {
+    pub(crate) fn advance(&mut self, delay: Duration) {
         self.grid += self.period;
-        self.at = self.grid + jitter.mul_f64(rand);
+        self.at = self.grid + delay;
     }
 }
 
@@ -364,13 +389,11 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             let now = Instant::now();
             if now >= estimates.at {
                 self.emit_estimates();
-                let r = self.rand();
-                estimates.advance(self.cfg.jitter, r);
+                estimates.advance(self.cfg.delay(&mut self.rng));
             }
             if now >= heartbeats.at {
                 self.emit_heartbeats();
-                let r = self.rand();
-                heartbeats.advance(self.cfg.jitter, r);
+                heartbeats.advance(self.cfg.delay(&mut self.rng));
             }
         }
     }

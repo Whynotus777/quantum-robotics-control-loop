@@ -53,6 +53,45 @@ impl<const N: usize> FleetRun<N> {
     }
 }
 
+/// Repeated fault-free runs: how many of them tripped a detector (the loop e-stopped, or an axis was isolated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthyRuns {
+    pub runs: usize,
+    pub tripped: usize,
+}
+
+impl HealthyRuns {
+    pub fn rate(&self) -> f64 {
+        self.tripped as f64 / self.runs.max(1) as f64
+    }
+}
+
+impl fmt::Display for HealthyRuns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "healthy runs: {} of {} tripped ({:.1} %)",
+            self.tripped,
+            self.runs,
+            self.rate() * 100.0
+        )
+    }
+}
+
+/// [`run`] `runs` times on the wall clock, for the false-trip rate under whatever load the host carries.
+pub fn healthy_runs<const N: usize>(
+    cfg: RigConfig<N>,
+    sim_seconds: f64,
+    runs: usize,
+) -> Result<HealthyRuns, ShardError> {
+    let mut tripped = 0;
+    for _ in 0..runs {
+        let run = self::run(cfg, sim_seconds)?;
+        tripped += usize::from(run.report.estop_reason.is_some());
+    }
+    Ok(HealthyRuns { runs, tripped })
+}
+
 /// Runs `N` axes holding a sinusoid for `sim_seconds`; refused up front when `cfg` does not fit its bus. With `cfg.meter` the
 /// bus load is measured, otherwise the run is unmetered so its CPU time is the loop's alone.
 pub fn run<const N: usize>(cfg: RigConfig<N>, sim_seconds: f64) -> Result<FleetRun<N>, ShardError> {

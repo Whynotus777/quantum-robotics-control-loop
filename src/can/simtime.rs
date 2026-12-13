@@ -205,13 +205,13 @@ impl World {
                     (d.velocity / TAU) as f32,
                 ));
             }
-            d.estimates.advance(cfg.jitter, uniform(&mut self.rng));
+            d.estimates.advance(cfg.delay(&mut self.rng));
         }
         if d.heartbeats.at == now {
             if !d.muted.1 && uniform(&mut self.rng) >= cfg.drop_probability {
                 out[1] = Some(encode_heartbeat(node, d.axis.error, d.axis.state));
             }
-            d.heartbeats.advance(cfg.jitter, uniform(&mut self.rng));
+            d.heartbeats.advance(cfg.delay(&mut self.rng));
         }
         for frame in out.into_iter().flatten() {
             self.enqueue(bus, frame, false);
