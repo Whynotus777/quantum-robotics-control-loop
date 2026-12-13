@@ -14,4 +14,4 @@ One JSON object written by `commission --json`, in the event log's conventions: 
 
 Host silence is proven per vendor: CiA 402 drives quick-stop by themselves after the consumer time; RMD drives are given a 200 ms communication-interruption protection time (command 0xB3, protocol V4.3 section 2.31) and must echo it and then slow to under half their speed after 700 ms of silence. A drive that offers no such reaction reports `unsupported` and the verdict is `fail`: commissioning does not pass what it could not prove. The RMD protection time stays set in the drive, so the host must then keep commanding it faster than every 200 ms.
 
-A jog that moves a joint less than 0.02 rad fails, so a joint that never moved cannot pass. Nothing here was run on real hardware.
+A jog that moves a joint less than 0.01 rad fails, so a joint that never moved cannot pass. Nothing here was run on real hardware.

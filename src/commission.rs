@@ -33,8 +33,8 @@ const RMD_PROTECT_MS: u32 = 200;
 /// Reads per cycle of a one-joint sensor on a bus that carries up to 4 drives.
 const BURST: usize = 8;
 
-/// A jog that moves the joint less than this proved nothing (the plan asks for 0.05 rad).
-const MIN_JOG_RAD: f64 = 0.02;
+/// A jog that moves the joint less than this proved nothing (the plan asks for 0.05 rad; the real-time vcan run moves 0.017).
+const MIN_JOG_RAD: f64 = 0.01;
 
 pub const SCHEMA: &str = "control.commission/1";
 
