@@ -101,7 +101,98 @@ impl Detection {
     }
 }
 
+/// In which order frames queued at one node reach the bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxOrder {
+    /// The controller offers its lowest-id frame: SocketCAN with several transmit buffers that the driver orders by id, or one frame per node.
+    ById,
+    /// The host's transmit queue is first in, first out (SocketCAN's default queueing discipline): the loop enqueues one command per
+    /// axis in axis order each cycle, and a command waits behind every command enqueued before it, whatever its id.
+    HostFifo,
+}
+
 impl BusBudget {
+    /// [`Self::responses`] with the host's transmit order chosen.
+    pub fn responses_with(
+        &self,
+        axes: usize,
+        traffic: &AxisTraffic,
+        order: TxOrder,
+    ) -> Result<Responses, Overloaded> {
+        let mut r = self.responses(axes, traffic)?;
+        if order == TxOrder::HostFifo {
+            r.command = self.fifo_command_response(axes, traffic)?;
+        }
+        Ok(r)
+    }
+
+    /// Response of the last command of a cycle when the host queue is FIFO: it is enqueued behind the cycle's other commands, and
+    /// the oldest command still queued may be from an earlier cycle, so the queue is analysed as one FIFO stream of `axes` frames
+    /// per cycle whose instances are the commands in enqueue order; every drive frame can delay the frame at its head (the head may
+    /// be any axis's command), and a frame in flight blocks it.
+    fn fifo_command_response(
+        &self,
+        axes: usize,
+        traffic: &AxisTraffic,
+    ) -> Result<Duration, Overloaded> {
+        let bit = f64::from(self.bitrate_bps).recip();
+        let drives: Vec<(f64, f64)> = (0..axes)
+            .flat_map(|_| &traffic.background)
+            .map(|s| (self.equivalent_bits(s.len) * bit, s.hz.recip()))
+            .collect();
+        let (c, t) = (
+            self.equivalent_bits(traffic.command.len) * bit,
+            traffic.command.hz.recip(),
+        );
+        let n = axes as f64;
+        let blocking = drives.iter().map(|m| m.0).fold(c, f64::max);
+        // Longest the queue can hold a command, over every instance inside its busy period.
+        let fixpoint = |base: f64| {
+            let mut w = base;
+            for _ in 0..MAX_ITERATIONS {
+                let next = base
+                    + drives
+                        .iter()
+                        .map(|&(ck, tk)| ((w + bit) / tk).ceil() * ck)
+                        .sum::<f64>();
+                if (next - w).abs() < 1e-12 {
+                    return Ok(w);
+                }
+                if next > HORIZON_S {
+                    break;
+                }
+                w = next;
+            }
+            Err(Overloaded)
+        };
+        let busy = {
+            let mut b = blocking + n * c;
+            loop {
+                let next = blocking
+                    + (b / t).ceil() * n * c
+                    + drives
+                        .iter()
+                        .map(|&(ck, tk)| (b / tk).ceil() * ck)
+                        .sum::<f64>();
+                if (next - b).abs() < 1e-12 {
+                    break b;
+                }
+                if next > HORIZON_S {
+                    return Err(Overloaded);
+                }
+                b = next;
+            }
+        };
+        let instances = ((busy / t).ceil().max(1.0) * n) as usize;
+        (0..instances)
+            .try_fold(0.0f64, |worst, q| {
+                let queued = blocking + q as f64 * c;
+                let released = (q / axes) as f64 * t;
+                Ok(worst.max(fixpoint(queued)? + c - released))
+            })
+            .map(Duration::from_secs_f64)
+    }
+
     /// Worst-case responses of `axes` axes with `traffic` sharing this bus, or [`Overloaded`].
     pub fn responses(&self, axes: usize, traffic: &AxisTraffic) -> Result<Responses, Overloaded> {
         let streams: Vec<_> = traffic

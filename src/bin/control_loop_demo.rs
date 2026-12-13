@@ -44,6 +44,9 @@ use quantum_control_core::{
 };
 
 const JOINTS: usize = 3;
+/// How long a CAN run waits for every axis's first feedback before giving up.
+#[cfg(feature = "socketcan")]
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
 
@@ -139,6 +142,11 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
             .with_feedback_timeout(d.estimate_timeout());
     }
     let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), codec);
+    // Startup: the drives may not have streamed yet, and a read waits only a quarter period, so wait (bounded) for the first feedback.
+    if let Err(e) = sensor.wait_for_feedback(STARTUP_TIMEOUT) {
+        eprintln!("CAN startup on {ifname}: {}", e.kind);
+        std::process::exit(1);
+    }
     run_loop(
         cfg,
         &mut sensor,
@@ -312,19 +320,27 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
             std::process::exit(2);
         }
     };
+    let preset =
+        (arg(args, "--preset").as_deref() == Some("fd-24x3")).then(RigConfig::<24>::fd_24x3);
+    if arg(args, "--preset").is_some() && (preset.is_none() || N != 24) {
+        eprintln!("--preset fd-24x3 is the only preset, and needs --axes 24");
+        std::process::exit(2);
+    }
     let cfg = RigConfig::<N> {
         policy,
-        loop_hz,
-        budget: bus_budget(args, mode == "fleet-plan"),
-        buses,
-        detection: detection(args),
+        loop_hz: preset.as_ref().map_or(loop_hz, |p| p.loop_hz),
+        budget: preset
+            .as_ref()
+            .map_or(bus_budget(args, mode == "fleet-plan"), |p| p.budget),
+        buses: preset.as_ref().map_or(buses, |p| p.buses),
+        detection: preset.as_ref().map_or(detection(args), |p| p.detection),
         meter: mode == "fleet-load",
         node: drive_node(args),
         rt: rt_config(args),
         ..Default::default()
     };
     if mode == "fleet-plan" {
-        let a = plan::<N>(&cfg.budget, buses, loop_hz, &cfg.detection);
+        let a = plan::<N>(&cfg.budget, cfg.buses, cfg.loop_hz, &cfg.detection);
         for (bus, (axes, load)) in a.loads.iter().enumerate() {
             println!(
                 "bus {bus}: {axes:>2} axes, worst case {:6.1} kbit/s = {:5.1} % of {:.0} kbit/s",

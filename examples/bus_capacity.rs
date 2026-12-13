@@ -5,6 +5,7 @@ use std::time::Duration;
 use quantum_control_core::can::bus_load::{AxisTraffic, BusBudget};
 use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::odrive::ODrive;
+use quantum_control_core::can::queuing::TxOrder;
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
 
 const LIMIT: Duration = Duration::from_millis(20);
@@ -110,4 +111,47 @@ fn main() {
         }
     }
     command_responses();
+    tx_orders();
+}
+
+/// Worst command response with the host queue served by id and first in, first out, for the fullest classic and FD buses.
+fn tx_orders() {
+    let codec = ODrive::<1>::new([1]).expect("node id");
+    let traffic = codec.traffic(1000.0, &Detection::FAST_1KHZ);
+    println!();
+    println!("| 1 kHz FAST_1KHZ config | Axes per bus | Command by id | Command, host FIFO | Drive estimates / heartbeat (FIFO does not change them) |");
+    println!("|---|---|---|---|---|");
+    for (name, budget, axes) in [
+        (
+            "classic 1 Mbit/s, 6 buses",
+            BusBudget::new(1_000_000, MAX_BUS_UTILISATION),
+            4,
+        ),
+        (
+            "FD 1 / 5 Mbit/s, 3 buses (fd-24x3)",
+            BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION),
+            8,
+        ),
+        (
+            "FD 1 / 5 Mbit/s, 6 axes per bus",
+            BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION),
+            6,
+        ),
+    ] {
+        let by_id = budget
+            .responses_with(axes, &traffic, TxOrder::ById)
+            .expect("converges");
+        let fifo = budget
+            .responses_with(axes, &traffic, TxOrder::HostFifo)
+            .expect("converges");
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        println!(
+            "| {name} | {axes} | {:.2} ms | {:.2} ms ({:+.2}) | {:.2} / {:.2} ms |",
+            ms(by_id.command),
+            ms(fifo.command),
+            ms(fifo.command) - ms(by_id.command),
+            ms(by_id.background[0]),
+            ms(by_id.background[1]),
+        );
+    }
 }

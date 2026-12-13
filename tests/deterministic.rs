@@ -128,6 +128,32 @@ fn twenty_four_axes_on_six_buses_at_1_khz_meet_the_bound() {
 }
 
 #[test]
+fn the_fd_24x3_preset_fits_its_buses_passes_check_queuing_and_meets_the_bound() {
+    let cfg = RigConfig::<24>::fd_24x3();
+    let codec = ODrive::<24>::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
+    let traffic = codec.traffic(cfg.loop_hz, &cfg.detection);
+    let assignment = assign::<24>(&cfg.budget, cfg.buses, &traffic).expect("fd-24x3 fits");
+    let bounds = cfg.detection.bounds(cfg.loop_hz, assignment.stop_delay);
+    assert_eq!(assignment.buses(), 3);
+    for &(axes, load) in &assignment.loads {
+        assert_eq!(axes, 8);
+        assert!(load.utilisation <= MAX_BUS_UTILISATION, "{load:?}");
+        cfg.detection
+            .check_queuing(
+                &cfg.budget,
+                axes,
+                &codec.traffic(cfg.loop_hz, &cfg.detection),
+            )
+            .expect("queuing stays inside the detector tolerance");
+    }
+    assert!(
+        bounds.estimates_lost.max(bounds.heartbeat_lost) < LIMIT,
+        "{bounds}"
+    );
+    assert!(bounds.axis_error < LIMIT, "{bounds}");
+}
+
+#[test]
 fn a_config_beyond_a_buss_capacity_is_refused_and_the_buses_it_needs_are_named() {
     let codec = ODrive::<1>::new([1]).expect("node id");
     let traffic = codec.traffic(1000.0, &Detection::FAST_1KHZ);

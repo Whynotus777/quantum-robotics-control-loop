@@ -33,6 +33,15 @@ jobs:
       - name: SocketCAN over vcan (kernel SO_TIMESTAMPNS stamps must be present, not the read-time fallback)
         run: scripts/run_vcan.sh
 
+      - name: The vcan demo starts cleanly 20 times in a row
+        run: |
+          pass=0
+          for i in $(seq 20); do
+            if scripts/run_vcan.sh > "$RUNNER_TEMP/vcan-$i.log" 2>&1; then pass=$((pass + 1)); else tail -5 "$RUNNER_TEMP/vcan-$i.log"; fi
+          done
+          echo "vcan demo: $pass of 20 consecutive runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$pass" -eq 20 ]
+
       - name: Real-time rig, 500 Hz FAST vs 1 kHz FAST_1KHZ under busy loops
         run: |
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited

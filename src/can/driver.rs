@@ -129,6 +129,35 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         self
     }
 
+    /// Startup phase: reads until every live joint has reported feedback once, for at most `timeout`, then restarts the
+    /// silence clocks and forgets that sample, so the loop's first read waits for feedback newer than its own start. Fails with
+    /// `"no feedback at startup"` if the timeout passes, and with the drive's own error if a read fails for another reason.
+    pub fn wait_for_feedback(&mut self, timeout: Duration) -> Result<(), IoError> {
+        let deadline = self.now() + timeout;
+        while self.last.is_none() {
+            match self.read() {
+                Ok(_) => break,
+                Err(e) if e.kind != "no CAN feedback yet" => return Err(e),
+                Err(_) if self.now() >= deadline => {
+                    return Err(IoError {
+                        kind: "no feedback at startup",
+                    })
+                }
+                Err(_) => {}
+            }
+        }
+        let now = self.now();
+        self.since = now;
+        self.horizon.fill(now);
+        self.last_health = [now; N];
+        self.last_feedback = [now; N];
+        self.last_read = now;
+        self.last_grace = None;
+        self.fresh = 0;
+        self.last = None;
+        Ok(())
+    }
+
     /// Under `AxisGroups` isolates the group of `joint`; otherwise fails the read with `kind`.
     fn contain(&self, joint: usize, kind: &'static str) -> Result<(), IoError> {
         let FaultPolicy::AxisGroups(groups) = self.policy else {

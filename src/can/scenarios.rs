@@ -62,6 +62,19 @@ pub struct RigConfig<const N: usize> {
     pub rt: Option<RtConfig>,
 }
 
+impl RigConfig<24> {
+    /// The named preset `fd-24x3`: 24 axes at 1 kHz on 3 CAN FD buses (1 Mbit/s arbitration, 5 Mbit/s data, 8 axes each), FAST_1KHZ detection.
+    pub fn fd_24x3() -> Self {
+        Self {
+            loop_hz: 1000.0,
+            detection: Detection::FAST_1KHZ,
+            budget: BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION),
+            buses: 3,
+            ..Self::default()
+        }
+    }
+}
+
 impl<const N: usize> Default for RigConfig<N> {
     fn default() -> Self {
         Self {

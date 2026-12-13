@@ -91,6 +91,44 @@ fn no_feedback_yet_is_an_error_not_a_sample() {
 }
 
 #[test]
+fn startup_waits_for_the_first_feedback_of_every_joint_and_leaves_nothing_stale() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        send_all(&mut drive, None);
+        drive
+    });
+    let began = Instant::now();
+    sensor.wait_for_feedback(Duration::from_secs(2)).unwrap();
+    assert!(
+        began.elapsed() >= Duration::from_millis(50),
+        "returned before the feedback was sent"
+    );
+    let mut drive = sender.join().unwrap();
+    assert_eq!(
+        sensor.read().unwrap_err().kind,
+        "no CAN feedback yet",
+        "the startup sample is not reused"
+    );
+    send_all(&mut drive, None);
+    assert_eq!(sensor.read().unwrap().values, POSITIONS);
+}
+
+#[test]
+fn startup_fails_with_its_own_error_when_no_feedback_arrives_in_time() {
+    let (mut sensor, ..) = rig();
+    let began = Instant::now();
+    assert_eq!(
+        sensor
+            .wait_for_feedback(Duration::from_millis(40))
+            .unwrap_err()
+            .kind,
+        "no feedback at startup"
+    );
+    assert!(began.elapsed() >= Duration::from_millis(40));
+}
+
+#[test]
 fn a_drive_fault_is_a_read_error() {
     let (mut sensor, _motor, mut drive, _hub) = rig();
     drive.send(&GenericV1.encode_fault(0)).unwrap();
