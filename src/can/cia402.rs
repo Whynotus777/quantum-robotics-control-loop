@@ -354,7 +354,7 @@ impl<const N: usize> JointCodec for Cia402<N> {
 
     /// The host heartbeat (NMT state operational) that the drives' consumer heartbeat time watches.
     fn heartbeat_frame(&self, _joint: usize, cycle: u64) -> Option<Frame> {
-        (cycle % self.heartbeat_every == 0)
+        matches!(cycle % self.heartbeat_every, 0)
             .then(|| can_frame(HEARTBEAT + HOST_NODE, 1, [0x05, 0, 0, 0, 0, 0, 0, 0]))
     }
 }
