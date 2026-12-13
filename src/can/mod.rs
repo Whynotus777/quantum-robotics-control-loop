@@ -5,6 +5,7 @@
 //! loop's traits on top. A vendor codec (CubeMars AK, MyActuator RMD-X, ODrive, ...) is one more module implementing [`JointCodec`].
 
 pub mod ak_servo;
+pub mod bringup;
 pub mod bus_load;
 pub mod cubemars;
 pub mod detection;
