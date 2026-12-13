@@ -122,6 +122,8 @@ struct Shared {
     heartbeats: AtomicU64,
     dropped: AtomicU64,
     applied: AtomicU64,
+    /// Watchdog expiries so far (an enabled watchdog that timed out on an axis in closed loop).
+    watchdog_trips: AtomicU64,
     /// Bit i set once axis i has sent an estimate (first word) and a heartbeat (second).
     reported: [AtomicU64; 2],
 }
@@ -177,6 +179,7 @@ impl SimOdrive {
             heartbeats: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             applied: AtomicU64::new(0),
+            watchdog_trips: AtomicU64::new(0),
             reported: [AtomicU64::new(0), AtomicU64::new(0)],
         });
         let thread = thread::spawn({
@@ -218,6 +221,11 @@ impl SimOdrive {
     /// When the first Estop frame reached each axis.
     pub fn estop_times(&self) -> Vec<Option<Instant>> {
         self.shared.estop_at.lock().expect("estop_at").clone()
+    }
+
+    /// How many times a watchdog expired so far.
+    pub fn watchdog_trips(&self) -> u64 {
+        self.shared.watchdog_trips.load(Relaxed)
     }
 
     pub fn stats(&self) -> SimOdriveStats {
@@ -459,6 +467,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         for (axis, dog) in self.axes.iter_mut().zip(&self.dogs) {
             let late = dog.fed.is_some_and(|f| now.duration_since(f) > dog.timeout);
             if dog.enabled && late && axis.state == AxisState::ClosedLoopControl {
+                self.shared.watchdog_trips.fetch_add(1, Relaxed);
                 axis.error |= WATCHDOG_EXPIRED;
                 any |= axis.idle_if_faulted();
             }

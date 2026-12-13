@@ -75,8 +75,13 @@ fn start(vendor: &str, ids: [u8; 3]) -> Drives {
     Drives::Stepped(stop, Some(thread))
 }
 
-/// Runs the binary against a layout of `vendor` joints with ids 1..=`joints`; returns the exit code and the parsed report.
-fn commission(tag: &str, vendor: &str, joints: u8, extra: &[&str]) -> (i32, serde_json::Value) {
+/// Runs the binary against a layout of `vendor` joints with ids 1..=`joints`; returns the exit code and the parsed report, or why there is none.
+fn commission(
+    tag: &str,
+    vendor: &str,
+    joints: u8,
+    extra: &[&str],
+) -> Result<(i32, serde_json::Value), String> {
     let dir = std::env::temp_dir();
     let layout = dir.join(format!("commission_{tag}.layout"));
     let json = dir.join(format!("commission_{tag}.json"));
@@ -100,9 +105,11 @@ fn commission(tag: &str, vendor: &str, joints: u8, extra: &[&str]) -> (i32, serd
         .arg(&json)
         .args(extra)
         .status()
-        .expect("run commission");
-    let doc = serde_json::from_str(&std::fs::read_to_string(&json).expect("json written")).unwrap();
-    (status.code().unwrap(), doc)
+        .map_err(|e| format!("run commission: {e}"))?;
+    let text =
+        std::fs::read_to_string(&json).map_err(|e| format!("no report written ({status}): {e}"))?;
+    let doc = serde_json::from_str(&text).map_err(|e| format!("report is not JSON: {e}"))?;
+    Ok((status.code().unwrap_or(-1), doc))
 }
 
 fn statuses(doc: &serde_json::Value) -> Vec<(String, String)> {
@@ -119,70 +126,129 @@ fn statuses(doc: &serde_json::Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn expect(doc: &serde_json::Value, want: &[(&str, &str)]) {
-    let got = statuses(doc);
+/// Every stage that did not pass, with its detail and each failing joint's, so a log tail names what broke.
+fn failing(doc: &serde_json::Value) -> String {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_string();
+    let mut out = String::new();
+    for s in doc["stages"].as_array().into_iter().flatten() {
+        if s["status"] == "pass" {
+            continue;
+        }
+        out += &format!(
+            "  stage {} {}: {}\n",
+            text(&s["stage"]),
+            text(&s["status"]),
+            text(&s["detail"])
+        );
+        for j in s["joints"].as_array().into_iter().flatten() {
+            if j["status"] != "pass" {
+                out += &format!(
+                    "    joint {} id {} {}: {}\n",
+                    j["joint"],
+                    j["id"],
+                    text(&j["status"]),
+                    text(&j["detail"])
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Checks the exit code, the verdict and the stage-by-stage statuses, and says which differ.
+fn judge(
+    (code, doc): &(i32, serde_json::Value),
+    want_code: i32,
+    verdict: &str,
+    want: &[(&str, &str)],
+) -> Result<(), String> {
     let want: Vec<_> = want
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-    assert_eq!(got, want, "{doc}");
+    let got = statuses(doc);
+    if *code == want_code && doc["verdict"] == verdict && got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "exit {code} (want {want_code}), verdict {} (want {verdict}), stages {got:?}\n{}",
+        doc["verdict"],
+        failing(doc)
+    ))
+}
+
+/// Runs one case, prints its PASS or FAIL line (with the failing stages) at once, and records a failure for the final assertion.
+fn case(name: &str, failures: &mut Vec<String>, run: impl FnOnce() -> Result<(), String>) {
+    match run() {
+        Ok(()) => println!("CASE {name}: PASS"),
+        Err(why) => {
+            println!("CASE {name}: FAIL\n{why}");
+            failures.push(format!("{name}\n{why}"));
+        }
+    }
 }
 
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn the_binary_commissions_each_simulated_vendor_on_vcan() {
-    let all = |last: &'static str, silence: &'static str| {
+    let all = |silence: &'static str| {
         [
             ("scan", "pass"),
             ("firmware", "pass"),
-            ("configure", last),
+            ("configure", "pass"),
             ("confirm", "pass"),
             ("jog", "pass"),
             ("host_silence", silence),
             ("safe_stop", "pass"),
         ]
     };
-    {
+    let mut failures = Vec::new();
+    case("cia402", &mut failures, || {
         let _drives = start("cia402", [1, 2, 3]);
-        let (code, doc) = commission("cia402", "cia402", 3, &[]);
-        assert_eq!(
-            (code, doc["verdict"].as_str(), doc["schema"].as_str()),
-            (0, Some("pass"), Some("control.commission/1")),
-            "{doc}"
-        );
-        assert_eq!(doc["confirmed"], "assumed_yes");
-        expect(&doc, &all("pass", "pass"));
-    }
-    {
+        let run = commission("cia402", "cia402", 3, &[])?;
+        judge(&run, 0, "pass", &all("pass"))?;
+        let doc = &run.1;
+        if doc["schema"] != "control.commission/1" || doc["confirmed"] != "assumed_yes" {
+            return Err(format!(
+                "schema {} confirmed {}",
+                doc["schema"], doc["confirmed"]
+            ));
+        }
+        Ok(())
+    });
+    // The RMD drive takes the protection time (0xB3) and cuts its output when the host goes silent.
+    case("rmd", &mut failures, || {
         let _drives = start("rmd", [1, 2, 3]);
-        let (code, doc) = commission("rmd", "rmd", 3, &[]);
-        // The RMD drive takes the protection time (0xB3) and cuts its output when the host goes silent.
-        assert_eq!((code, doc["verdict"].as_str()), (0, Some("pass")), "{doc}");
-        expect(&doc, &all("pass", "pass"));
-    }
-    {
+        judge(&commission("rmd", "rmd", 3, &[])?, 0, "pass", &all("pass"))
+    });
+    // Given the build's endpoint file the watchdog is set and proved, so the rig passes; without it (the unit tests) host silence stays unsupported.
+    case("odrive", &mut failures, || {
         let _drives = start("odrive", [1, 2, 3]);
-        // Given the build's endpoint file the watchdog is set and proved, so the rig passes; without it (the unit tests) host silence stays unsupported.
         let file = std::env::temp_dir().join("odrive_sim_flat_endpoints.json");
-        std::fs::write(&file, sim_flat_endpoints_json()).expect("write the sim endpoints file");
-        let (code, doc) = commission(
+        std::fs::write(&file, sim_flat_endpoints_json())
+            .map_err(|e| format!("write the sim endpoints file: {e}"))?;
+        let run = commission(
             "odrive",
             "odrive",
             3,
-            &["--endpoints", file.to_str().expect("utf-8 path")],
-        );
-        assert_eq!((code, doc["verdict"].as_str()), (0, Some("pass")), "{doc}");
-        expect(&doc, &all("pass", "pass"));
-    }
-    {
-        // The bus has node 3 but the layout names only 1 and 2: refused before any motion.
+            &["--endpoints", file.to_str().ok_or("path is not utf-8")?],
+        )?;
+        judge(&run, 0, "pass", &all("pass"))
+    });
+    // The bus has node 3 but the layout names only 1 and 2: refused before any motion.
+    case("unknown_node", &mut failures, || {
         let _drives = start("cia402", [1, 2, 3]);
-        let (code, doc) = commission("unknown", "cia402", 2, &[]);
-        assert_eq!(
-            (code, doc["verdict"].as_str()),
-            (2, Some("refused")),
-            "{doc}"
-        );
-        expect(&doc, &[("scan", "fail")]);
-    }
+        judge(
+            &commission("unknown", "cia402", 2, &[])?,
+            2,
+            "refused",
+            &[("scan", "fail")],
+        )
+    });
+    assert!(
+        failures.is_empty(),
+        "{} of 4 cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

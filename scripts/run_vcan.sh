@@ -16,7 +16,7 @@ for ifc in "$CAN_IF" "$CAN_IF2"; do
 done
 
 cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission
-cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan -- --ignored --test-threads=1
+cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan -- --ignored --test-threads=1 --nocapture
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
 for vendor in generic ak rmd ak-servo cia402; do
@@ -114,15 +114,21 @@ drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
 layout="$(mktemp)"; report="$(mktemp)"
 { printf 'layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n'
   for i in 0 1 2; do printf 'joint %s cia402 id=%s mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n' "$i" "$((i + 1))"; done; } >"$layout"
-echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >/dev/null || { echo "FAIL: commission exit status $?" >&2; exit 1; }
+out="$(mktemp)"
+echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" || { code=$?; echo "commission output:" >&2; cat "$out" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
 kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
 python3 - "$report" <<'PY' || { echo "FAIL: commission report" >&2; exit 1; }
 import json, sys
 r = json.load(open(sys.argv[1]))
-assert r["schema"] == "control.commission/1" and r["verdict"] == "pass" and r["confirmed"] == "typed", r
+for s in r["stages"]:
+    if s["status"] != "pass":
+        print("  stage %s %s: %s" % (s["stage"], s["status"], s["detail"]), file=sys.stderr)
+        for j in s["joints"]:
+            if j["status"] != "pass":
+                print("    joint %s id %s %s: %s" % (j["joint"], j["id"], j["status"], j["detail"]), file=sys.stderr)
+assert r["schema"] == "control.commission/1" and r["verdict"] == "pass" and r["confirmed"] == "typed", "verdict %s confirmed %s" % (r["verdict"], r["confirmed"])
 assert [s["stage"] for s in r["stages"]] == ["scan", "firmware", "configure", "confirm", "jog", "host_silence", "safe_stop"]
-assert all(s["status"] == "pass" for s in r["stages"]), r
 print("commission: typed confirm, all 7 stages pass on the simulated CiA 402 bus")
 PY
-rm -f "$layout" "$report"
+rm -f "$layout" "$report" "$out"
 echo "OK: commission over $CAN_IF"

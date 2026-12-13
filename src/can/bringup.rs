@@ -119,15 +119,33 @@ pub fn first_motion<S: SensorInput<1>, M: MotorOutput<1>>(
 /// `first_motion` on any clock, so a simulation can step virtual time instead of waiting on the wall clock.
 pub fn first_motion_with<K: Clock, S: SensorInput<1>, M: MotorOutput<1>>(
     clock: &K,
+    sensor: S,
+    motor: &mut M,
+    plan: &Plan,
+) -> Result<Outcome, Refused> {
+    first_motion_timed(
+        clock,
+        sensor,
+        motor,
+        plan,
+        SafetyConfig::default().sensor_timeout,
+    )
+}
+
+/// [first_motion_with] with the age at which feedback counts as stale: a drive that reports every 10 ms (an ODrive's default) needs more than the default 10 ms, which any jitter exceeds.
+pub fn first_motion_timed<K: Clock, S: SensorInput<1>, M: MotorOutput<1>>(
+    clock: &K,
     mut sensor: S,
     motor: &mut M,
     plan: &Plan,
+    sensor_timeout: Duration,
 ) -> Result<Outcome, Refused> {
     let first = sensor.read().map_err(|e| Refused::NoFeedback(e.kind))?;
     let start = first.values[0];
     let safety = SafetyConfig {
         max_command: plan.torque_cap_nm,
         max_delta_per_cycle: plan.torque_cap_nm / (plan.hz * RAMP.as_secs_f64()),
+        sensor_timeout,
         ..SafetyConfig::default()
     };
     let mut controller = PdController::<1>::uniform(KP, KD);

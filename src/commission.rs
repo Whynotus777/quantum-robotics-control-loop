@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::can::bringup::{first_motion_with, Plan};
+use crate::can::bringup::{first_motion_timed, Plan};
 use crate::can::cia402::{
     config_writes, configure, read_object, tripped, Cia402, STATE_MASK_HIGH, SW_ENABLED,
 };
@@ -407,6 +407,73 @@ impl<S: SensorInput<1>, B: CommandBus, C: JointCodec> SensorInput<1> for Beat<S,
     }
 }
 
+/// How long a stage may only read before it feeds the drive's command watchdog: half of [PROTECT_MS].
+const KEEPALIVE_AFTER: Duration = Duration::from_millis(PROTECT_MS as u64 / 2);
+
+/// When the host last wrote a command, shared by the wrappers of one stage so the sensor side knows how long the motor side has been quiet.
+#[derive(Clone)]
+struct LastWrite(Arc<std::sync::Mutex<std::time::Instant>>);
+
+impl LastWrite {
+    fn new(now: std::time::Instant) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(now)))
+    }
+
+    fn set(&self, now: std::time::Instant) {
+        *self.0.lock().expect("last write") = now;
+    }
+
+    fn quiet_for(&self, now: std::time::Instant) -> Duration {
+        now.saturating_duration_since(*self.0.lock().expect("last write"))
+    }
+}
+
+/// A motor that notes the time of every write.
+struct Noting<M, K> {
+    inner: M,
+    last: LastWrite,
+    clock: K,
+}
+
+impl<M: MotorOutput<N>, K: Clock, const N: usize> MotorOutput<N> for Noting<M, K> {
+    fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
+        self.last.set(self.clock.now());
+        self.inner.write(command)
+    }
+
+    fn emergency_stop(&mut self) -> Result<(), IoError> {
+        self.inner.emergency_stop()
+    }
+
+    fn bus_bits(&self) -> u64 {
+        self.inner.bus_bits()
+    }
+}
+
+/// The one keepalive of every stage that reads without writing: once [KEEPALIVE_AFTER] has passed since the last write, a read also sends the codec's settle frame of every joint (a zero torque for an ODrive, whose watchdog every command feeds; nothing for vendors that need none), so a drive with its watchdog on is not left to time out between phases.
+struct Feeding<S, B, C, K, const N: usize> {
+    inner: S,
+    bus: B,
+    codec: C,
+    last: LastWrite,
+    clock: K,
+}
+
+impl<S: SensorInput<N>, B: CommandBus, C: JointCodec, K: Clock, const N: usize> SensorInput<N>
+    for Feeding<S, B, C, K, N>
+{
+    fn read(&mut self) -> Result<Sample<N>, IoError> {
+        let now = self.clock.now();
+        if self.last.quiet_for(now) >= KEEPALIVE_AFTER {
+            for f in (0..N).filter_map(|j| self.codec.settle_frame(j)) {
+                let _ = self.bus.send(&f);
+            }
+            self.last.set(now);
+        }
+        self.inner.read()
+    }
+}
+
 /// A one-joint sensor that stops the jog (as a sensor error, which e-stops it) when the joint decelerates faster than its limit, judged over five fresh samples.
 struct DecelGuard<S> {
     inner: S,
@@ -446,18 +513,34 @@ struct Jog<'a, S: Site> {
 }
 
 impl<S: Site> Visit<1> for Jog<'_, S> {
+    /// A jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run once more; the report says so.
     fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
+        match self.attempt(codec.clone(), &pre) {
+            Err(e) if e.contains("DeadlineMisses") => self
+                .attempt(codec, &pre)
+                .map(|d| format!("{d} (second attempt: the host missed a deadline on the first)")),
+            r => r,
+        }
+    }
+}
+
+impl<S: Site> Jog<'_, S> {
+    fn attempt<C: JointCodec + Clone>(&self, codec: C, pre: &[Frame]) -> Result<String, String> {
         let o = self.opts;
         let clock = self.site.clock();
         let (rx, mut tx) = self.site.pair()?;
-        arm::<_, _, _, 1>(&codec, &mut tx, &clock, o.hz, &pre)?;
+        arm::<_, _, _, 1>(&codec, &mut tx, &clock, o.hz, pre)?;
         let mut sensor =
             CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz));
         sensor
             .wait_for_feedback(Duration::from_secs(2))
             .map_err(|e| format!("no feedback: {}", e.kind))?;
-        let mut motor =
-            CanMotor::<_, _, 1>::new(tx, codec.clone()).with_modes([ControlMode::Torque]);
+        let last = LastWrite::new(clock.now());
+        let mut motor = Noting {
+            inner: CanMotor::<_, _, 1>::new(tx, codec.clone()).with_modes([ControlMode::Torque]),
+            last: last.clone(),
+            clock: self.site.clock(),
+        };
         let plan = Plan {
             torque_cap_nm: o.torque_cap_nm,
             delta_rad: 0.05,
@@ -467,7 +550,13 @@ impl<S: Site> Visit<1> for Jog<'_, S> {
         };
         let worst = Arc::new(AtomicU64::new(0));
         let beat = Beat {
-            inner: Burst(sensor),
+            inner: Feeding {
+                inner: Burst(sensor),
+                bus: self.site.pair()?.1,
+                codec: codec.clone(),
+                last,
+                clock: self.site.clock(),
+            },
             bus: self.site.pair()?.1,
             codec: codec.clone(),
             cycle: 0,
@@ -478,8 +567,14 @@ impl<S: Site> Visit<1> for Jog<'_, S> {
             history: Vec::new(),
             worst: worst.clone(),
         };
-        let out = first_motion_with(&clock, guard, &mut motor, &plan)
-            .map_err(|r| format!("refused before moving: {r:?}"))?;
+        let out = first_motion_timed(
+            &clock,
+            guard,
+            &mut motor,
+            &plan,
+            Duration::from_secs_f64(FEEDBACK_STALE_S),
+        )
+        .map_err(|r| format!("refused before moving: {r:?}"))?;
         let decel = f64::from_bits(worst.load(Relaxed));
         let moved = format!(
             "moved {:.3} rad at most inside a {} rad window, decel {decel:.2} against {} rad/s^2",

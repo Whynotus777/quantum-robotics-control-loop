@@ -26,9 +26,10 @@ impl Site for Mem {
     }
 }
 
-fn commission(drive_honours_watchdog: bool, endpoints: Option<&str>) -> Report {
+/// The report and how many times the simulated drives' watchdogs expired during the run.
+fn commission_counting(drive_honours_watchdog: bool, endpoints: Option<&str>) -> (Report, u64) {
     let hub = MemHub::new();
-    let _drives = SimOdrive::spawn(
+    let drives = SimOdrive::spawn(
         hub.endpoint(),
         [1, 2, 3],
         shared_plant::<3>(0.02, 0.05),
@@ -50,9 +51,15 @@ fn commission(drive_honours_watchdog: bool, endpoints: Option<&str>) -> Report {
         yes: true,
         endpoints: endpoints.map(String::from),
         scan_seconds: 0.5,
+        hz: 250.0,
         ..Options::default()
     };
-    run(&Mem(hub), &layout, &opts, "mem", &mut |_| true)
+    let report = run(&Mem(hub), &layout, &opts, "mem", &mut |_| true);
+    (report, drives.watchdog_trips())
+}
+
+fn commission(drive_honours_watchdog: bool, endpoints: Option<&str>) -> Report {
+    commission_counting(drive_honours_watchdog, endpoints).0
 }
 
 #[test]
@@ -101,4 +108,17 @@ fn an_endpoint_file_of_another_build_is_refused_before_anything_is_written() {
     assert!(r
         .to_json()
         .contains("the endpoints file is for firmware 0.6.11"));
+}
+
+#[test]
+fn every_stage_feeds_a_200_ms_watchdog_so_only_the_silence_proof_trips_it() {
+    let (r, trips) = commission_counting(true, Some(&sim_flat_endpoints_json()));
+    let all: Vec<_> = r.stages.iter().map(|s| (s.name, s.status.name())).collect();
+    assert!(
+        all.iter().all(|(_, s)| *s != "fail"),
+        "{all:?} {}",
+        r.to_json()
+    );
+    // One expiry per joint, each the host-silence stage's own doing; a stage that left a drive unfed would add more.
+    assert_eq!(trips, 3, "{all:?}");
 }
