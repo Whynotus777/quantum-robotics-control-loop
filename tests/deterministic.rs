@@ -50,7 +50,7 @@ fn table<const N: usize>(buses: usize, bus_policy: bool, seed: u64) -> Vec<Isola
 
 fn gate<const N: usize>(buses: usize) {
     for bus_policy in [false, true] {
-        let on_bus_zero = (N / buses + usize::from(N % buses > 0)).min(N);
+        let on_bus_zero = N.div_ceil(buses);
         for run in table::<N>(buses, bus_policy, SEED) {
             println!("{run}");
             let worst = quantile(&run.latencies, 1.0);
