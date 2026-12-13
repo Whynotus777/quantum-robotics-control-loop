@@ -56,6 +56,8 @@ struct Axis {
     aborted: bool,
     /// How many times the drive reacted to a silent host by leaving its running state.
     aborts: u32,
+    /// How many RPDOs (host commands) the drive has accepted.
+    rpdos: u32,
 }
 
 impl Axis {
@@ -148,6 +150,7 @@ impl<const N: usize> SimCia402<N> {
             rpdo_last: None,
             aborted: false,
             aborts: 0,
+            rpdos: 0,
         };
         Self {
             ids,
@@ -189,6 +192,23 @@ impl<const N: usize> SimCia402<N> {
     /// How many times joint 'joint' left its running state because the host fell silent.
     pub fn aborts(&self, joint: usize) -> u32 {
         self.inner.lock().expect("sim").axes[joint].aborts
+    }
+
+    /// Each axis as the drive itself sees it (power state, NMT started, last controlword, RPDOs accepted, reactions to a silent host), for a failing test to print.
+    pub fn report(&self) -> String {
+        let g = self.inner.lock().expect("sim");
+        let line = |(j, a): (usize, &Axis)| {
+            format!(
+                "joint {j} id {}: {:?}, nmt started {}, controlword {:#06x}, {} RPDOs accepted, {} silent-host reactions",
+                self.ids[j], a.state, a.operational, a.controlword, a.rpdos, a.aborts
+            )
+        };
+        g.axes
+            .iter()
+            .enumerate()
+            .map(line)
+            .collect::<Vec<_>>()
+            .join("\n  ")
     }
 
     pub fn operational(&self, joint: usize) -> bool {
@@ -287,6 +307,7 @@ impl<const N: usize> DriveSide for SimCia402<N> {
                 return None;
             }
             a.rpdo_seen = true;
+            a.rpdos += 1;
             let d = &f.data;
             a.apply(u16::from_le_bytes([d[0], d[1]]));
             let u = self.units[j];

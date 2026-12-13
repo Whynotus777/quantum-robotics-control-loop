@@ -28,12 +28,29 @@ enum Drives {
     /// Held so that dropping it stops the simulated axes.
     #[allow(dead_code)]
     Odrive(SimOdrive),
-    Stepped(Arc<AtomicBool>, Option<JoinHandle<()>>),
+    /// The thread's stop flag and handle, and for a CiA 402 rig a handle on the simulated drives for [Drives::report].
+    Stepped(
+        Arc<AtomicBool>,
+        Option<JoinHandle<()>>,
+        Option<SimCia402<3>>,
+    ),
+}
+
+impl Drives {
+    /// What each simulated CiA 402 drive saw (state, accepted RPDOs, silent-host reactions); empty for other rigs.
+    fn report(&self) -> String {
+        match self {
+            Self::Stepped(_, _, Some(sim)) => {
+                format!("\n  drives as they saw it:\n  {}", sim.report())
+            }
+            _ => String::new(),
+        }
+    }
 }
 
 impl Drop for Drives {
     fn drop(&mut self) {
-        if let Self::Stepped(stop, thread) = self {
+        if let Self::Stepped(stop, thread, _) = self {
             stop.store(true, Relaxed);
             if let Some(t) = thread.take() {
                 let _ = t.join();
@@ -55,9 +72,14 @@ fn start(vendor: &str, ids: [u8; 3]) -> Drives {
             },
         ));
     }
+    let mut sim = None;
     let side: Box<dyn DriveSide + Send> = match vendor {
         "rmd" => Box::new(Rmd::new(ids, RMD_X8_NM_PER_A, 0).unwrap()),
-        _ => Box::new(SimCia402::new(ids, [Units::new(5.0); 3]).with_heartbeat(20)),
+        _ => {
+            let cia = SimCia402::new(ids, [Units::new(5.0); 3]).with_heartbeat(20);
+            sim = Some(cia.clone());
+            Box::new(cia)
+        }
     };
     let stop = Arc::new(AtomicBool::new(false));
     let thread = std::thread::spawn({
@@ -73,7 +95,7 @@ fn start(vendor: &str, ids: [u8; 3]) -> Drives {
             }
         }
     });
-    Drives::Stepped(stop, Some(thread))
+    Drives::Stepped(stop, Some(thread), sim)
 }
 
 /// Runs the binary against a layout of `vendor` joints with ids 1..=`joints`; returns the exit code and the parsed report, or why there is none.
@@ -219,9 +241,9 @@ fn the_binary_commissions_each_simulated_vendor_on_vcan() {
     };
     let mut failures = Vec::new();
     case("cia402", &mut failures, || {
-        let _drives = start("cia402", [1, 2, 3]);
+        let drives = start("cia402", [1, 2, 3]);
         let run = commission("cia402", "cia402", 3, &[])?;
-        judge(&run, 0, "pass", &all("pass"))?;
+        judge(&run, 0, "pass", &all("pass")).map_err(|e| e + &drives.report())?;
         let doc = &run.1;
         if doc["schema"] != "control.commission/1" || doc["confirmed"] != "assumed_yes" {
             return Err(format!(
