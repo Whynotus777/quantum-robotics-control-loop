@@ -47,6 +47,14 @@ impl Detection {
         heartbeat_tolerance: 1.8,
     };
 
+    /// [`FAST`] periods for a 1 kHz loop, whose 1 ms tick leaves room for 2.9 and 2.4 periods of silence (14.5 ms and 14.4 ms): every
+    /// fault class is guaranteed in under 20 ms on up to 4 axes per bus, which is all a 1 Mbit/s bus carries at 1 kHz.
+    pub const FAST_1KHZ: Self = Self {
+        estimate_tolerance: 2.9,
+        heartbeat_tolerance: 2.4,
+        ..Self::FAST
+    };
+
     /// Silence after which a joint's estimates count as lost.
     pub fn estimate_timeout(&self) -> Duration {
         self.estimate_period.mul_f64(self.estimate_tolerance)

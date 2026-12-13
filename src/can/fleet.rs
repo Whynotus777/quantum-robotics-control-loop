@@ -18,6 +18,7 @@ use super::scenarios::{plan, Rig, RigConfig};
 use super::shard::ShardError;
 use super::sim_odrive::SimOdrive;
 use super::simtime::Injection;
+use crate::rt;
 use crate::{run_loop, LoopReport, StopFlag};
 
 /// Frames and bits the bus really carried, per simulated second.
@@ -96,6 +97,9 @@ pub fn healthy_runs<const N: usize>(
 /// bus load is measured, otherwise the run is unmetered so its CPU time is the loop's alone.
 pub fn run<const N: usize>(cfg: RigConfig<N>, sim_seconds: f64) -> Result<FleetRun<N>, ShardError> {
     let mut rig = Rig::<N>::build(cfg)?;
+    if let Some(rt) = cfg.rt {
+        rt::enter(&rt);
+    }
     let (loop_cfg, mut controller, mut guard) = (
         rig.loop_config(sim_seconds),
         rig.controller(),

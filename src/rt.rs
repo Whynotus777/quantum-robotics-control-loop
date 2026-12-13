@@ -15,6 +15,9 @@ pub struct RtConfig {
     pub priority: i32,
     /// Pin the thread to this CPU.
     pub cpu: Option<usize>,
+    /// The pinned CPU is reserved for this thread (isolated, or all other work confined elsewhere), so pin even when
+    /// SCHED_FIFO is denied.
+    pub isolated: bool,
 }
 
 /// What each step of [`enter`] achieved; `Err` holds the OS error, e.g. "Operation not permitted".
@@ -56,13 +59,15 @@ impl fmt::Display for RtOutcome {
 /// Applies `cfg` to the calling thread, pre-faults its stack, logs one structured warning (standard §5) per denied
 /// step and returns what was granted. Never fails: the loop runs either way, only with weaker timing guarantees.
 ///
-/// Pinning is skipped when SCHED_FIFO is denied: on a CPU that is not isolated, a pinned normal-priority thread
+/// Pinning is skipped when SCHED_FIFO is denied unless the CPU is [`isolated`](RtConfig::isolated): on a CPU that is not isolated, a pinned normal-priority thread
 /// cannot migrate away from other work, and measured worse than an unpinned one (see RT.md).
 pub fn enter(cfg: &RtConfig) -> RtOutcome {
     let fifo = sys::set_fifo(cfg.priority);
     let affinity = match (cfg.cpu, &fifo) {
-        (Some(_), Err(_)) => Err("skipped: pinning without SCHED_FIFO measured worse".to_string()),
-        (Some(cpu), Ok(())) => sys::pin_to_cpu(cpu),
+        (Some(_), Err(_)) if !cfg.isolated => {
+            Err("skipped: pinning without SCHED_FIFO measured worse".to_string())
+        }
+        (Some(cpu), _) => sys::pin_to_cpu(cpu),
         (None, _) => Ok(()),
     };
     let outcome = RtOutcome {
@@ -104,6 +109,13 @@ pub fn thread_cpu_time() -> Duration {
 /// The highest-numbered CPU this process may run on, a good default for a dedicated loop CPU.
 pub fn default_cpu() -> Option<usize> {
     sys::allowed_cpus().into_iter().max()
+}
+
+/// The second-highest allowed CPU, a default for the simulated drives so they never share the loop's.
+pub fn default_drive_cpu() -> Option<usize> {
+    let mut cpus = sys::allowed_cpus();
+    cpus.sort_unstable();
+    cpus.iter().rev().nth(1).copied()
 }
 
 /// Sleeps to `deadline` with `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`, which cannot oversleep by the time
@@ -245,6 +257,7 @@ mod tests {
             enter(&RtConfig {
                 priority: 0,
                 cpu: None,
+                isolated: false,
             })
         })
         .join()
@@ -263,6 +276,7 @@ mod tests {
                 enter(&RtConfig {
                     priority: 0,
                     cpu: Some(cpu),
+                    isolated: false,
                 }),
                 before,
                 sys::allowed_cpus(),
@@ -272,6 +286,23 @@ mod tests {
         .unwrap();
         assert!(outcome.affinity.is_err());
         assert_eq!(before, after, "the thread kept its cpu mask");
+    }
+
+    #[test]
+    fn an_isolated_cpu_is_pinned_even_when_fifo_is_denied() {
+        let cpu = default_cpu().expect("an allowed cpu");
+        let (outcome, after) = thread::spawn(move || {
+            let outcome = enter(&RtConfig {
+                priority: 0,
+                cpu: Some(cpu),
+                isolated: true,
+            });
+            (outcome, sys::allowed_cpus())
+        })
+        .join()
+        .unwrap();
+        assert!(outcome.fifo.is_err() && outcome.affinity.is_ok());
+        assert_eq!(after, [cpu]);
     }
 
     #[test]

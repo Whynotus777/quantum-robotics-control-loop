@@ -16,6 +16,7 @@ use super::odrive::{
     decode_host, encode_estimates, encode_heartbeat, AxisState, HostMsg, ESTOP_REQUESTED,
 };
 use super::{Frame, FrameBus};
+use crate::rt::{self, RtConfig};
 use crate::sim::{SharedMotor, SimMotor, SimSensor};
 use crate::traits::{MotorOutput, SensorInput};
 
@@ -39,6 +40,8 @@ pub struct SimOdriveConfig {
     /// Probability that a periodic frame is lost on the bus.
     pub drop_probability: f64,
     pub seed: u64,
+    /// Real-time scheduling for the drive thread, which stands in for hardware that never waits for the host's scheduler.
+    pub rt: Option<RtConfig>,
 }
 
 impl Default for SimOdriveConfig {
@@ -51,6 +54,7 @@ impl Default for SimOdriveConfig {
             late_delay: Duration::ZERO,
             drop_probability: 0.0,
             seed: 1,
+            rt: None,
         }
     }
 }
@@ -369,6 +373,9 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
     }
 
     fn run(mut self) {
+        if let Some(rt) = self.cfg.rt {
+            rt::enter(&rt);
+        }
         let start = Instant::now();
         let mut estimates = Tick::new(self.cfg.estimate_period, start);
         let mut heartbeats = Tick::new(self.cfg.heartbeat_period, start);

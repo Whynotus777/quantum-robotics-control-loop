@@ -125,7 +125,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-173 tests (plus 2 ignored vcan tests, and 5 over real descriptors with `--features socketcan`), all passing locally and in CI:
+174 tests (plus 2 ignored vcan tests, and 5 over real descriptors with `--features socketcan`), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -147,7 +147,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/can_bus.rs` | 10 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint, and an ODrive axis error in a heartbeat tripping the same e-stop. |
 | `tests/sim_odrive.rs` | 8 | The simulated drive (idle until armed, axis error and Clear_Errors, latched Estop, rates and drops), then the loop through the ODrive codec: step response against the direct-sim path, a compressed soak with jitter and lost frames, heartbeat-loss e-stop with latency, axis-error e-stop with latency. |
 | `tests/socket_multibus.rs` | 5 | The multi-bus SocketCAN path over socketpair file descriptors (needs @--features socketcan@): a read takes the frame of whichever bus has one and times out when none does, a sharded sensor and motor use each joint's own bus, a flooded bus 0 delays bus 1's frame by one frame instead of its backlog, a deep backlog on one bus does not keep a read from a complete sample, and a frame carries the instant it arrived. |
-| `tests/deterministic.rs` | 10 | The simulated-time gate: every fault class under 20 ms and inside its computed bound at 12 / 2, 12 / 4 and 24 / 4 under both policies with exactly the policy's axes stopped, healthy runs never tripping and never above the computed bus load, a seed repeating its figures exactly, a 50 and 80 ms start-up backlog isolating nothing, a second loop stall inside the grace window isolating nothing, a dead drive behind a backlog isolated within its bound, and a 40 and 60 ms host stall isolating nothing (catch-up commands coalesced), and drives with assumed firmware noise and frames up to 4 ms late tripping nothing under FAST but tripping under a single 1.8 tolerance. |
+| `tests/deterministic.rs` | 11 | The simulated-time gate: every fault class under 20 ms and inside its computed bound at 12 / 2, 12 / 4 and 24 / 4 under both policies with exactly the policy's axes stopped, healthy runs never tripping and never above the computed bus load, a seed repeating its figures exactly, a 50 and 80 ms start-up backlog isolating nothing, a second loop stall inside the grace window isolating nothing, a dead drive behind a backlog isolated within its bound, and a 40 and 60 ms host stall isolating nothing (catch-up commands coalesced), and drives with assumed firmware noise and frames up to 4 ms late tripping nothing under FAST but tripping under a single 1.8 tolerance, and 24 axes on 6 buses at 1 kHz inside their bounds. |
 | `tests/can_vcan.rs` | 1 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
 | doctest | 1 | The quickstart in the crate docs. |
 
@@ -455,6 +455,62 @@ Host load, wall clock (`scripts/load_stress.sh`: 8 busy loops on 8 cores, health
 | 2.1 / 1.8 (FAST now) | 7 of 50 (14 %) |
 
 The split does **not** fix this: under busy loops the threaded simulated drives are descheduled for several milliseconds, the same as late frames of 5 ms and more, which no tolerance under the 20 ms bound can absorb. Those are the rig's drive threads, not a real drive (a real drive's timer does not wait for the host's scheduler), but the trade is plain: the detection bound is the silence timeout plus 2 loop ticks plus bus time, so a longer tolerance for host-side stalls costs guaranteed latency one for one. What would buy slack without breaking 20 ms: fewer axes per bus (at 3 axes the bound has 2.6 ms spare), or a faster loop (each 1 ms of tick is 2 ms of bound).
+
+### Real-time rig and a 1 kHz loop (`--rt`, `--detect fast1k --loop-hz 1000`)
+
+**Real-time flags for the fleet rig.** `--rt` now reaches the wall-clock fleet runs (`fleet-healthy`, `fleet-load`, `fleet-estop`), not only the soak: the loop thread gets SCHED_FIFO `--rt-prio` (80), `mlockall` and a pinned CPU (`--rt-cpu`, default the highest allowed), and the simulated drive thread, which stands in for hardware that never waits for the host, gets priority `--rt-prio + 10` on its own CPU (`--rt-drive-cpu`, default the second highest). `--rt-isolated` declares those CPUs reserved, so pinning is applied even when SCHED_FIFO is denied. Each step that is denied logs one JSON `rt_degraded` warning from its own thread and the run continues. In the library: `RigConfig::rt` for the loop, `SimOdriveConfig::rt` for the drives.
+
+**What this box allows, tried:** SCHED_FIFO is refused (`Operation not permitted`: RLIMIT_RTPRIO is 0, no CAP_SYS_NICE; `chrt -f 1 true` fails the same way), `mlockall` fails with `Cannot allocate memory` (RLIMIT_MEMLOCK), CPU pinning works. So "RT on" here means the fall-back path plus pinning; real SCHED_FIFO and memory locking are **not** tested and need the RT Linux machine.
+
+**1 kHz loop.** Commands double, so a 1 Mbit/s bus carries at most 4 axes at 1 kHz (6 axes need 86.7 % against the 70 % limit; the config is refused, as is 12 on 2 buses), and 24 axes need 6 buses. Worst-case load per bus at 4 axes: 578 kbit/s (57.8 %), at 3: 433.5 kbit/s (43.4 %). The 1 ms tick takes 2 ms off every bound, which buys tolerance (`Detection::FAST_1KHZ`: 2.9 estimate and 2.4 heartbeat periods, valid for up to 4 axes per bus):
+
+| Loop / axes per bus | Tolerance (estimates / heartbeat) | Bounds (estimates / heartbeat) | Silence tolerated beyond the period (estimates / heartbeat) | Largest tolerances under 20 ms |
+|---|---|---|---|---|
+| 500 Hz / 6 | 2.1 / 1.8 | 19.5 / 19.8 ms | 5.5 / 4.8 ms | 2.2 / 1.8 |
+| 500 Hz / 4 | 2.1 / 1.8 | 17.9 / 18.2 ms | 5.5 / 4.8 ms | 2.5 / 2.1 |
+| 500 Hz / 3 | 2.1 / 1.8 | 17.1 / 17.4 ms | 5.5 / 4.8 ms | 2.7 / 2.2 |
+| **1 kHz / 4** | 2.9 / 2.4 | 19.9 / 19.8 ms | 9.5 / 8.4 ms | 2.9 / 2.4 |
+| 1 kHz / 3 | 2.9 / 2.4 | 19.1 / 19.0 ms | 9.5 / 8.4 ms | 3.1 / 2.5 |
+
+Simulated isolation latency at 1 kHz with FAST_1KHZ (release, 30 phases, seed 1 and worst of 8 seeds; the gate `twenty_four_axes_on_six_buses_at_1_khz_meet_the_bound` holds every row inside its bound):
+
+| Axes / buses | Policy | Fault | Simulated p50 / p99 / max, seed 1 | Worst of 8 seeds | Bound |
+|---|---|---|---|---|---|
+| 12 / 3 | all axes | axis error | 4.1 / 6.3 / 6.5 ms | 6.8 | 10.4 |
+| 12 / 3 | all axes | lost estimates | 12.0 / 14.9 / 15.0 ms | 15.5 | 19.9 |
+| 12 / 3 | all axes | lost heartbeat | 12.3 / 15.1 / 15.2 ms | 15.5 | 19.8 |
+| 12 / 3 | bus | axis error | 4.4 / 6.3 / 6.5 ms | 6.9 | 10.4 |
+| 12 / 3 | bus | lost estimates | 12.0 / 14.9 / 15.0 ms | 15.4 | 19.9 |
+| 12 / 3 | bus | lost heartbeat | 12.3 / 15.0 / 15.1 ms | 15.4 | 19.8 |
+| 24 / 6 | all axes | axis error | 4.1 / 6.2 / 6.5 ms | 6.8 | 10.4 |
+| 24 / 6 | all axes | lost estimates | 12.0 / 14.9 / 15.0 ms | 15.5 | 19.9 |
+| 24 / 6 | all axes | lost heartbeat | 12.3 / 15.0 / 15.2 ms | 15.5 | 19.8 |
+| 24 / 6 | bus | axis error | 4.4 / 6.3 / 6.5 ms | 6.9 | 10.4 |
+| 24 / 6 | bus | lost estimates | 12.0 / 14.9 / 15.0 ms | 15.4 | 19.9 |
+| 24 / 6 | bus | lost heartbeat | 12.3 / 15.0 / 15.1 ms | 15.4 | 19.8 |
+
+Healthy false trips with the assumed drive noise (`--fw-jitter`, `--late-ms`), 24 axes, 40 simulated 3 s runs per cell:
+
+| Setting | 3 ms late | 4 ms | 5 ms | 6 ms | 8 ms | 10 ms |
+|---|---|---|---|---|---|---|
+| 500 Hz, 4 buses (6 axes each), FAST 2.1 / 1.8 | 0 % | 0 % | 30 % | 100 % | 100 % | 100 % |
+| 1 kHz, 6 buses, FAST 2.1 / 1.8 | 0 % | 0 % | 47.5 % | 100 % | 100 % | 100 % |
+| **1 kHz, 6 buses, FAST_1KHZ 2.9 / 2.4** | 0 % | 0 % | 0 % | 0 % | 0 % | 100 % |
+
+The 1 kHz gain is the tolerance, not the rate: the same 2.1 / 1.8 at 1 kHz is no better than at 500 Hz. FAST_1KHZ rides out frames up to about 8 ms late against about 4 ms.
+
+Healthy wall-clock runs under 8 busy loops (`scripts/load_stress.sh`), 24 axes, 30 runs of 3 s per row, shared box (other jobs ran too; load average 6 to 13 with the loops):
+
+| Setup | Healthy runs tripped |
+|---|---|
+| 500 Hz, FAST, 4 buses, busy loops on all 8 cores (earlier batch: 7 of 50, 14 %) | 9 of 30 (30 %) |
+| same with `--rt` (SCHED_FIFO and mlockall denied, so only the fall-back) | 4 of 30 (13 %) |
+| **1 kHz, FAST_1KHZ, 6 buses, busy loops on all 8 cores** | **0 of 30 (0 %)** |
+| 500 Hz, FAST, busy loops confined to cpus 0-5 | 2 of 30 (7 %) |
+| same, loop on cpu 7 and drives on cpu 6 (`--rt --rt-isolated`, no SCHED_FIFO) | 0 of 30 (0 %) |
+| 1 kHz, FAST_1KHZ, busy loops on cpus 0-5, loop and drives pinned (`--rt --rt-isolated`) | 3 of 30 (10 %) |
+
+Read with care: the two rows of the same effective setting (500 Hz FAST, all cores busy) differ, 30 % and 13 %, so run-to-run spread on this shared box is that large; the only clear signal is 1 kHz with the longer tolerances unpinned, 0 of 30. The pinned rows are inconclusive: other jobs on the box can still land on cpus 6 and 7, and the pinned 1 kHz row tripped 3 times where the unpinned one did not. What this does not show: SCHED_FIFO and `mlockall` on a real RT kernel, an isolated CPU (`isolcpus`, `nohz_full`), and any real CAN interface; those need the RT Linux/CAN machine.
 
 ### Step response (`examples/step_response.rs`)
 

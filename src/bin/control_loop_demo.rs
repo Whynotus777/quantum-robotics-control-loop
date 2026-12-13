@@ -34,6 +34,7 @@ use quantum_control_core::can::bus_load::BusBudget;
 use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
 use quantum_control_core::can::shard::{assign, Assignment};
+use quantum_control_core::can::sim_odrive::SimOdriveConfig;
 use quantum_control_core::can::ODrive;
 use quantum_control_core::rt::{self, RtConfig};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
@@ -242,13 +243,14 @@ fn bus_budget(args: &[String], plan: bool) -> BusBudget {
     }
 }
 
-/// Drive signal timing: `--detect default|fast` (10/100 ms or 5/6 ms estimate/heartbeat periods), then `--est-ms`, `--hb-ms`, `--misses` (both streams) and `--est-misses` / `--hb-misses` override.
+/// Drive signal timing: `--detect default|fast|fast1k` (10/100 ms or 5/6 ms estimate/heartbeat periods; fast1k is fast with the longer tolerances a 1 kHz loop allows), then `--est-ms`, `--hb-ms`, `--misses` (both streams) and `--est-misses` / `--hb-misses` override.
 fn detection(args: &[String]) -> Detection {
     let mut d = match arg(args, "--detect").as_deref() {
         None | Some("default") => Detection::ODRIVE_DEFAULT,
         Some("fast") => Detection::FAST,
+        Some("fast1k") => Detection::FAST_1KHZ,
         Some(other) => {
-            eprintln!("--detect {other:?}: use default or fast");
+            eprintln!("--detect {other:?}: use default, fast or fast1k");
             std::process::exit(2);
         }
     };
@@ -287,7 +289,6 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
     use quantum_control_core::can::driver::FaultPolicy;
     use quantum_control_core::can::fleet::{healthy_runs, isolation, run, Fault};
     use quantum_control_core::can::scenarios::{RigConfig, LOOP_HZ};
-    use quantum_control_core::can::sim_odrive::SimOdriveConfig;
     use quantum_control_core::can::simrun;
 
     let loop_hz = arg(args, "--loop-hz").map_or(LOOP_HZ, |v| v.parse().expect("--loop-hz"));
@@ -316,15 +317,8 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
         buses,
         detection: detection(args),
         meter: mode == "fleet-load",
-        node: if args.iter().any(|a| a == "--fw-jitter") {
-            let mut node = SimOdriveConfig::default().with_firmware_jitter();
-            if let Some(ms) = arg(args, "--late-ms") {
-                node.late_delay = Duration::from_millis(ms.parse().expect("--late-ms"));
-            }
-            node
-        } else {
-            SimOdriveConfig::default()
-        },
+        node: drive_node(args),
+        rt: rt_config(args),
         ..Default::default()
     };
     if mode == "fleet-plan" {
@@ -442,6 +436,31 @@ fn rt_config(args: &[String]) -> Option<RtConfig> {
         cpu: arg(args, "--rt-cpu")
             .map(|v| v.parse().expect("--rt-cpu"))
             .or_else(rt::default_cpu),
+        isolated: args.iter().any(|a| a == "--rt-isolated"),
+    })
+}
+
+/// The simulated drives of a fleet run: exact unless `--fw-jitter` (with `--late-ms`) adds assumed firmware timing noise, real-time under `--rt`.
+fn drive_node(args: &[String]) -> SimOdriveConfig {
+    let mut node = SimOdriveConfig::default();
+    if args.iter().any(|a| a == "--fw-jitter") {
+        node = node.with_firmware_jitter();
+        if let Some(ms) = arg(args, "--late-ms") {
+            node.late_delay = Duration::from_millis(ms.parse().expect("--late-ms"));
+        }
+    }
+    node.rt = drive_rt(args, rt_config(args));
+    node
+}
+
+/// The simulated drives under `--rt`: above the loop in priority and on their own CPU (`--rt-drive-cpu`), as hardware that never waits for the host.
+fn drive_rt(args: &[String], rt: Option<RtConfig>) -> Option<RtConfig> {
+    rt.map(|loop_rt| RtConfig {
+        priority: (loop_rt.priority + 10).min(99),
+        cpu: arg(args, "--rt-drive-cpu")
+            .map(|v| v.parse().expect("--rt-drive-cpu"))
+            .or_else(rt::default_drive_cpu),
+        ..loop_rt
     })
 }
 

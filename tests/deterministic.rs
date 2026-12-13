@@ -23,10 +23,18 @@ const SEED: u64 = 7;
 const FAULTS: [Fault; 3] = [Fault::AxisError, Fault::EstimatesLost, Fault::HeartbeatLost];
 
 fn config<const N: usize>(buses: usize, bus_policy: bool) -> RigConfig<N> {
+    config_at(buses, bus_policy, 500.0, Detection::FAST)
+}
+
+fn config_at<const N: usize>(
+    buses: usize,
+    bus_policy: bool,
+    loop_hz: f64,
+    detection: Detection,
+) -> RigConfig<N> {
     let budget = BusBudget::new(1_000_000, MAX_BUS_UTILISATION);
-    let detection = Detection::FAST;
     let codec = ODrive::<N>::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
-    let bus_of = assign::<N>(&budget, buses, &codec.traffic(500.0, &detection))
+    let bus_of = assign::<N>(&budget, buses, &codec.traffic(loop_hz, &detection))
         .expect("fits")
         .bus_of;
     RigConfig {
@@ -37,11 +45,21 @@ fn config<const N: usize>(buses: usize, bus_policy: bool) -> RigConfig<N> {
         },
         buses,
         detection,
+        loop_hz,
         ..Default::default()
     }
 }
 
 fn table<const N: usize>(buses: usize, bus_policy: bool, seed: u64) -> Vec<Isolation> {
+    table_at(buses, bus_policy, seed, config::<N>)
+}
+
+fn table_at<const N: usize>(
+    buses: usize,
+    bus_policy: bool,
+    seed: u64,
+    config: fn(usize, bool) -> RigConfig<N>,
+) -> Vec<Isolation> {
     let label = if bus_policy {
         "fault's bus"
     } else {
@@ -49,15 +67,19 @@ fn table<const N: usize>(buses: usize, bus_policy: bool, seed: u64) -> Vec<Isola
     };
     FAULTS
         .map(|fault| {
-            isolation(config::<N>(buses, bus_policy), fault, label, TRIALS, seed).expect("fits")
+            isolation(config(buses, bus_policy), fault, label, TRIALS, seed).expect("fits")
         })
         .into()
 }
 
 fn gate<const N: usize>(buses: usize) {
+    gate_with(buses, config::<N>);
+}
+
+fn gate_with<const N: usize>(buses: usize, config: fn(usize, bool) -> RigConfig<N>) {
     for bus_policy in [false, true] {
         let on_bus_zero = N.div_ceil(buses);
-        for run in table::<N>(buses, bus_policy, SEED) {
+        for run in table_at::<N>(buses, bus_policy, SEED, config) {
             println!("{run}");
             let worst = quantile(&run.latencies, 1.0);
             assert!(worst <= run.bound && run.bound < LIMIT, "{run}");
@@ -96,6 +118,13 @@ fn twelve_axes_on_four_buses_meet_the_bound() {
 #[test]
 fn twenty_four_axes_on_four_buses_meet_the_bound() {
     gate::<24>(4);
+}
+
+#[test]
+fn twenty_four_axes_on_six_buses_at_1_khz_meet_the_bound() {
+    gate_with(6, |buses, bus_policy| {
+        config_at::<24>(buses, bus_policy, 1000.0, Detection::FAST_1KHZ)
+    });
 }
 
 #[test]

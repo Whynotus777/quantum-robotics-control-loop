@@ -58,6 +58,8 @@ pub struct RigConfig<const N: usize> {
     pub policy: FaultPolicy<N>,
     /// Count every frame sent (costs CPU per send, so leave off when timing the loop).
     pub meter: bool,
+    /// Real-time scheduling for the thread that runs the loop (the drives' is `node.rt`); applied by the wall-clock fleet runs.
+    pub rt: Option<RtConfig>,
 }
 
 impl<const N: usize> Default for RigConfig<N> {
@@ -71,6 +73,7 @@ impl<const N: usize> Default for RigConfig<N> {
             buses: 1,
             policy: FaultPolicy::AllAxes,
             meter: false,
+            rt: None,
         }
     }
 }
