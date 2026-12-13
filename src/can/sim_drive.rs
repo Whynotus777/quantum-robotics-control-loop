@@ -29,6 +29,8 @@ pub struct SimDrive<const N: usize> {
     motor: SharedMotor<N>,
     sensor: SimSensor<N>,
     target: [JointCommand; N],
+    /// Per joint, the torque (N m) a jammed mechanism makes the drive draw while the joint is pinned against a stop; 0 for none.
+    jam_nm: [f64; N],
 }
 
 impl<const N: usize> SimDrive<N> {
@@ -39,12 +41,19 @@ impl<const N: usize> SimDrive<N> {
             motor: SharedMotor(plant.clone()),
             sensor: SimSensor::new(plant),
             target: [JointCommand::default(); N],
+            jam_nm: [0.0; N],
         }
     }
 
-    /// Puts a mechanical hard stop under joint `joint` at `at_rad`, for homing tests.
-    pub fn with_hard_stop(self, joint: usize, at_rad: f64) -> Self {
-        self.motor.0.lock().expect("plant poisoned").hard_stop[joint] = Some(at_rad);
+    /// Puts mechanical hard stops around joint `joint` at `lower_rad` and `upper_rad`, for homing tests.
+    pub fn with_hard_stops(self, joint: usize, lower_rad: f64, upper_rad: f64) -> Self {
+        self.motor.0.lock().expect("plant poisoned").stops[joint] = (lower_rad, upper_rad);
+        self
+    }
+
+    /// Makes joint `joint` draw at least `nm` in the direction it pushes whenever it is pinned against a stop, as a seized or jammed mechanism does.
+    pub fn with_jam(mut self, joint: usize, nm: f64) -> Self {
+        self.jam_nm[joint] = nm;
         self
     }
 
@@ -75,7 +84,13 @@ impl<const N: usize> SimDrive<N> {
         }
         self.motor.write(&torque)?;
         let s = self.sensor.read()?;
-        for (j, &torque_nm) in torque.iter().enumerate() {
+        let pinned = |j: usize| self.motor.0.lock().is_ok_and(|p| p.pinned(j));
+        for (j, &applied) in torque.iter().enumerate() {
+            let torque_nm = if pinned(j) && applied != 0.0 {
+                applied.signum() * applied.abs().max(self.jam_nm[j])
+            } else {
+                applied
+            };
             let fb = JointFeedback {
                 position_rad: s.values[j],
                 velocity_rad_s: s.velocities[j],

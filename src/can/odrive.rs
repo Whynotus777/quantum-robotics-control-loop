@@ -30,6 +30,7 @@ use super::{
 
 const CMD_HEARTBEAT: u32 = 0x01;
 const CMD_ESTOP: u32 = 0x02;
+const CMD_RX_SDO: u32 = 0x04;
 const CMD_SET_AXIS_STATE: u32 = 0x07;
 const CMD_CLEAR_ERRORS: u32 = 0x18;
 const CMD_ENCODER_ESTIMATES: u32 = 0x09;
@@ -87,12 +88,20 @@ pub struct ODrive<const N: usize> {
     nodes: [u8; N],
     /// Torque per amp of measured Iq at the joint (N m/A); 1 until set, so torque readings are amps until then.
     nm_per_amp: [f64; N],
+    /// The flat-endpoint id of `axis.config.can.iq_msg_rate_ms` and the period to set it to, once known: `arm` then writes it so the drive streams Get_Iq.
+    iq_stream: Option<(u16, u32)>,
 }
 
 impl<const N: usize> ODrive<N> {
     /// Rejects the unaddressed id `0x3f`, ids above it, and duplicates.
     pub fn new(nodes: [u8; N]) -> Result<Self, &'static str> {
         Self::build(nodes, [1.0; N])
+    }
+
+    /// Makes `arm` also write `iq_msg_rate_ms` (flat-endpoint id `endpoint` of the drive's firmware) to `rate_ms`, so every axis streams its measured current (Get_Iq) and `Sample::torques` is filled.
+    pub fn with_iq_stream(mut self, endpoint: u16, rate_ms: u32) -> Self {
+        self.iq_stream = Some((endpoint, rate_ms));
+        self
     }
 
     /// `new` with each joint's torque constant, so Get_Iq readings become N m.
@@ -113,7 +122,11 @@ impl<const N: usize> ODrive<N> {
                 return Err("duplicate node id");
             }
         }
-        Ok(Self { nodes, nm_per_amp })
+        Ok(Self {
+            nodes,
+            nm_per_amp,
+            iq_stream: None,
+        })
     }
 
     /// Set_Axis_State, e.g. `ClosedLoopControl` to arm and `Idle` to disarm.
@@ -247,7 +260,15 @@ impl<const N: usize> JointCodec for ODrive<N> {
     }
 
     fn arm(&self, joint: usize, mode: ControlMode) -> Vec<Frame> {
-        self.arm_frames(joint, mode).to_vec()
+        let mut frames = self.arm_frames(joint, mode).to_vec();
+        if let Some((endpoint, rate_ms)) = self.iq_stream {
+            let mut data = [0; 8];
+            data[0] = 1;
+            data[1..3].copy_from_slice(&endpoint.to_le_bytes());
+            data[4..].copy_from_slice(&rate_ms.to_le_bytes());
+            frames.insert(0, frame(id(self.nodes[joint], CMD_RX_SDO), &data));
+        }
+        frames
     }
 
     fn feedback_filters(&self) -> Vec<(u32, u32)> {
@@ -333,6 +354,11 @@ pub enum HostMsg {
         input_mode: u32,
     },
     ClearErrors,
+    /// RxSdo write of a 32-bit parameter: the endpoint id comes from the firmware's flat_endpoints.json.
+    WriteParam {
+        endpoint: u16,
+        value: u32,
+    },
 }
 
 /// Drive side: `(node id, message)` for a host frame this crate encodes; `None` for anything else.
@@ -363,6 +389,10 @@ pub fn decode_host(f: &Frame) -> Option<(u8, HostMsg)> {
             torque_ff_nm: milli_at(6),
         },
         (CMD_CLEAR_ERRORS, _) => HostMsg::ClearErrors,
+        (CMD_RX_SDO, 8) if f.data[0] == 1 => HostMsg::WriteParam {
+            endpoint: u16::from_le_bytes([f.data[1], f.data[2]]),
+            value: u32_at(4),
+        },
         _ => return None,
     };
     Some((node, msg))
@@ -374,6 +404,14 @@ pub fn encode_heartbeat(node: u8, axis_error: u32, state: AxisState) -> Frame {
     data[..4].copy_from_slice(&axis_error.to_le_bytes());
     data[4] = state as u8;
     frame(id(node, CMD_HEARTBEAT), &data)
+}
+
+/// Drive side: a node's Get_Iq frame (A).
+pub fn encode_iq(node: u8, setpoint_a: f32, measured_a: f32) -> Frame {
+    let mut data = [0; 8];
+    data[..4].copy_from_slice(&setpoint_a.to_le_bytes());
+    data[4..].copy_from_slice(&measured_a.to_le_bytes());
+    frame(id(node, CMD_GET_IQ), &data)
 }
 
 /// Drive side: a node's Get_Encoder_Estimates frame (turns, turns/s).

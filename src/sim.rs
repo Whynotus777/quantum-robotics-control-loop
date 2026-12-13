@@ -23,8 +23,8 @@ pub struct SimMotor<const N: usize> {
     pub fail_writes: bool,
     /// External torque per joint (e.g. gravity or a push), applied even after an e-stop.
     pub disturbance: [f64; N],
-    /// A mechanical hard stop per joint: the position cannot go below it.
-    pub hard_stop: [Option<f64>; N],
+    /// Mechanical hard stops per joint, (lower, upper) rad: the position cannot leave this range.
+    pub stops: [(f64, f64); N],
 }
 
 impl<const N: usize> SimMotor<N> {
@@ -42,7 +42,7 @@ impl<const N: usize> SimMotor<N> {
             estopped: false,
             fail_writes: false,
             disturbance: [0.0; N],
-            hard_stop: [None; N],
+            stops: [(f64::NEG_INFINITY, f64::INFINITY); N],
         }
     }
 
@@ -76,14 +76,22 @@ impl<const N: usize> SimMotor<N> {
                 let a = (u + self.disturbance[i] - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
-                if let Some(stop) = self.hard_stop[i] {
-                    if self.position[i] < stop {
-                        self.position[i] = stop;
-                        self.velocity[i] = self.velocity[i].max(0.0);
-                    }
+                let (lower, upper) = self.stops[i];
+                if self.position[i] < lower {
+                    self.position[i] = lower;
+                    self.velocity[i] = self.velocity[i].max(0.0);
+                } else if self.position[i] > upper {
+                    self.position[i] = upper;
+                    self.velocity[i] = self.velocity[i].min(0.0);
                 }
             }
         }
+    }
+
+    /// Whether joint `joint` rests against one of its stops.
+    pub fn pinned(&self, joint: usize) -> bool {
+        let (lower, upper) = self.stops[joint];
+        self.position[joint] <= lower || self.position[joint] >= upper
     }
 
     pub fn position(&self) -> [f64; N] {

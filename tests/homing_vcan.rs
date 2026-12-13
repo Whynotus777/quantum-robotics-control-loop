@@ -29,7 +29,7 @@ fn run(method: Method, stop: Option<f64>) -> (Homed, f64) {
         thread::spawn(move || {
             let mut sim = SimDrive::<1>::new(Box::new(GenericV1));
             if let Some(at) = stop {
-                sim = sim.with_hard_stop(0, at);
+                sim = sim.with_hard_stops(0, at, f64::INFINITY);
             }
             let mut next = Instant::now();
             while alive.load(Ordering::SeqCst) {

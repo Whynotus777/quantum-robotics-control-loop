@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::bus_load::BusBudget;
-use super::odrive::{decode_host, encode_estimates, encode_heartbeat};
+use super::odrive::{decode_host, encode_estimates, encode_heartbeat, encode_iq, HostMsg};
 use super::sim_odrive::{uniform, Axis, Reaction, SimOdriveConfig, Tick};
 use super::{Arrival, Frame, FrameBus};
 use crate::clock::Clock;
@@ -59,6 +59,8 @@ struct Drive {
     bus: usize,
     estimates: Tick,
     heartbeats: Tick,
+    /// Get_Iq stream, started by the host's write of the rate parameter.
+    iq: Option<Tick>,
     /// (estimates, heartbeats) silenced.
     muted: (bool, bool),
     position: f64,
@@ -128,7 +130,14 @@ impl World {
         let drives = self
             .drives
             .iter()
-            .flat_map(|d| [d.estimates.at, d.heartbeats.at]);
+            .flat_map(|d| {
+                [
+                    Some(d.estimates.at),
+                    Some(d.heartbeats.at),
+                    d.iq.as_ref().map(|t| t.at),
+                ]
+            })
+            .flatten();
         buses
             .chain(drives)
             .chain(self.injections.iter().map(|i| i.0))
@@ -193,7 +202,12 @@ impl World {
             .find(|d| d.axis.node == node && d.bus == bus)
         {
             d.advance(now, plant);
-            if d.axis.on_host(msg) == Reaction::Estop {
+            if let HostMsg::WriteParam { endpoint, value } = msg {
+                if self.cfg.iq_endpoint == Some(endpoint) {
+                    d.iq = (value > 0)
+                        .then(|| Tick::new(Duration::from_millis(u64::from(value)), now));
+                }
+            } else if d.axis.on_host(msg) == Reaction::Estop {
                 d.estop_at.get_or_insert(now);
             }
         }
@@ -204,7 +218,7 @@ impl World {
         let (now, cfg, plant) = (self.now, self.cfg, self.plant);
         let d = &mut self.drives[i];
         let (bus, node) = (d.bus, d.axis.node);
-        let mut out = [None; 2];
+        let mut out = [None; 3];
         if d.estimates.at == now {
             if !d.muted.0 && uniform(&mut self.rng) >= cfg.drop_probability {
                 d.advance(now, plant);
@@ -221,6 +235,12 @@ impl World {
                 out[1] = Some(encode_heartbeat(node, d.axis.error, d.axis.state));
             }
             d.heartbeats.advance(cfg.delay(&mut self.rng));
+        }
+        if let Some(iq) = d.iq.as_mut().filter(|t| t.at == now) {
+            // One ampere per N m: the simulated drive's torque constant.
+            let amps = d.axis.torque_nm as f32;
+            out[2] = Some(encode_iq(node, amps, amps));
+            iq.advance(cfg.delay(&mut self.rng));
         }
         for frame in out.into_iter().flatten() {
             self.enqueue(bus, frame, false);
@@ -325,6 +345,7 @@ impl SimWorld {
                     cfg.heartbeat_period,
                     now + cfg.heartbeat_period.mul_f64(phase(&mut rng)),
                 ),
+                iq: None,
                 muted: (false, false),
                 position: 0.0,
                 velocity: 0.0,

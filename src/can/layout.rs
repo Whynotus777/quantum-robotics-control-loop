@@ -15,7 +15,7 @@
 //! `position` is the clamp of the joint's command channel, the one that matches its mode (N m, rad/s or rad); `model` names the CubeMars AK
 //! model of an `ak` or `ak-servo` joint (default AK70-10) and `pole_pairs` the servo drive's pole pairs where the model's are not known.
 //! Calibration (see [`crate::calibration`]): `offset` is the encoder reading at joint zero (rad), `dir` is `1` or `-1`, and `min` and `max` are soft position limits in joint
-//! radians. Homing (see [`crate::homing`]): `home=current|index|stop`, with `home_dir`, `home_speed` (rad/s), `home_torque` (N m, hard stop) and `home_timeout` (s).
+//! radians. Homing (see [`crate::homing`]): `home=current|stop` (`index` is rejected: no codec reports an index flag), with `home_dir`, `home_speed` (rad/s), `home_torque` (N m, hard stop) and `home_timeout` (s).
 //!
 //! A version 1 file has no slots, gains or limits and every joint at `loop_hz`: it loads as the same layout in version 2 ([`Layout::source_version`]
 //! says it was migrated) and [`Layout::to_text`] writes it out as version 2.
@@ -172,14 +172,14 @@ impl Setup {
                 self.home_timeout_s,
             ];
             return match given.iter().any(Option::is_some) {
-                true => Err("home_dir=, home_speed=, home_torque= and home_timeout= need home=current, index or stop".into()),
+                true => Err("home_dir=, home_speed=, home_torque= and home_timeout= need home=current or stop".into()),
                 false => Ok(()),
             };
         };
-        if method == Method::Index && vendor != Vendor::Odrive {
-            return Err(
-                "home=index needs a drive with an index search: only odrive joints have one".into(),
-            );
+        if method == Method::Index && !vendor.reports_index() {
+            return Err(format!(
+                "home=index needs a drive that reports its encoder index, and {vendor:?} does not: use home=stop or home=current"
+            ));
         }
         let (speed, torque, timeout) = (
             self.home_speed_rad_s.unwrap_or(Self::HOME_SPEED),
@@ -308,6 +308,13 @@ fn syntax(line: usize, what: impl Into<String>) -> LayoutError {
 }
 
 impl Vendor {
+    /// Whether the vendor's codec decodes an encoder-index flag; none does (ODrive's CANSimple messages carry none), so index homing would only time out.
+    const fn reports_index(self) -> bool {
+        match self {
+            Self::Odrive | Self::Ak | Self::AkServo | Self::Rmd | Self::Generic => false,
+        }
+    }
+
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "odrive" => Self::Odrive,

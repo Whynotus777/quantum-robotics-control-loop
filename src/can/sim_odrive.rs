@@ -40,6 +40,8 @@ pub struct SimOdriveConfig {
     /// Probability that a periodic frame is lost on the bus.
     pub drop_probability: f64,
     pub seed: u64,
+    /// The flat-endpoint id the simulated drive treats as `iq_msg_rate_ms` (none: Get_Iq is never sent).
+    pub iq_endpoint: Option<u16>,
     /// Every drive starts all its periodic frames at the same instant instead of at a seeded phase: the critical instant of the queuing analysis.
     pub aligned: bool,
     /// Real-time scheduling for the drive thread, which stands in for hardware that never waits for the host's scheduler.
@@ -56,6 +58,7 @@ impl Default for SimOdriveConfig {
             late_delay: Duration::ZERO,
             drop_probability: 0.0,
             seed: 1,
+            iq_endpoint: None,
             aligned: false,
             rt: None,
         }

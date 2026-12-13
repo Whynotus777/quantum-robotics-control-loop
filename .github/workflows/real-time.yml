@@ -1,4 +1,4 @@
-# Runs the SocketCAN driver on real vcan buses and the wall-clock fleet rig under real SCHED_FIFO and mlockall on a GitHub runner, which a developer box cannot do, and publishes the false-trip and latency table in the job summary.
+# Gates the run on the SocketCAN driver, ODrive homing and the demo over real vcan buses, and separately reports the wall-clock fleet rig under SCHED_FIFO and mlockall, whose numbers can flake on a shared runner and so do not gate.
 name: Real-time and vcan
 
 on:
@@ -10,11 +10,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  real-time:
-    name: vcan buses, SCHED_FIFO, 1 kHz
+  vcan:
+    name: vcan buses, SocketCAN
     runs-on: ubuntu-latest
-    # Wall-clock numbers on a shared runner can flake, so this job informs and does not gate.
-    continue-on-error: true
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +39,17 @@ jobs:
           done
           echo "vcan demo: $pass of 20 consecutive runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$pass" -eq 20 ]
+
+  real-time:
+    name: SCHED_FIFO, 1 kHz
+    runs-on: ubuntu-latest
+    # Wall-clock numbers on a shared runner can flake, so this job informs and does not gate.
+    continue-on-error: true
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
       - name: Real-time rig, 500 Hz FAST vs 1 kHz FAST_1KHZ under busy loops
         run: |

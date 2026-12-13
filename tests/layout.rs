@@ -304,7 +304,7 @@ fn periods_that_never_realign_within_the_limit_are_refused() {
 fn calibration_and_homing_fields_reach_the_runtime_and_survive_a_rewrite() {
     use quantum_control_core::homing::Method;
     let text = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\n\
-joint 0 odrive id=1 mode=position bus=0 hz=500 offset=1.5 dir=-1 min=-1 max=2 home=index home_speed=0.3 home_timeout=5\n\
+joint 0 odrive id=1 mode=position bus=0 hz=500 offset=1.5 dir=-1 min=-1 max=2 home=stop home_speed=0.3 home_timeout=5\n\
 joint 1 ak id=1 mode=torque bus=0 hz=500 home=stop home_torque=1 home_dir=-1\n\
 joint 2 rmd id=1 mode=velocity bus=0 hz=500 home=current\n";
     let layout = Layout::parse(text).unwrap();
@@ -324,7 +324,7 @@ joint 2 rmd id=1 mode=velocity bus=0 hz=500 home=current\n";
     let h = rt.homing[0].unwrap();
     assert_eq!(
         (h.method, h.speed_rad_s, h.torque_nm, h.timeout.as_secs()),
-        (Method::Index, 0.3, 0.5, 5)
+        (Method::HardStop, 0.3, 0.5, 5)
     );
     let stop = rt.homing[1].unwrap();
     assert_eq!(
@@ -347,8 +347,12 @@ fn bad_calibration_and_homing_fields_are_refused() {
             "min= must be below max=",
         ),
         (
+            "odrive id=1 mode=torque bus=0 hz=500 home=index",
+            "does not: use home=stop or home=current",
+        ),
+        (
             "rmd id=1 mode=torque bus=0 hz=500 home=index",
-            "only odrive joints have one",
+            "home=index needs a drive that reports its encoder index",
         ),
         (
             "odrive id=1 mode=torque bus=0 hz=500 home_speed=1",

@@ -269,7 +269,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 Some(Rx::Feedback(joint, fb)) if joint < N => {
                     self.position[joint] = fb.position_rad;
                     self.velocity[joint] = fb.velocity_rad_s;
-                    self.torque[joint] = fb.torque_nm;
+                    if !fb.torque_nm.is_nan() {
+                        self.torque[joint] = fb.torque_nm;
+                    }
                     self.fresh |= 1 << joint;
                     self.last_feedback[joint] = self.last_feedback[joint].max(at);
                     self.bus_seen[joint] = Some(bus as u8);
