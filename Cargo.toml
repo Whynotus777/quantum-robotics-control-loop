@@ -40,3 +40,8 @@ harness = false
 name = "bus_scan"
 path = "src/bin/bus_scan.rs"
 required-features = ["socketcan"]
+
+[[bin]]
+name = "commission"
+path = "src/bin/commission.rs"
+required-features = ["socketcan"]

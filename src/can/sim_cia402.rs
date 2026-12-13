@@ -239,6 +239,7 @@ impl<const N: usize> SimCia402<N> {
                 let value = match (index, sub) {
                     (IDENTITY, 0) => Some(4),
                     (IDENTITY, s @ 1..=4) => Some(identity[usize::from(s) - 1]),
+                    (0x6041, 0) => Some(u32::from(a.state.statusword())),
                     k => a.object(k),
                 };
                 match value {

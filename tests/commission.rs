@@ -1,0 +1,193 @@
+//! Commissioning on simulated buses in virtual time: a CiA 402 bus passes every stage, an RMD bus fails only the host-silence proof it cannot offer, and refusals (an unknown node, a declined confirm) stop before anything moves.
+
+use std::time::Duration;
+
+use quantum_control_core::can::cia402::Units;
+use quantum_control_core::can::layout::Layout;
+use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
+use quantum_control_core::can::sim_cia402::SimCia402;
+use quantum_control_core::can::sim_drive::SimDrive;
+use quantum_control_core::can::stepped::{StepBus, StepWorld};
+use quantum_control_core::can::{DriveSide, Rmd};
+use quantum_control_core::commission::{run, Options, Report, Site, Verdict};
+
+struct Sim(StepWorld<3>);
+
+impl Site for Sim {
+    type Rx = StepBus<3>;
+    type Tx = StepBus<3>;
+    type Clk = StepWorld<3>;
+    fn rx(&self) -> Result<StepBus<3>, String> {
+        Ok(self.0.endpoint(true))
+    }
+    fn pair(&self) -> Result<(StepBus<3>, StepBus<3>), String> {
+        Ok((self.0.endpoint(true), self.0.endpoint(false)))
+    }
+    fn clock(&self) -> StepWorld<3> {
+        self.0.clone()
+    }
+}
+
+fn layout(vendor: &str, tail: &str) -> Layout {
+    let mut text =
+        String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
+    for i in 0..3 {
+        text += &format!(
+            "joint {i} {vendor} id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 {tail}\n",
+            i + 1
+        );
+    }
+    Layout::parse(&text).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn commission(
+    side: Box<dyn DriveSide + Send>,
+    layout: &Layout,
+    confirm: bool,
+    dry_run: bool,
+) -> Report {
+    let site = Sim(StepWorld::<3>::with_drive(SimDrive::new(side)));
+    let opts = Options {
+        dry_run,
+        scan_seconds: 0.3,
+        ..Options::default()
+    };
+    run(&site, layout, &opts, "sim", &mut |_| confirm)
+}
+
+fn stage<'a>(r: &'a Report, name: &str) -> &'a quantum_control_core::commission::Stage {
+    r.stages
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no stage {name}"))
+}
+
+fn cia() -> (Box<dyn DriveSide + Send>, Layout) {
+    (
+        Box::new(SimCia402::new([1, 2, 3], [Units::new(5.0); 3])),
+        layout("cia402", "rated=5"),
+    )
+}
+
+#[test]
+fn a_cia402_bus_passes_every_stage_and_the_report_says_so() {
+    let sim = SimCia402::new([1, 2, 3], [Units::new(5.0); 3]);
+    let layout = layout("cia402", "rated=5");
+    let r = commission(Box::new(sim.clone()), &layout, true, false);
+    let names: Vec<_> = r.stages.iter().map(|s| (s.name, s.status)).collect();
+    assert_eq!(r.verdict(), Verdict::Pass, "{names:?} {}", r.to_json());
+    assert_eq!(r.exit_code(), 0);
+    assert_eq!(r.confirmed, "typed");
+    let json: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+    assert_eq!(json["schema"], "control.commission/1");
+    let stages: Vec<_> = json["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "scan",
+            "firmware",
+            "configure",
+            "confirm",
+            "jog",
+            "host_silence",
+            "safe_stop"
+        ]
+    );
+    assert_eq!(stage(&r, "host_silence").joints.len(), 3);
+}
+
+#[test]
+fn a_dry_run_scans_and_checks_firmware_and_does_nothing_else() {
+    let (side, layout) = cia();
+    let r = commission(side, &layout, true, true);
+    assert_eq!(r.verdict(), Verdict::Pass, "{}", r.to_json());
+    assert_eq!(r.confirmed, "none");
+    for name in ["configure", "confirm", "jog", "host_silence", "safe_stop"] {
+        assert_eq!(
+            stage(&r, name).status,
+            quantum_control_core::commission::Status::Skipped,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_declined_confirm_is_refused_before_any_motion() {
+    let (side, layout) = cia();
+    let r = commission(side, &layout, false, false);
+    assert_eq!(
+        (r.verdict(), r.exit_code()),
+        (Verdict::Refused, 2),
+        "{}",
+        r.to_json()
+    );
+    assert_eq!(
+        stage(&r, "jog").status,
+        quantum_control_core::commission::Status::Skipped
+    );
+}
+
+#[test]
+fn an_unknown_node_on_the_bus_is_refused() {
+    // The bus has nodes 1 to 3; the layout lists only 1 and 2.
+    let layout = layout("cia402", "rated=5");
+    let two = Layout::parse(
+        &layout
+            .to_text()
+            .lines()
+            .filter(|l| !l.starts_with("joint 2"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let r = commission(
+        Box::new(SimCia402::new([1, 2, 3], [Units::new(5.0); 3]).with_heartbeat(20)),
+        &two,
+        true,
+        false,
+    );
+    assert_eq!(
+        (r.verdict(), r.exit_code()),
+        (Verdict::Refused, 2),
+        "{}",
+        r.to_json()
+    );
+    assert!(
+        stage(&r, "scan").detail.contains("Extra"),
+        "{}",
+        stage(&r, "scan").detail
+    );
+}
+
+#[test]
+fn an_rmd_bus_fails_only_the_host_silence_proof_it_cannot_offer() {
+    let layout = layout("rmd", "");
+    let r = commission(
+        Box::new(Rmd::new([1, 2, 3], RMD_X8_NM_PER_A, 0).unwrap()),
+        &layout,
+        true,
+        false,
+    );
+    let status = |n| stage(&r, n).status;
+    use quantum_control_core::commission::Status::{Pass, Skipped, Unsupported};
+    assert_eq!(
+        [
+            status("scan"),
+            status("firmware"),
+            status("configure"),
+            status("jog"),
+            status("host_silence"),
+            status("safe_stop")
+        ],
+        [Pass, Pass, Skipped, Pass, Unsupported, Pass],
+        "{}",
+        r.to_json()
+    );
+    assert_eq!((r.verdict(), r.exit_code()), (Verdict::Fail, 1));
+    let _ = Duration::ZERO;
+}

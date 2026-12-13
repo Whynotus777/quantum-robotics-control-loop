@@ -15,8 +15,8 @@ for ifc in "$CAN_IF" "$CAN_IF2"; do
   fi
 done
 
-cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo
-cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan -- --ignored --test-threads=1
+cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission
+cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan -- --ignored --test-threads=1
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
 for vendor in generic ak rmd ak-servo cia402; do
@@ -91,3 +91,38 @@ print("safe stop: emergency on joint 0, rest in %.3f s from %.3f rad/s, decel wi
 PY
 rm -f "$log"
 echo "OK: coordinated safe stop over $CAN_IF"
+
+# The operator reset over vcan: typing reset on stdin is granted while all three CiA 402 axes are healthy (1 s in) and refused once axis 0 has faulted (2.2 s in, still faulted at 3.2 s), each logged as a reset event.
+target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds $((SECONDS_RUN + 3)) --fault-joint 0 --fault-after 2.2 &
+drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
+log="$(mktemp)"
+{ sleep 1; echo reset; sleep 2.2; echo reset; sleep 1; } | target/release/control_loop_demo --can "$CAN_IF" --vendor cia402 --modes velocity,velocity,velocity --seconds $((SECONDS_RUN + 1)) --safe-stop 5 --event-log "$log" --event-hz 50 >/dev/null
+kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
+python3 - "$log" <<'PY' || { echo "FAIL: operator reset" >&2; exit 1; }
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+resets = [l["accepted"] for l in lines if l["event"] == "reset"]
+assert resets == [True, False], "reset events: %r" % resets
+print("operator reset: granted while healthy, refused while axis 0 is faulted")
+PY
+rm -f "$log"
+echo "OK: stdin reset over $CAN_IF"
+
+# Commissioning with the operator confirm typed on stdin (the other runs use --yes): the report must say so and every stage must pass against the simulated CiA 402 drives.
+target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds 30 &
+drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
+layout="$(mktemp)"; report="$(mktemp)"
+{ printf 'layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n'
+  for i in 0 1 2; do printf 'joint %s cia402 id=%s mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n' "$i" "$((i + 1))"; done; } >"$layout"
+echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >/dev/null || { echo "FAIL: commission exit status $?" >&2; exit 1; }
+kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
+python3 - "$report" <<'PY' || { echo "FAIL: commission report" >&2; exit 1; }
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["schema"] == "control.commission/1" and r["verdict"] == "pass" and r["confirmed"] == "typed", r
+assert [s["stage"] for s in r["stages"]] == ["scan", "firmware", "configure", "confirm", "jog", "host_silence", "safe_stop"]
+assert all(s["status"] == "pass" for s in r["stages"]), r
+print("commission: typed confirm, all 7 stages pass on the simulated CiA 402 bus")
+PY
+rm -f "$layout" "$report"
+echo "OK: commission over $CAN_IF"

@@ -94,6 +94,13 @@ fn rmd_status(f: &Frame) -> Option<(u8, u16)> {
     })
 }
 
+/// Any RMD reply for ids 1..=16 (0x241..=0x250, data[0] the command it answers: status, torque, speed, position): a drive that is already being commanded answers on its own, so the scan finds it without asking.
+fn rmd_node(f: &Frame) -> Option<u8> {
+    let known = [0x9A, 0xA1, 0xA2, 0xA4].contains(&f.data[0]);
+    let ok = !f.extended && f.len == 8 && known && (0x241..=0x250).contains(&f.id);
+    ok.then(|| (f.id - 0x240) as u8)
+}
+
 /// The CANopen node a frame comes from: a heartbeat, or the SDO reply of a node this scan asked.
 fn canopen_node(f: &Frame, queried: &BTreeSet<(&'static str, u8)>) -> Option<u8> {
     let node = (f.id & 0x7F) as u8;
@@ -347,7 +354,7 @@ pub fn scan<B: FrameBus>(
         let Some(f) = bus.recv(left)? else { break };
         frames += 1;
         bits += budget.wire_bits(&f);
-        let found = if let Some((id, _)) = rmd_status(&f) {
+        let found = if let Some(id) = rmd_node(&f) {
             ("rmd", id)
         } else if let Some(id) = canopen_node(&f, &queried) {
             ("cia402", id)
@@ -369,7 +376,11 @@ pub fn scan<B: FrameBus>(
         });
         node.frames += 1;
         match found.0 {
-            "rmd" => node.error = rmd_status(&f).map(|(_, e)| u32::from(e)),
+            "rmd" => {
+                if let Some((_, e)) = rmd_status(&f) {
+                    node.error = Some(u32::from(e));
+                }
+            }
             "cia402" => {
                 let reply = decode_sdo_reply(&f);
                 if let Some((_, index, sub, SdoReply::Value(v))) = reply {

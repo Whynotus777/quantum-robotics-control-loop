@@ -178,6 +178,17 @@ impl<const N: usize> Shared<N> {
         }
     }
 
+    /// Trips the safe stop on the operator's say-so, as a drill or a manual stop (the first trigger still wins).
+    pub fn operator_stop(&self, joint: usize) {
+        let index = Trigger::ALL
+            .iter()
+            .position(|&a| a == Trigger::Operator)
+            .unwrap_or(0) as u64;
+        let _ = self
+            .trip
+            .compare_exchange(0, ((joint as u64 + 1) << 8) | index, Relaxed, Relaxed);
+    }
+
     /// Asks for an operator reset (from another thread, a flag or stdin): the next write grants it only if every joint is healthy and reporting.
     pub fn request_reset(&self) {
         self.reset_request.store(true, Relaxed);

@@ -1,0 +1,932 @@
+//! One-command commissioning of a new bus: scan, firmware check, configure with read-back, operator confirm, a low-torque jog of each joint, a host-silence test that the drive quick-stops and a coordinated safe-stop drill, written as a schema-versioned JSON report whose verdict maps to exit status 0 (pass), 1 (fail) or 2 (refused).
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::can::bringup::{first_motion_with, Plan};
+use crate::can::cia402::{
+    config_writes, configure, read_object, tripped, Cia402, STATE_MASK_HIGH, SW_ENABLED,
+};
+use crate::can::layout::{Joint, Layout, Vendor};
+use crate::can::myactuator::RMD_X8_NM_PER_A;
+use crate::can::odrive_endpoints::lookup;
+use crate::can::scan::{scan, Finding, Report as Scan};
+use crate::can::{
+    CanMotor, CanSensor, CommandBus, ControlMode, Frame, FrameBus, JointCodec, ODrive, Observation,
+    Rmd,
+};
+use crate::clock::Clock;
+use crate::events::spawn_logger;
+use crate::events_tap::{tap_silent, ObservedMotor, ObservedSensor, Shared, Watch};
+use crate::safety::SafetyState;
+use crate::supervisor::{Limits, STILL_RAD_S};
+use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
+
+/// The drill trips the stop once every joint turns at least this fast, so the stop is proven on moving joints.
+const MOVING_RAD_S: f64 = 0.3;
+
+/// Reads per cycle of a one-joint sensor on a bus that carries up to 4 drives.
+const BURST: usize = 8;
+
+/// A jog that moves the joint less than this proved nothing (the plan asks for 0.05 rad).
+const MIN_JOG_RAD: f64 = 0.02;
+
+pub const SCHEMA: &str = "control.commission/1";
+
+/// Where commissioning runs: a real interface, or a simulated bus on virtual time.
+pub trait Site {
+    type Rx: FrameBus;
+    type Tx: CommandBus;
+    type Clk: Clock;
+    /// A bus that hears every frame and may send read and configuration requests.
+    fn rx(&self) -> Result<Self::Rx, String>;
+    /// A sensor bus and the commander bus that sends motor frames.
+    fn pair(&self) -> Result<(Self::Rx, Self::Tx), String>;
+    fn clock(&self) -> Self::Clk;
+}
+
+/// A real SocketCAN interface (vcan included); its frames are heard by every socket, so the sensor and the commander share one socket and never hear their own commands.
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+pub struct SocketSite(pub String);
+
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+impl Site for SocketSite {
+    type Rx = crate::can::socket::SocketBus<crate::can::socket::Interface>;
+    type Tx = crate::can::socket::Commander;
+    type Clk = crate::clock::SystemClock;
+    fn rx(&self) -> Result<Self::Rx, String> {
+        let any = [crate::can::socket::RxFilter { id: 0, mask: 0 }];
+        Self::Rx::open(&self.0, &any).map_err(|e| format!("open {}: {e}", self.0))
+    }
+    fn pair(&self) -> Result<(Self::Rx, Self::Tx), String> {
+        let any = [crate::can::socket::RxFilter { id: 0, mask: 0 }];
+        Self::Rx::open_pair(&self.0, &any).map_err(|e| format!("open {}: {e}", self.0))
+    }
+    fn clock(&self) -> Self::Clk {
+        Self::Clk::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Pass,
+    Fail,
+    /// Not run, with the reason in the detail (dry run, nothing to configure, an earlier refusal).
+    Skipped,
+    /// The drive offers nothing this crate can use to prove the property, so commissioning cannot pass.
+    Unsupported,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Skipped => "skipped",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JointResult {
+    pub joint: usize,
+    pub id: u8,
+    pub status: Status,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stage {
+    pub name: &'static str,
+    pub status: Status,
+    pub detail: String,
+    pub joints: Vec<JointResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Refused,
+}
+
+impl Verdict {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// How commissioning is run; the defaults are the conservative ones.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// No motion and no writes: scan and firmware checks only.
+    pub dry_run: bool,
+    /// Skip the typed confirmation (for CI only; the report says so).
+    pub yes: bool,
+    pub scan_seconds: f64,
+    /// Host torque cap of the jog and the drill (N m).
+    pub torque_cap_nm: f64,
+    /// A joint that strays further than this from where it started is stopped (rad).
+    pub window_rad: f64,
+    /// The deceleration no joint may exceed in the jog or the drill (rad/s^2).
+    pub decel_rad_s2: f64,
+    /// Joint inertia (kg m^2) the torque-mode safe stop scales its steps by.
+    pub inertia_kg_m2: f64,
+    /// Loop rate of the jog and the drill.
+    pub hz: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            yes: false,
+            scan_seconds: 1.0,
+            torque_cap_nm: 0.2,
+            window_rad: 0.5,
+            decel_rad_s2: 5.0,
+            inertia_kg_m2: 0.02,
+            hz: 1000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub interface: String,
+    pub vendor: String,
+    pub dry_run: bool,
+    /// How motion was authorised: "none" (dry run or before it), "typed" or "assumed_yes".
+    pub confirmed: &'static str,
+    pub stages: Vec<Stage>,
+    pub refused: bool,
+}
+
+impl Report {
+    pub fn verdict(&self) -> Verdict {
+        let bad = |s: &Stage| matches!(s.status, Status::Fail | Status::Unsupported);
+        if self.refused {
+            Verdict::Refused
+        } else if self.stages.iter().any(bad) {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        }
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        match self.verdict() {
+            Verdict::Pass => 0,
+            Verdict::Fail => 1,
+            Verdict::Refused => 2,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let stages: Vec<String> = self.stages.iter().map(stage_json).collect();
+        format!(
+            r#"{{"schema":"{SCHEMA}","verdict":"{}","exit_code":{},"interface":{},"vendor":{},"dry_run":{},"confirmed":"{}","stages":[{}]}}"#,
+            self.verdict().name(),
+            self.exit_code(),
+            quote(&self.interface),
+            quote(&self.vendor),
+            self.dry_run,
+            self.confirmed,
+            stages.join(",")
+        )
+    }
+}
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+fn stage_json(s: &Stage) -> String {
+    let joints: Vec<String> = s
+        .joints
+        .iter()
+        .map(|j| {
+            format!(
+                r#"{{"joint":{},"id":{},"status":"{}","detail":{}}}"#,
+                j.joint,
+                j.id,
+                j.status.name(),
+                quote(&j.detail)
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"stage":"{}","status":"{}","detail":{},"joints":[{}]}}"#,
+        s.name,
+        s.status.name(),
+        quote(&s.detail),
+        joints.join(",")
+    )
+}
+
+fn stage(name: &'static str, status: Status, detail: impl Into<String>) -> Stage {
+    Stage {
+        name,
+        status,
+        detail: detail.into(),
+        joints: Vec::new(),
+    }
+}
+
+/// A stage whose status is the worst of its joints'.
+fn per_joint(name: &'static str, joints: Vec<JointResult>) -> Stage {
+    let status = [
+        Status::Fail,
+        Status::Unsupported,
+        Status::Skipped,
+        Status::Pass,
+    ]
+    .into_iter()
+    .find(|s| joints.iter().any(|j| j.status == *s))
+    .unwrap_or(Status::Skipped);
+    let bad = joints.iter().filter(|j| j.status != Status::Pass).count();
+    Stage {
+        name,
+        status,
+        detail: format!("{} of {} joints pass", joints.len() - bad, joints.len()),
+        joints,
+    }
+}
+
+fn result(j: usize, joint: &Joint, outcome: Result<String, String>) -> JointResult {
+    let (status, detail) = match outcome {
+        Ok(d) => (Status::Pass, d),
+        Err(d) => (Status::Fail, d),
+    };
+    JointResult {
+        joint: j,
+        id: joint.id,
+        status,
+        detail,
+    }
+}
+
+/// What a codec-generic stage does once the vendor's codec for its joints is built; 'pre' are the frames that clear a latched e-stop before arming.
+trait Visit<const N: usize> {
+    fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String>;
+}
+
+fn dispatch<V: Visit<N>, const N: usize>(joints: &[&Joint], v: &V) -> Result<String, String> {
+    let ids: [u8; N] = std::array::from_fn(|i| joints[i].id);
+    match joints[0].vendor {
+        Vendor::Odrive => {
+            let codec = ODrive::<N>::new(ids)?;
+            let pre = (0..N).map(|j| codec.clear_errors(j)).collect();
+            v.visit(codec, pre)
+        }
+        Vendor::Rmd => v.visit(Rmd::<N>::new(ids, RMD_X8_NM_PER_A, 0)?, Vec::new()),
+        Vendor::Cia402 => {
+            // A drive left in quick stop or fault by an earlier stage leaves it only through disable voltage.
+            let codec = cia_codec::<N>(joints, 1000.0)?;
+            let pre = (0..N).map(|j| codec.encode_estop(j)).collect();
+            v.visit(codec, pre)
+        }
+        _ => Err("commissioning supports odrive, rmd and cia402 joints".into()),
+    }
+}
+
+fn cia_codec<const N: usize>(joints: &[&Joint], hz: f64) -> Result<Cia402<N>, String> {
+    let units = joints
+        .iter()
+        .map(|j| j.cia_units())
+        .collect::<Result<Vec<_>, _>>()?;
+    Cia402::new(
+        std::array::from_fn(|i| joints[i].id),
+        std::array::from_fn(|i| units[i]),
+        joints[0].cia_guard()?,
+        hz,
+    )
+}
+
+fn io(e: IoError) -> String {
+    e.kind.to_string()
+}
+
+/// The frames a CANopen host must keep producing for its drives to report and stay enabled: SYNC and the host heartbeat (none for the other vendors).
+fn keep_alive<C: JointCodec, B: CommandBus>(codec: &C, bus: &mut B, cycle: u64) {
+    for f in codec
+        .sync_frame(0)
+        .into_iter()
+        .chain(codec.heartbeat_frame(0, cycle))
+    {
+        let _ = bus.send(&f);
+    }
+}
+
+/// Sends the e-stop-clearing and arming frames of every joint, then keeps SYNC and the heartbeat going for 300 ms so the drives report.
+fn arm<C: JointCodec, B: CommandBus, K: Clock, const N: usize>(
+    codec: &C,
+    bus: &mut B,
+    clock: &K,
+    hz: f64,
+    pre: &[Frame],
+) -> Result<(), String> {
+    for f in pre {
+        bus.send(f).map_err(io)?;
+    }
+    for j in 0..N {
+        for f in codec.arm(j, ControlMode::Torque) {
+            bus.send(&f).map_err(io)?;
+        }
+    }
+    let mut next = clock.now();
+    for cycle in 0..(0.3 * hz) as u64 {
+        keep_alive(codec, bus, cycle);
+        next += Duration::from_secs_f64(1.0 / hz);
+        clock.sleep_until(next, Duration::ZERO);
+    }
+    Ok(())
+}
+
+/// Reads the inner sensor several times per read: on a bus with other drives their frames share the sensor's per-read budget, so one read per cycle falls behind and the host would act on old state.
+struct Burst<S>(S);
+
+impl<S: SensorInput<1>> SensorInput<1> for Burst<S> {
+    fn read(&mut self) -> Result<Sample<1>, IoError> {
+        let mut last = self.0.read();
+        for _ in 1..BURST {
+            match (&last, self.0.read()) {
+                (Ok(a), Ok(b)) if a.sequence == b.sequence => break,
+                (_, Ok(b)) => last = Ok(b),
+                _ => break,
+            }
+        }
+        last
+    }
+}
+
+/// Keeps SYNC and the heartbeat going on every read of a sensor, so a CANopen drive reports and stays enabled through the phases of the jog in which the motor writes nothing.
+struct Beat<S, B, C> {
+    inner: S,
+    bus: B,
+    codec: C,
+    cycle: u64,
+}
+
+impl<S: SensorInput<1>, B: CommandBus, C: JointCodec> SensorInput<1> for Beat<S, B, C> {
+    fn read(&mut self) -> Result<Sample<1>, IoError> {
+        keep_alive(&self.codec, &mut self.bus, self.cycle);
+        self.cycle += 1;
+        self.inner.read()
+    }
+}
+
+/// A one-joint sensor that stops the jog (as a sensor error, which e-stops it) when the joint decelerates faster than its limit, judged over five fresh samples.
+struct DecelGuard<S> {
+    inner: S,
+    limit: f64,
+    history: Vec<(f64, std::time::Instant)>,
+    worst: Arc<AtomicU64>,
+}
+
+impl<S: SensorInput<1>> SensorInput<1> for DecelGuard<S> {
+    fn read(&mut self) -> Result<Sample<1>, IoError> {
+        let s = self.inner.read()?;
+        let fresh = self.history.last().is_none_or(|h| h.1 != s.captured_at);
+        if fresh {
+            self.history.push((s.velocities[0], s.captured_at));
+        }
+        let n = self.history.len();
+        if n > 5 {
+            let (v0, t0) = self.history[n - 6];
+            let dt = s.captured_at.duration_since(t0).as_secs_f64();
+            let decel = (v0 - s.velocities[0]).abs() / dt.max(1e-6);
+            if decel > f64::from_bits(self.worst.load(Relaxed)) {
+                self.worst.store(decel.to_bits(), Relaxed);
+            }
+            if decel > self.limit {
+                return Err(IoError {
+                    kind: "decel limit exceeded",
+                });
+            }
+        }
+        Ok(s)
+    }
+}
+
+struct Jog<'a, S: Site> {
+    site: &'a S,
+    opts: &'a Options,
+}
+
+impl<S: Site> Visit<1> for Jog<'_, S> {
+    fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
+        let o = self.opts;
+        let clock = self.site.clock();
+        let (rx, mut tx) = self.site.pair()?;
+        arm::<_, _, _, 1>(&codec, &mut tx, &clock, o.hz, &pre)?;
+        let mut sensor =
+            CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz));
+        sensor
+            .wait_for_feedback(Duration::from_secs(2))
+            .map_err(|e| format!("no feedback: {}", e.kind))?;
+        let mut motor =
+            CanMotor::<_, _, 1>::new(tx, codec.clone()).with_modes([ControlMode::Torque]);
+        let plan = Plan {
+            torque_cap_nm: o.torque_cap_nm,
+            delta_rad: 0.05,
+            excursion_rad: o.window_rad,
+            hold: Duration::from_millis(300),
+            hz: o.hz,
+        };
+        let worst = Arc::new(AtomicU64::new(0));
+        let beat = Beat {
+            inner: Burst(sensor),
+            bus: self.site.pair()?.1,
+            codec: codec.clone(),
+            cycle: 0,
+        };
+        let guard = DecelGuard {
+            inner: beat,
+            limit: o.decel_rad_s2,
+            history: Vec::new(),
+            worst: worst.clone(),
+        };
+        let out = first_motion_with(&clock, guard, &mut motor, &plan)
+            .map_err(|r| format!("refused before moving: {r:?}"))?;
+        let decel = f64::from_bits(worst.load(Relaxed));
+        let moved = format!(
+            "moved {:.3} rad at most inside a {} rad window, decel {decel:.2} against {} rad/s^2",
+            out.peak_excursion_rad, o.window_rad, o.decel_rad_s2
+        );
+        match (out.safety, out.estop_reason) {
+            (SafetyState::Running, _) if out.peak_excursion_rad < MIN_JOG_RAD => Err(format!(
+                "the joint did not move ({moved}), so nothing was proven"
+            )),
+            (SafetyState::Running, _) => Ok(moved),
+            (_, reason) => Err(format!("stopped ({reason:?}) after {moved}")),
+        }
+    }
+}
+
+struct Drill<'a, S: Site> {
+    site: &'a S,
+    opts: &'a Options,
+}
+
+impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
+    fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
+        let o = self.opts;
+        let period = 1.0 / o.hz;
+        let clock = self.site.clock();
+        let (rx, mut tx) = self.site.pair()?;
+        arm::<_, _, _, N>(&codec, &mut tx, &clock, o.hz, &pre)?;
+        let mut sensor =
+            CanSensor::<_, _, N>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz));
+        sensor
+            .wait_for_feedback(Duration::from_secs(2))
+            .map_err(|e| format!("no feedback: {}", e.kind))?;
+        let (sink, logger) = spawn_logger(std::io::sink(), 4096);
+        let shared = Shared::<N>::new(sink, Watch::default());
+        let within = Duration::from_secs_f64(period * f64::from(Watch::default().stale_cycles));
+        let mut sensor = ObservedSensor::new(
+            sensor.observe(),
+            shared.clone(),
+            move |s: &mut CanSensor<_, _, N>, out: &mut [Observation; 64]| {
+                tap_silent(s, out, within)
+            },
+        );
+        let limits = Limits {
+            decel_rad_s2: [o.decel_rad_s2; N],
+            modes: [ControlMode::Torque; N],
+            inertia_kg_m2: [o.inertia_kg_m2; N],
+            period_s: period,
+        };
+        let mut motor = ObservedMotor::new(
+            CanMotor::<_, _, N>::new(tx, codec).with_modes([ControlMode::Torque; N]),
+            shared.clone(),
+        )
+        .with_safe_stop(limits)?;
+
+        let budget = (6.0 * o.hz) as usize;
+        let mut start: Option<[f64; N]> = None;
+        let mut speeds: Vec<[f64; N]> = Vec::new();
+        let mut engage = None;
+        let mut next = clock.now();
+        let mut failure = None;
+        for _ in 0..budget {
+            next += Duration::from_secs_f64(period);
+            clock.sleep_until(next, Duration::ZERO);
+            // A failed read (a drive still in quick stop or fault) must not skip the write: the write is what clears it.
+            let mut rd = sensor.read();
+            for _ in 1..BURST {
+                match (&rd, sensor.read()) {
+                    (Ok(a), Ok(b)) if a.sequence == b.sequence => break,
+                    (_, Ok(b)) => rd = Ok(b),
+                    _ => break,
+                }
+            }
+            if let Ok(s) = rd {
+                let origin = *start.get_or_insert(s.values);
+                if s.values
+                    .iter()
+                    .zip(&origin)
+                    .any(|(p, s0)| (p - s0).abs() > o.window_rad)
+                {
+                    failure = Some("a joint left the soft window".to_string());
+                    break;
+                }
+                speeds.push(s.velocities);
+                if engage.is_none() && s.velocities.iter().all(|v| v.abs() >= MOVING_RAD_S) {
+                    shared.operator_stop(0);
+                    engage = Some(speeds.len());
+                }
+            }
+            let torque = if engage.is_none() {
+                o.torque_cap_nm / 4.0
+            } else {
+                0.0
+            };
+            motor.write(&[torque; N]).map_err(io)?;
+            if let Some(e) = engage.filter(|&e| speeds.len() > e + 20) {
+                if speeds[speeds.len() - 20..]
+                    .iter()
+                    .flatten()
+                    .all(|v| v.abs() < STILL_RAD_S)
+                {
+                    let _ = e;
+                    break;
+                }
+            }
+        }
+        let _ = motor.emergency_stop();
+        drop((sensor, motor, shared));
+        let _ = logger.join();
+        if let Some(f) = failure {
+            return Err(f);
+        }
+        let engage = engage.ok_or("the drill never reached the stop")?;
+        judge_stop(&speeds, engage, o)
+    }
+}
+
+/// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged over five periods, with the tolerance of the vcan check).
+fn judge_stop<const N: usize>(
+    speeds: &[[f64; N]],
+    engage: usize,
+    o: &Options,
+) -> Result<String, String> {
+    let peak = speeds[..engage]
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    if peak < 0.05 {
+        return Err(format!(
+            "the joints were not moving at the stop (peak {peak:.3} rad/s), so nothing was proven"
+        ));
+    }
+    let rest = (engage..speeds.len())
+        .find(|&k| speeds[k..].iter().flatten().all(|v| v.abs() < STILL_RAD_S))
+        .ok_or("the joints did not come to rest")?;
+    let took = (rest - engage) as f64 / o.hz;
+    let allowed = peak / o.decel_rad_s2 + 0.5;
+    let worst = (engage + 5..speeds.len())
+        .flat_map(|k| (0..N).map(move |j| (j, k)))
+        .map(|(j, k)| (speeds[k - 5][j] - speeds[k][j]).abs() / (5.0 / o.hz))
+        .fold(0.0_f64, f64::max);
+    let detail = format!(
+        "from {peak:.2} rad/s to rest in {took:.2} s (allowed {allowed:.2} s), decel {worst:.2} against {} rad/s^2",
+        o.decel_rad_s2
+    );
+    if took > allowed || worst > o.decel_rad_s2 * 1.25 {
+        Err(detail)
+    } else {
+        Ok(detail)
+    }
+}
+
+fn preconditions(joints: &[&Joint]) -> Result<(), String> {
+    let first = joints.first().ok_or("the layout has no joints on bus 0")?;
+    if joints.len() > 4 {
+        return Err("commissioning handles up to 4 joints on a bus".into());
+    }
+    if !matches!(first.vendor, Vendor::Odrive | Vendor::Rmd | Vendor::Cia402) {
+        return Err("commissioning supports odrive, rmd and cia402 joints".into());
+    }
+    if joints.iter().any(|j| j.vendor != first.vendor) {
+        return Err("commissioning takes one vendor per bus".into());
+    }
+    if joints.iter().any(|j| j.mode != ControlMode::Torque) {
+        return Err("the jog and the drill run in torque mode: give the layout mode=torque for commissioning".into());
+    }
+    Ok(())
+}
+
+fn firmware(joints: &[&Joint], scanned: &Scan) -> Stage {
+    let results = joints.iter().enumerate().map(|(i, j)| {
+        let node = scanned.nodes.iter().find(|n| n.id == j.id);
+        let outcome = match (j.vendor, node) {
+            (_, None) => Err("did not answer".to_string()),
+            (Vendor::Odrive, Some(n)) => n
+                .version
+                .ok_or("no Get_Version reply".to_string())
+                .and_then(|v| lookup(v).map_err(|e| format!("{e}")))
+                .map(|e| {
+                    format!(
+                        "firmware {}.{}.{}, endpoints known",
+                        e.version.fw[0], e.version.fw[1], e.version.fw[2]
+                    )
+                }),
+            (Vendor::Cia402, Some(n)) if n.identity.profile() == Some(402) => {
+                Ok(format!("CiA 402 identity {:?}", n.identity))
+            }
+            (Vendor::Cia402, Some(_)) => Err("not a CiA 402 device".into()),
+            (_, Some(_)) => {
+                Ok("answered the status read (this drive reports no firmware version)".into())
+            }
+        };
+        result(i, j, outcome)
+    });
+    per_joint("firmware", results.collect())
+}
+
+/// Writes the host-death protection and mode of every CiA 402 joint and reads each written object back.
+fn configure_stage<S: Site>(site: &S, joints: &[&Joint]) -> Result<Stage, String> {
+    let mut bus = site.rx()?;
+    let mut results = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        let (units, guard) = (j.cia_units()?, j.cia_guard()?);
+        let timeout = Duration::from_millis(100);
+        let outcome = configure(&mut bus, j.id, ControlMode::Torque, &units, guard, timeout)
+            .map_err(|e| format!("configure: {e}"))
+            .and_then(|refused| {
+                let writes = config_writes(ControlMode::Torque, &units, guard);
+                let mut checked = 0;
+                for (n, w) in writes.iter().enumerate() {
+                    let superseded = writes[n + 1..]
+                        .iter()
+                        .any(|x| (x.index, x.sub) == (w.index, w.sub));
+                    if superseded || refused.contains(&(w.index, w.sub)) {
+                        continue;
+                    }
+                    let mask = u32::MAX >> (32 - 8 * u32::from(w.bytes));
+                    let got = read_object(&mut bus, j.id, w.index, w.sub, timeout)
+                        .map_err(|e| format!("read back {:#06x}:{}: {e}", w.index, w.sub))?;
+                    if got & mask != w.value & mask {
+                        return Err(format!(
+                            "{:#06x}:{} wrote {:#x}, read back {got:#x}",
+                            w.index, w.sub, w.value
+                        ));
+                    }
+                    checked += 1;
+                }
+                Ok(format!(
+                    "{checked} objects written and read back, {} optional refused",
+                    refused.len()
+                ))
+            });
+        results.push(result(i, j, outcome));
+    }
+    Ok(per_joint("configure", results))
+}
+
+/// Silences the host for longer than the drive's consumer time and reads its statusword: a drive that quick-stops (or faults) by itself is protected against the host dying.
+fn silence<S: Site>(site: &S, opts: &Options, j: &Joint) -> Result<String, String> {
+    let (units, guard) = (j.cia_units()?, j.cia_guard()?);
+    let codec = Cia402::<1>::new([j.id], [units], guard, opts.hz)?;
+    let clock = site.clock();
+    let (rx, mut tx) = site.pair()?;
+    arm::<_, _, _, 1>(&codec, &mut tx, &clock, opts.hz, &[])?;
+    let mut sensor =
+        CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / opts.hz));
+    let probe = codec.clone();
+    let mut motor = CanMotor::<_, _, 1>::new(tx, codec).with_modes([ControlMode::Torque]);
+    let mut next = clock.now();
+    // The drive walks up its power states by itself; wait up to 3 s for Operation enabled, then hold it there for 100 ms.
+    let mut enabled_for = 0;
+    for _ in 0..(3.0 * opts.hz) as usize {
+        next += Duration::from_secs_f64(1.0 / opts.hz);
+        clock.sleep_until(next, Duration::ZERO);
+        motor.write(&[0.0]).map_err(io)?;
+        // Every drive on the bus answers each SYNC, so one read per cycle falls behind: read a burst.
+        for _ in 0..BURST {
+            let _ = sensor.read();
+        }
+        let up = probe.statusword(0) & STATE_MASK_HIGH == SW_ENABLED;
+        enabled_for = if up { enabled_for + 1 } else { 0 };
+        if enabled_for as f64 >= 0.1 * opts.hz {
+            break;
+        }
+    }
+    let mut query = site.rx()?;
+    let timeout = Duration::from_millis(200);
+    let before = read_object(&mut query, j.id, 0x6041, 0, timeout)
+        .map_err(|e| format!("statusword: {e}"))?;
+    if before as u16 & STATE_MASK_HIGH != SW_ENABLED {
+        return Err(format!(
+            "the drive was not in Operation enabled before the test (statusword {before:#06x})"
+        ));
+    }
+    let silent_for = Duration::from_millis(u64::from(guard.consumer_ms) * 3 + 100);
+    clock.sleep_until(clock.now() + silent_for, Duration::ZERO);
+    let after = read_object(&mut query, j.id, 0x6041, 0, timeout)
+        .map_err(|e| format!("statusword: {e}"))?;
+    if tripped(after as u16) {
+        Ok(format!(
+            "quick stop by itself after {} ms of host silence (statusword {after:#06x})",
+            silent_for.as_millis()
+        ))
+    } else {
+        Err(format!(
+            "still not quick-stopped after {} ms of host silence (statusword {after:#06x})",
+            silent_for.as_millis()
+        ))
+    }
+}
+
+fn describe(findings: &[Finding]) -> String {
+    findings
+        .iter()
+        .map(|f| format!("{f:?}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Runs every stage in order and stops at the first refusal; 'confirm' is asked once, before any motion, with a summary of what will move.
+pub fn run<S: Site>(
+    site: &S,
+    layout: &Layout,
+    opts: &Options,
+    interface: &str,
+    confirm: &mut dyn FnMut(&str) -> bool,
+) -> Report {
+    let joints: Vec<&Joint> = layout.joints.iter().filter(|j| j.bus == 0).collect();
+    let mut report = Report {
+        interface: interface.into(),
+        vendor: joints
+            .first()
+            .map_or("none".into(), |j| format!("{:?}", j.vendor).to_lowercase()),
+        dry_run: opts.dry_run,
+        confirmed: "none",
+        stages: Vec::new(),
+        refused: false,
+    };
+    let refuse = |report: &mut Report, name, detail: String| {
+        report.stages.push(stage(name, Status::Fail, detail));
+        report.refused = true;
+    };
+    if let Err(e) = preconditions(&joints) {
+        refuse(&mut report, "layout", e);
+        return report;
+    }
+    let scanned = site.rx().and_then(|mut bus| {
+        let budget = *layout.buses.first().ok_or("the layout has no bus 0")?;
+        let expected: Vec<Joint> = joints.iter().map(|j| **j).collect();
+        scan(
+            &mut bus,
+            &expected,
+            budget,
+            Duration::from_secs_f64(opts.scan_seconds),
+        )
+        .map_err(io)
+    });
+    let scanned = match scanned {
+        Ok(s) if s.findings.is_empty() => s,
+        Ok(s) => {
+            refuse(&mut report, "scan", describe(&s.findings));
+            return report;
+        }
+        Err(e) => {
+            refuse(&mut report, "scan", e);
+            return report;
+        }
+    };
+    report.stages.push(stage(
+        "scan",
+        Status::Pass,
+        format!(
+            "{} nodes, bus load {:.1} %, no unknown nodes, collisions or drive errors",
+            scanned.nodes.len(),
+            scanned.load * 100.0
+        ),
+    ));
+    let fw = firmware(&joints, &scanned);
+    let fw_ok = fw.status == Status::Pass;
+    report.stages.push(fw);
+    let skip = |name, why: &str| stage(name, Status::Skipped, why);
+    if !fw_ok || opts.dry_run {
+        let why = if opts.dry_run {
+            "dry run"
+        } else {
+            "firmware check failed"
+        };
+        for name in ["configure", "confirm", "jog", "host_silence", "safe_stop"] {
+            report.stages.push(skip(name, why));
+        }
+        return report;
+    }
+
+    let cia = joints[0].vendor == Vendor::Cia402;
+    report.stages.push(if cia {
+        configure_stage(site, &joints).unwrap_or_else(|e| stage("configure", Status::Fail, e))
+    } else {
+        skip(
+            "configure",
+            "this crate writes no parameters to this vendor's drives",
+        )
+    });
+    if report
+        .stages
+        .last()
+        .is_some_and(|s| s.status == Status::Fail)
+    {
+        for name in ["confirm", "jog", "host_silence", "safe_stop"] {
+            report.stages.push(skip(name, "configure failed"));
+        }
+        return report;
+    }
+
+    let summary = format!(
+        "{} {} joint(s) will move: a jog of at most 0.05 rad inside a {} rad window at up to {} N m, then a safe-stop drill. The e-stop must be in reach.",
+        joints.len(),
+        report.vendor,
+        opts.window_rad,
+        opts.torque_cap_nm
+    );
+    if opts.yes {
+        report.confirmed = "assumed_yes";
+        report
+            .stages
+            .push(stage("confirm", Status::Pass, "assumed by --yes (CI only)"));
+    } else if confirm(&summary) {
+        report.confirmed = "typed";
+        report
+            .stages
+            .push(stage("confirm", Status::Pass, "typed y"));
+    } else {
+        refuse(
+            &mut report,
+            "confirm",
+            "the operator did not confirm".into(),
+        );
+        for name in ["jog", "host_silence", "safe_stop"] {
+            report.stages.push(skip(name, "not confirmed"));
+        }
+        return report;
+    }
+
+    let jog = Jog { site, opts };
+    let jogs = joints
+        .iter()
+        .enumerate()
+        .map(|(i, j)| result(i, j, dispatch::<_, 1>(&[*j], &jog)))
+        .collect();
+    report.stages.push(per_joint("jog", jogs));
+
+    let silences = joints
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            if cia {
+                result(i, j, silence(site, opts, j))
+            } else {
+                JointResult {
+                    joint: i,
+                    id: j.id,
+                    status: Status::Unsupported,
+                    detail:
+                        "no host-silence reaction this crate can configure or observe on this drive"
+                            .into(),
+                }
+            }
+        })
+        .collect();
+    report.stages.push(per_joint("host_silence", silences));
+
+    let drill = Drill { site, opts };
+    let outcome = match joints.len() {
+        1 => dispatch::<_, 1>(&joints, &drill),
+        2 => dispatch::<_, 2>(&joints, &drill),
+        3 => dispatch::<_, 3>(&joints, &drill),
+        _ => dispatch::<_, 4>(&joints, &drill),
+    };
+    let (status, detail) = match outcome {
+        Ok(d) => (Status::Pass, d),
+        Err(d) => (Status::Fail, d),
+    };
+    report.stages.push(stage("safe_stop", status, detail));
+    report
+}

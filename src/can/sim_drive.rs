@@ -66,6 +66,11 @@ impl<const N: usize> SimDrive<N> {
         self
     }
 
+    /// The plant behind the drive, for a test that changes the mechanics (releases a jam, moves a stop) while it runs.
+    pub fn plant(&self) -> std::sync::Arc<std::sync::Mutex<crate::sim::SimMotor<N>>> {
+        self.motor.0.clone()
+    }
+
     /// Makes the plant integrate on a virtual clock whose time `tick` reads from the bus (see `set_clock` on the plant).
     pub fn on_bus_clock(&mut self, now: Instant) {
         self.motor.0.lock().expect("plant poisoned").set_clock(now);
@@ -99,7 +104,13 @@ impl<const N: usize> SimDrive<N> {
                 bus.send(&reply)?;
             }
             match self.side.decode_host(&frame) {
-                Some(DriveMsg::Command(j, c)) if j < N => self.target[j] = c,
+                Some(DriveMsg::Command(j, c)) if j < N => {
+                    self.target[j] = c;
+                    // Like a real drive, a command after a shutdown runs the motor again.
+                    if let Ok(mut plant) = self.motor.0.lock() {
+                        plant.estopped = false;
+                    }
+                }
                 Some(DriveMsg::Estop(_)) => self.motor.emergency_stop()?,
                 _ => {}
             }

@@ -193,6 +193,17 @@ impl<const N: usize> DriveSide for Rmd<N> {
         }
     }
 
+    /// The read-status-1 reply (0x9A) a bus scan asks for: temperature, no error flags.
+    fn respond(&self, f: &Frame) -> Option<Frame> {
+        let joint = (0..N).find(|&j| self.command_id(j) == f.id)?;
+        (f.len == 8 && f.data[0] == 0x9A).then(|| Frame {
+            id: self.reply_id(joint),
+            len: 8,
+            data: [0x9A, SIM_TEMPERATURE, 0, 0, 0, 0, 0, 0],
+            extended: false,
+        })
+    }
+
     /// The torque-command reply: temperature, current, speed and angle.
     fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
         let iq = self.centi_amps(fb.torque_nm);

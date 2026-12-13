@@ -49,6 +49,7 @@ pub mod alerts;
 pub mod calibration;
 pub mod can;
 pub mod clock;
+pub mod commission;
 pub mod controller;
 pub mod events;
 pub mod events_tap;

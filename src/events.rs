@@ -17,15 +17,18 @@ pub enum Trigger {
     Jam,
     HardStop,
     Emergency,
+    /// An operator-initiated stop (the commissioning drill).
+    Operator,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 5] = [
+    pub const ALL: [Trigger; 6] = [
         Self::CommLoss,
         Self::QuickStop,
         Self::Jam,
         Self::HardStop,
         Self::Emergency,
+        Self::Operator,
     ];
 
     pub fn name(self) -> &'static str {
@@ -35,6 +38,7 @@ impl Trigger {
             Self::Jam => "jam",
             Self::HardStop => "hard_stop",
             Self::Emergency => "emergency",
+            Self::Operator => "operator",
         }
     }
 }

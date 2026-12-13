@@ -16,7 +16,10 @@ use quantum_control_core::can::{
 };
 use quantum_control_core::clock::Clock;
 use quantum_control_core::events::spawn_logger;
-use quantum_control_core::events_tap::{tap_silent, ObservedMotor, ObservedSensor, Shared, Tapped};
+use quantum_control_core::events_tap::{
+    tap_silent, ObservedMotor, ObservedSensor, Shared, Tapped, Watch,
+};
+use quantum_control_core::sim::SimMotor;
 use quantum_control_core::supervisor::Limits;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
@@ -78,6 +81,7 @@ struct Rig {
     world: StepWorld<2>,
     sim: SimCia402<2>,
     muted: Arc<AtomicBool>,
+    plant: Arc<Mutex<SimMotor<2>>>,
     reset_bus: StepBus<2>,
     codec: Cia402<2>,
     shared: Arc<Shared<2>>,
@@ -87,13 +91,21 @@ struct Rig {
     logger: std::thread::JoinHandle<quantum_control_core::events::LogSummary>,
 }
 
+const FREE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
 fn rig() -> Rig {
+    rig_with(|d| d, [FREE; 2])
+}
+
+fn rig_with(tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>, stops: [(f64, f64); 2]) -> Rig {
     let sim = SimCia402::new([1, 2], [UNITS; 2]);
     let muted = Arc::new(AtomicBool::new(false));
-    let world = StepWorld::<2>::with_drive(SimDrive::new(Box::new(Mute {
+    let drive = tune(SimDrive::new(Box::new(Mute {
         inner: sim.clone(),
         muted: muted.clone(),
     })));
+    let plant = drive.plant();
+    let world = StepWorld::<2>::with_drive(drive);
     let codec = Cia402::new([1, 2], [UNITS; 2], GUARD, 1000.0).unwrap();
     let mut setup = world.endpoint(true);
     for node in [1, 2] {
@@ -119,7 +131,14 @@ fn rig() -> Rig {
         .observe();
     let buffer = Buffer::default();
     let (sink, logger) = spawn_logger(buffer.clone(), 8192);
-    let shared = Shared::<2>::new(sink, Default::default());
+    let shared = Shared::<2>::with_stops(
+        sink,
+        Watch {
+            push_nm: 0.3,
+            ..Watch::default()
+        },
+        stops,
+    );
     let take: Take = |s, out| tap_silent(s, out, 15 * MS);
     let limits = Limits {
         decel_rad_s2: [5.0, 3.0],
@@ -143,6 +162,7 @@ fn rig() -> Rig {
         world,
         sim,
         muted,
+        plant,
         shared,
         buffer,
         logger,
@@ -237,4 +257,55 @@ fn reset_is_refused_while_a_joint_is_silent_and_accepted_after_it_reports_again(
     let lines = r.finish();
     assert_eq!(resets(&lines), vec![false, accepted]);
     assert!(accepted, "accepted once joint 0 reports again: {lines:?}");
+}
+
+/// Runs until the stop trips, checks the reset is refused while the joint stays pinned, has the operator free it and push it by hand, and checks the reset is then accepted.
+fn pinned_joint_blocks_the_reset(
+    tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>,
+    stops: [(f64, f64); 2],
+    release: impl FnOnce(&mut SimMotor<2>),
+) {
+    let mut r = rig_with(tune, stops);
+    r.run(1500);
+    assert!(
+        r.shared.tripped().is_some(),
+        "the pinned joint tripped the safe stop"
+    );
+    assert!(!r.reset(), "refused while joint 0 is still pinned");
+    // The operator frees the mechanism and pushes the joint by hand: it reports motion again.
+    release(&mut r.plant.lock().unwrap());
+    r.run(200);
+    r.plant.lock().unwrap().disturbance = [0.0; 2];
+    r.run(300);
+    assert!(r.reset(), "accepted once joint 0 is free and moving");
+    r.run(300);
+    assert!(
+        r.shared.tripped().is_none(),
+        "the stop stays re-armed while joint 0 moves"
+    );
+    assert_eq!(resets(&r.finish()), vec![false, true]);
+}
+
+#[test]
+fn reset_is_refused_while_a_joint_is_jammed_and_accepted_once_it_is_free() {
+    pinned_joint_blocks_the_reset(
+        |d| d.with_mid_jam(0, 0.3, 0.0),
+        [FREE; 2],
+        |plant| {
+            plant.jam_at[0] = None;
+            plant.disturbance[0] = -2.0;
+        },
+    );
+}
+
+#[test]
+fn reset_is_refused_while_a_joint_is_hard_stopped_and_accepted_once_it_is_free() {
+    pinned_joint_blocks_the_reset(
+        |d| d.with_hard_stops(0, -1.0, 0.3),
+        [(-1.0, 0.3), FREE],
+        |plant| {
+            plant.stops[0] = (-1.0, 10.0);
+            plant.disturbance[0] = -2.0;
+        },
+    );
 }

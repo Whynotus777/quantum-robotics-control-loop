@@ -1,0 +1,174 @@
+//! Ignored end-to-end test of the commission binary over a Linux virtual CAN interface: it brings up simulated ODrive, RMD and CiA 402 drives, reads the JSON report back, and checks the exit status, every stage and the refusal of an unknown node. Run by scripts/run_vcan.sh.
+#![cfg(all(feature = "socketcan", target_os = "linux"))]
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use quantum_control_core::can::cia402::Units;
+use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
+use quantum_control_core::can::sim_cia402::SimCia402;
+use quantum_control_core::can::sim_drive::SimDrive;
+use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
+use quantum_control_core::can::socket::{RxFilter, SocketBus};
+use quantum_control_core::can::{DriveSide, Rmd};
+use quantum_control_core::sim::shared_plant;
+
+fn ifname() -> String {
+    std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into())
+}
+
+/// Simulated drives answering on the interface until dropped.
+enum Drives {
+    /// Held so that dropping it stops the simulated axes.
+    #[allow(dead_code)]
+    Odrive(SimOdrive),
+    Stepped(Arc<AtomicBool>, Option<JoinHandle<()>>),
+}
+
+impl Drop for Drives {
+    fn drop(&mut self) {
+        if let Self::Stepped(stop, thread) = self {
+            stop.store(true, Relaxed);
+            if let Some(t) = thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+fn start(vendor: &str, ids: [u8; 3]) -> Drives {
+    let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("open drive side");
+    if vendor == "odrive" {
+        return Drives::Odrive(SimOdrive::spawn(
+            bus,
+            ids,
+            shared_plant::<3>(0.02, 0.05),
+            SimOdriveConfig::default(),
+        ));
+    }
+    let side: Box<dyn DriveSide + Send> = match vendor {
+        "rmd" => Box::new(Rmd::new(ids, RMD_X8_NM_PER_A, 0).unwrap()),
+        _ => Box::new(SimCia402::new(ids, [Units::new(5.0); 3]).with_heartbeat(20)),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let mut bus = bus;
+            let mut drive = SimDrive::<3>::new(side);
+            let mut next = Instant::now();
+            while !stop.load(Relaxed) {
+                drive.tick(&mut bus).expect("sim drive tick");
+                next += Duration::from_millis(1);
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        }
+    });
+    Drives::Stepped(stop, Some(thread))
+}
+
+/// Runs the binary against a layout of `vendor` joints with ids 1..=`joints`; returns the exit code and the parsed report.
+fn commission(tag: &str, vendor: &str, joints: u8, extra: &[&str]) -> (i32, serde_json::Value) {
+    let dir = std::env::temp_dir();
+    let layout = dir.join(format!("commission_{tag}.layout"));
+    let json = dir.join(format!("commission_{tag}.json"));
+    let mut text =
+        String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
+    for i in 0..joints {
+        let tail = match vendor {
+            "cia402" => "rated=5",
+            _ => "",
+        };
+        text += &format!(
+            "joint {i} {vendor} id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 {tail}\n",
+            i + 1
+        );
+    }
+    std::fs::write(&layout, text).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_commission"))
+        .args(["--can", &ifname(), "--seconds", "0.6", "--yes", "--layout"])
+        .arg(&layout)
+        .arg("--json")
+        .arg(&json)
+        .args(extra)
+        .status()
+        .expect("run commission");
+    let doc = serde_json::from_str(&std::fs::read_to_string(&json).expect("json written")).unwrap();
+    (status.code().unwrap(), doc)
+}
+
+fn statuses(doc: &serde_json::Value) -> Vec<(String, String)> {
+    doc["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["stage"].as_str().unwrap().into(),
+                s["status"].as_str().unwrap().into(),
+            )
+        })
+        .collect()
+}
+
+fn expect(doc: &serde_json::Value, want: &[(&str, &str)]) {
+    let got = statuses(doc);
+    let want: Vec<_> = want
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    assert_eq!(got, want, "{doc}");
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn the_binary_commissions_each_simulated_vendor_on_vcan() {
+    let all = |last: &'static str, silence: &'static str| {
+        [
+            ("scan", "pass"),
+            ("firmware", "pass"),
+            ("configure", last),
+            ("confirm", "pass"),
+            ("jog", "pass"),
+            ("host_silence", silence),
+            ("safe_stop", "pass"),
+        ]
+    };
+    {
+        let _drives = start("cia402", [1, 2, 3]);
+        let (code, doc) = commission("cia402", "cia402", 3, &[]);
+        assert_eq!(
+            (code, doc["verdict"].as_str(), doc["schema"].as_str()),
+            (0, Some("pass"), Some("control.commission/1")),
+            "{doc}"
+        );
+        assert_eq!(doc["confirmed"], "assumed_yes");
+        expect(&doc, &all("pass", "pass"));
+    }
+    {
+        let _drives = start("rmd", [1, 2, 3]);
+        let (code, doc) = commission("rmd", "rmd", 3, &[]);
+        // An RMD drive offers no host-silence reaction this crate can configure or observe, so commissioning cannot pass.
+        assert_eq!((code, doc["verdict"].as_str()), (1, Some("fail")), "{doc}");
+        expect(&doc, &all("skipped", "unsupported"));
+    }
+    {
+        let _drives = start("odrive", [1, 2, 3]);
+        let (code, doc) = commission("odrive", "odrive", 3, &[]);
+        assert_eq!((code, doc["verdict"].as_str()), (0, Some("pass")), "{doc}");
+    }
+    {
+        // The bus has node 3 but the layout names only 1 and 2: refused before any motion.
+        let _drives = start("cia402", [1, 2, 3]);
+        let (code, doc) = commission("unknown", "cia402", 2, &[]);
+        assert_eq!(
+            (code, doc["verdict"].as_str()),
+            (2, Some("refused")),
+            "{doc}"
+        );
+        expect(&doc, &[("scan", "fail")]);
+    }
+}
