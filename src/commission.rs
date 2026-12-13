@@ -550,12 +550,14 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             }
             if let Ok(s) = rd {
                 let origin = *start.get_or_insert(s.values);
-                if s.values
-                    .iter()
-                    .zip(&origin)
-                    .any(|(p, s0)| (p - s0).abs() > o.window_rad)
-                {
-                    failure = Some("a joint left the soft window".to_string());
+                if let Some(j) = (0..N).find(|&j| (s.values[j] - origin[j]).abs() > o.window_rad) {
+                    failure = Some(format!(
+                        "joint {j} left the {} rad soft window after {} cycles ({}), at {:.3} rad/s",
+                        o.window_rad,
+                        speeds.len(),
+                        if engage.is_some() { "after the stop was ordered" } else { "before any stop" },
+                        s.velocities[j]
+                    ));
                     break;
                 }
                 speeds.push(s.velocities);
