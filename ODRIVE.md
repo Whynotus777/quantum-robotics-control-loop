@@ -99,6 +99,12 @@ target/release/control_loop_demo --can can0 --odrive 0,1,2 --max-torque 0 --seco
 
 - [ ] `control_loop_demo --sim-odrive step`, `heartbeat` and `axis-error` drive the same codec and loop against a simulated axis; `soak --sim-seconds 3600` repeats the run compressed. Compare their numbers with your first real run.
 
+## 9b. Several axes on one bus
+
+- [ ] Pass the real `--bitrate` with `--odrive`: the run is refused if the worst-case load (every axis's command, estimate and heartbeat stream at stuffed frame length) is over `--max-util` (default 0.7), and the error names the axis count or loop rate that fits. Leave the headroom: retries, e-stop bursts and other nodes use it.
+- [ ] Choose the fault policy per form factor: all axes (default) for anything where one dead joint makes the others unsafe; groups only where the groups are mechanically independent. Each drive's heartbeat period is the fault-to-e-stop latency (about 50 ms average and 100 ms worst case at the default); shorten `heartbeat_rate_ms` if that is too slow and re-check the budget.
+- [ ] Fault drill per axis: unplug one axis's heartbeat source and trip one axis's error, and check the other axes' response matches the policy you chose.
+
 ## 10. Before raising limits
 
 - [ ] Run `cargo run --release --example jitter_soak -- --seconds 60` on the target computer (isolated CPUs, `--rt` for the demo) and read the `--jsonl` reports (`control.loop_report/1`) and stderr alerts.

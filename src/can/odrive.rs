@@ -19,7 +19,9 @@
 //! commands no longer move the motor, so the loop must stop. A non-finite encoder estimate is a fault too.
 
 use std::f64::consts::TAU;
+use std::time::Duration;
 
+use super::bus_load::{AxisTraffic, Stream};
 use super::{ControlMode, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS};
 
 const CMD_HEARTBEAT: u32 = 0x01;
@@ -99,6 +101,37 @@ impl<const N: usize> ODrive<N> {
             id(self.nodes[joint], CMD_SET_AXIS_STATE),
             &(state as u32).to_le_bytes(),
         )
+    }
+
+    /// The node id of every joint.
+    pub fn nodes(&self) -> [u8; N] {
+        self.nodes
+    }
+
+    /// What each axis puts on the bus at `loop_hz` with drives sending estimates and heartbeats every given period; frame lengths come from the encoders, so they cannot drift from the codec.
+    pub fn traffic(
+        &self,
+        loop_hz: f64,
+        estimate_period: Duration,
+        heartbeat_period: Duration,
+    ) -> AxisTraffic {
+        let stream = |len: u8, period: Duration| Stream {
+            len,
+            hz: period.as_secs_f64().recip(),
+        };
+        AxisTraffic {
+            command: Stream {
+                len: self.encode_command(0, &JointCommand::torque(0.0)).len,
+                hz: loop_hz,
+            },
+            background: vec![
+                stream(encode_estimates(0, 0.0, 0.0).len, estimate_period),
+                stream(
+                    encode_heartbeat(0, 0, AxisState::Idle).len,
+                    heartbeat_period,
+                ),
+            ],
+        }
     }
 
     /// Clear_Errors, the host's way to recover an axis after a fault (the loop never sends it by itself).

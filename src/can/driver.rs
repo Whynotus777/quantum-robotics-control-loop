@@ -1,5 +1,7 @@
 //! `SensorInput` and `MotorOutput` over any [`FrameBus`] and [`JointCodec`], with bounded feedback waits and an idempotent e-stop, so a real CAN drive sits behind the same allocation-free loop as the simulator.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
@@ -7,6 +9,31 @@ use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Frames absorbed per read per joint, so a flooding bus cannot stretch a cycle.
 const FRAMES_PER_JOINT: usize = 4;
+
+/// What a drive fault does to the other axes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FaultPolicy<const N: usize> {
+    /// Any fault fails the read, so the loop e-stops every axis: the safe default.
+    #[default]
+    AllAxes,
+    /// A fault stops only the axes sharing its group id (`groups[joint]`); the rest keep running.
+    AxisGroups([u8; N]),
+}
+
+/// The axes isolated as faulted (bit i is joint i), shared by the sensor that detects faults and the motor that stops them.
+#[derive(Debug, Clone, Default)]
+pub struct JointFaults(Arc<AtomicU64>);
+
+impl JointFaults {
+    pub fn mask(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+
+    /// Lets the isolated axes run again; call after the drives' own errors are cleared.
+    pub fn clear(&self) {
+        self.0.store(0, Relaxed);
+    }
+}
 
 /// Joint feedback from CAN. A read returns a new sample once every joint has reported; otherwise it
 /// waits at most `timeout` and returns the previous sample unchanged (same sequence, old timestamp),
@@ -22,6 +49,8 @@ pub struct CanSensor<B, C, const N: usize> {
     last: Option<Sample<N>>,
     health_timeout: Option<Duration>,
     last_health: [Instant; N],
+    policy: FaultPolicy<N>,
+    faults: JointFaults,
 }
 
 impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
@@ -44,6 +73,8 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             last: None,
             health_timeout: None,
             last_health: [Instant::now(); N],
+            policy: FaultPolicy::AllAxes,
+            faults: JointFaults::default(),
         }
     }
 
@@ -53,13 +84,37 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         self.health_timeout = Some(timeout);
         self
     }
+
+    /// Contain faults as `policy` says, recording the isolated axes in `faults` (give the same handle to the motor).
+    pub fn with_fault_policy(mut self, policy: FaultPolicy<N>, faults: JointFaults) -> Self {
+        self.policy = policy;
+        self.faults = faults;
+        self
+    }
+
+    /// Under `AxisGroups` isolates the group of `joint`; otherwise fails the read with `kind`.
+    fn contain(&self, joint: usize, kind: &'static str) -> Result<(), IoError> {
+        let FaultPolicy::AxisGroups(groups) = self.policy else {
+            return Err(IoError { kind });
+        };
+        let group = (0..N)
+            .filter(|&j| groups[j] == groups[joint])
+            .fold(0, |mask, j| mask | (1u64 << j));
+        self.faults.0.fetch_or(group, Relaxed);
+        Ok(())
+    }
+
+    /// The joints still expected to report.
+    fn live(&self) -> u64 {
+        Self::ALL & !self.faults.mask()
+    }
 }
 
 impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B, C, N> {
     fn read(&mut self) -> Result<Sample<N>, IoError> {
         let deadline = Instant::now() + self.timeout;
         for _ in 0..FRAMES_PER_JOINT * N {
-            let wait = if self.fresh == Self::ALL {
+            let wait = if self.fresh & self.live() == self.live() {
                 Duration::ZERO
             } else {
                 deadline.saturating_duration_since(Instant::now())
@@ -68,11 +123,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 break;
             };
             match self.codec.decode(&frame) {
-                Some(Rx::Fault(joint)) if joint < N => {
-                    return Err(IoError {
-                        kind: "drive fault",
-                    })
-                }
+                Some(Rx::Fault(joint)) if joint < N => self.contain(joint, "drive fault")?,
                 Some(Rx::Feedback(joint, fb)) if joint < N => {
                     self.position[joint] = fb.position_rad;
                     self.velocity[joint] = fb.velocity_rad_s;
@@ -84,17 +135,19 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
         }
         if let Some(limit) = self.health_timeout {
             let now = Instant::now();
-            if self
-                .last_health
-                .iter()
-                .any(|&t| now.saturating_duration_since(t) > limit)
-            {
-                return Err(IoError {
-                    kind: "heartbeat lost",
-                });
+            for joint in 0..N {
+                if now.saturating_duration_since(self.last_health[joint]) > limit {
+                    self.contain(joint, "heartbeat lost")?;
+                }
             }
         }
-        if self.fresh == Self::ALL {
+        let live = self.live();
+        if live == 0 {
+            return Err(IoError {
+                kind: "all axes faulted",
+            });
+        }
+        if self.fresh & live == live {
             self.fresh = 0;
             self.sequence += 1;
             let sample = Sample {
@@ -117,6 +170,9 @@ pub struct CanMotor<B, C, const N: usize> {
     bus: B,
     codec: C,
     estopped: bool,
+    faults: JointFaults,
+    /// Isolated joints that already got their e-stop frame.
+    stopped: u64,
 }
 
 impl<B: FrameBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
@@ -126,12 +182,21 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
             bus,
             codec,
             estopped: false,
+            faults: JointFaults::default(),
+            stopped: 0,
         }
+    }
+
+    /// Stop the joints the sensor isolates in `faults` (one e-stop frame each, then no torque) while the rest keep their commands.
+    pub fn with_faults(mut self, faults: JointFaults) -> Self {
+        self.faults = faults;
+        self
     }
 
     /// Allow commands again; call after `Watchdog::reset` and the drives' own e-stop reset.
     pub fn rearm(&mut self) {
         self.estopped = false;
+        self.stopped = 0;
     }
 }
 
@@ -140,7 +205,16 @@ impl<B: FrameBus, C: JointCodec, const N: usize> MotorOutput<N> for CanMotor<B, 
         if self.estopped {
             return Err(IoError { kind: "e-stopped" });
         }
+        let faulted = self.faults.mask();
         for (joint, &torque_nm) in command.iter().enumerate() {
+            let bit = 1 << joint;
+            if faulted & bit != 0 {
+                if self.stopped & bit == 0 {
+                    self.bus.send(&self.codec.encode_estop(joint))?;
+                    self.stopped |= bit;
+                }
+                continue;
+            }
             self.bus.send(
                 &self
                     .codec

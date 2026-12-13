@@ -16,9 +16,18 @@
 //!
 //! `--sim-odrive step|soak|heartbeat|axis-error` instead runs one end-to-end scenario through the ODrive codec against
 //! a simulated drive on an in-memory bus (`soak` takes `--sim-seconds S` and `--k COMPRESSION`, default 3600 and 6).
+//!
+//! Multi-axis on one bus: `--sim-odrive fleet-load|fleet-cpu|fleet-estop --axes N` (1, 2, 3, 4, 6, 8 or 12) with `--bitrate BPS`
+//! (default 1000000), `--max-util F` (0.7) and `--loop-hz HZ` (500). The config is refused with an explanation if its worst-case
+//! bus load is over the limit. `fleet-load` also measures the load, `fleet-cpu` leaves the meter off to time the tick, and
+//! `fleet-estop` injects an axis fault `--trials T` times (default 20) under `--policy all|halves` (every axis, or only the
+//! fault's half of the axes). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
 
 use std::time::Duration;
 
+use quantum_control_core::can::bus_load::BusBudget;
+use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
+use quantum_control_core::can::ODrive;
 use quantum_control_core::rt::{self, RtConfig};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::{
@@ -154,6 +163,22 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
             );
             publish("soak", &run.report, k);
         }
+        "fleet-load" | "fleet-cpu" | "fleet-estop" => {
+            let axes = arg(args, "--axes").map_or(2, |v| v.parse().expect("--axes"));
+            match axes {
+                1 => fleet::<1>(mode, args),
+                2 => fleet::<2>(mode, args),
+                3 => fleet::<3>(mode, args),
+                4 => fleet::<4>(mode, args),
+                6 => fleet::<6>(mode, args),
+                8 => fleet::<8>(mode, args),
+                12 => fleet::<12>(mode, args),
+                n => {
+                    eprintln!("--axes {n}: supported counts are 1, 2, 3, 4, 6, 8, 12");
+                    std::process::exit(2);
+                }
+            }
+        }
         "heartbeat" | "axis-error" => {
             let run = if mode == "heartbeat" {
                 heartbeat_loss()
@@ -170,6 +195,92 @@ fn sim_odrive(mode: &str, args: &[String], rt: Option<RtConfig>) {
             eprintln!(
                 "--sim-odrive: unknown scenario {other:?} (step, soak, heartbeat, axis-error)"
             );
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The bus budget from `--bitrate` and `--max-util`.
+fn bus_budget(args: &[String]) -> BusBudget {
+    BusBudget::new(
+        arg(args, "--bitrate").map_or(1_000_000, |v| v.parse().expect("--bitrate")),
+        arg(args, "--max-util").map_or(MAX_BUS_UTILISATION, |v| v.parse().expect("--max-util")),
+    )
+}
+
+/// One multi-axis scenario with `N` axes (see `can::fleet`); a config over its bus budget exits with the reason.
+fn fleet<const N: usize>(mode: &str, args: &[String]) {
+    use quantum_control_core::can::driver::FaultPolicy;
+    use quantum_control_core::can::fleet::{isolation, run};
+    use quantum_control_core::can::scenarios::{RigConfig, LOOP_HZ};
+
+    let loop_hz = arg(args, "--loop-hz").map_or(LOOP_HZ, |v| v.parse().expect("--loop-hz"));
+    let cfg = RigConfig::<N> {
+        loop_hz,
+        budget: bus_budget(args),
+        meter: mode == "fleet-load",
+        ..Default::default()
+    };
+    if mode == "fleet-estop" {
+        let (policy, label) = match arg(args, "--policy").as_deref() {
+            None | Some("all") => (FaultPolicy::AllAxes, "all axes"),
+            Some("halves") => (
+                FaultPolicy::AxisGroups(std::array::from_fn(|i| u8::from(i >= N / 2))),
+                "fault's half",
+            ),
+            Some(other) => {
+                eprintln!("--policy {other:?}: use all or halves");
+                std::process::exit(2);
+            }
+        };
+        let trials = arg(args, "--trials").map_or(20, |v| v.parse().expect("--trials"));
+        match isolation::<N>(policy, label, loop_hz, trials) {
+            Ok(run) => println!("{run}"),
+            Err(e) => {
+                eprintln!("bus budget: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    match run(
+        cfg,
+        arg(args, "--sim-seconds").map_or(5.0, |v| v.parse().expect("--sim-seconds")),
+    ) {
+        Ok(run) => {
+            println!(
+                "{run}
+{}",
+                run.report.summary
+            );
+            if let Some(path) = arg(args, "--jsonl") {
+                run.report
+                    .publish("fleet", Some(&path), Duration::from_secs_f64(1.0 / loop_hz))
+                    .expect("write --jsonl");
+            }
+        }
+        Err(e) => {
+            eprintln!("bus budget: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// With `--bitrate`, refuses an `--odrive` run whose worst-case bus load is over the `--max-util` limit.
+fn check_bus(args: &[String], nodes: [u8; JOINTS], hz: f64) {
+    if arg(args, "--bitrate").is_none() {
+        return;
+    }
+    let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
+    let traffic = codec.traffic(hz, Duration::from_millis(10), Duration::from_millis(100));
+    match bus_budget(args).check(JOINTS, &traffic) {
+        Ok(load) => println!(
+            "bus load      : {:.1} % worst case of the limit {:.0} %",
+            load.utilisation * 100.0,
+            bus_budget(args).max_utilisation * 100.0
+        ),
+        Err(e) => {
+            eprintln!("bus budget: {e}");
             std::process::exit(2);
         }
     }
@@ -262,6 +373,9 @@ fn main() {
     // After the telemetry thread exists, so only the loop thread is real-time.
     if let Some(cfg) = rt {
         println!("rt            : {}", rt::enter(&cfg));
+    }
+    if let Some(nodes) = odrive {
+        check_bus(&args, nodes, hz);
     }
     println!("quantum-control-core demo: {hz} Hz for {seconds} s, {JOINTS} joints, spin tail {spin_us} us");
     let (report, last_cmd, last_pos) = match can_if {

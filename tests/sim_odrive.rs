@@ -95,7 +95,7 @@ fn an_injected_axis_error_idles_the_axis_and_shows_in_the_next_heartbeat_until_c
     for frame in b.codec.arm_frames(0, ControlMode::Torque) {
         b.send(&frame);
     }
-    b.node.inject_axis_error(0x40);
+    b.node.inject_axis_error(0, 0x40);
     assert_eq!(b.heartbeat(Duration::from_millis(250)), Some((0x40, 1)));
     b.torque(2.0);
     let rearm = b.codec.arm_frames(0, ControlMode::Torque);

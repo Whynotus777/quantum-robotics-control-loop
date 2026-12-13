@@ -1,9 +1,11 @@
-//! A simulated ODrive CANSimple node on any frame bus (a thread around the existing plant that answers host frames and emits encoder estimates and heartbeats at ODrive rates), so the real codec and loop are exercised end to end with jitter, dropped frames and axis errors and no hardware.
+//! Simulated ODrive CANSimple axes on any frame bus (one thread around the existing plant that answers host frames and emits encoder estimates and heartbeats per axis at ODrive rates), so the real codec and loop are exercised end to end with jitter, dropped frames and per-axis faults and no hardware.
 //!
-//! Per axis it follows the documented state machine: it powers up in idle and velocity control, applies torque
+//! Each axis follows the documented state machine: it powers up in idle and velocity control, applies torque
 //! commands only in closed loop with the torque control mode, goes idle on any axis error, latches an e-stop until
 //! Clear_Errors, and reports errors in its next heartbeat. Position and velocity inputs are ignored: the host
-//! loop commands torque, and a real drive would close those loops itself.
+//! loop commands torque, and a real drive would close those loops itself. Axes are independent: an error or an
+//! Estop on one leaves the others running. All axes share one thread and one send time per period, so their frames
+//! leave in bursts and the bus's arbitration is not modelled (see `bus_load`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -66,26 +68,26 @@ pub struct SimOdriveStats {
     pub torque_commands_applied: u64,
 }
 
-#[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    mute_heartbeats: AtomicBool,
-    injected_error: AtomicU32,
-    estop_at: Mutex<Option<Instant>>,
+    /// Bit i set: axis i sends no heartbeats.
+    mute_heartbeats: AtomicU64,
+    injected_error: Vec<AtomicU32>,
+    estop_at: Mutex<Vec<Option<Instant>>>,
     estimates: AtomicU64,
     heartbeats: AtomicU64,
     dropped: AtomicU64,
     applied: AtomicU64,
 }
 
-/// Handle to a running simulated node; dropping it stops the thread.
+/// Handle to running simulated axes; dropping it stops the thread.
 pub struct SimOdrive {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SimOdrive {
-    /// Starts one node per joint of `plant` (node ids `nodes`) on `bus`.
+    /// Starts one axis per joint of `plant` (node ids `nodes`) on `bus`.
     pub fn spawn<B, const N: usize>(
         bus: B,
         nodes: [u8; N],
@@ -95,7 +97,16 @@ impl SimOdrive {
     where
         B: FrameBus + Send + 'static,
     {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            mute_heartbeats: AtomicU64::new(0),
+            injected_error: (0..N).map(|_| AtomicU32::new(0)).collect(),
+            estop_at: Mutex::new(vec![None; N]),
+            estimates: AtomicU64::new(0),
+            heartbeats: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
+        });
         let thread = thread::spawn({
             let shared = shared.clone();
             move || Node::new(bus, nodes, plant, cfg, shared).run()
@@ -106,19 +117,29 @@ impl SimOdrive {
         }
     }
 
-    /// Raises `bits` in every axis's error word: the axis idles at once and the next heartbeat reports it.
-    pub fn inject_axis_error(&self, bits: u32) {
-        self.shared.injected_error.fetch_or(bits, Relaxed);
+    /// Raises `bits` in axis `axis`'s error word: it idles at once and its next heartbeat reports the error.
+    pub fn inject_axis_error(&self, axis: usize, bits: u32) {
+        self.shared.injected_error[axis].fetch_or(bits, Relaxed);
     }
 
-    /// Stops (or resumes) heartbeats while estimates keep flowing, like a drive whose heartbeat producer died.
-    pub fn mute_heartbeats(&self, mute: bool) {
-        self.shared.mute_heartbeats.store(mute, Relaxed);
+    /// Stops (or resumes) the heartbeats of `axis` while its encoder estimates keep flowing, like a drive whose heartbeat producer died.
+    pub fn mute_heartbeats(&self, axis: usize, mute: bool) {
+        let bit = 1u64 << axis;
+        if mute {
+            self.shared.mute_heartbeats.fetch_or(bit, Relaxed);
+        } else {
+            self.shared.mute_heartbeats.fetch_and(!bit, Relaxed);
+        }
     }
 
-    /// When the first Estop frame reached the node.
+    /// When the first Estop frame reached any axis.
     pub fn estop_received_at(&self) -> Option<Instant> {
-        *self.shared.estop_at.lock().expect("estop_at")
+        self.estop_times().into_iter().flatten().min()
+    }
+
+    /// When the first Estop frame reached each axis.
+    pub fn estop_times(&self) -> Vec<Option<Instant>> {
+        self.shared.estop_at.lock().expect("estop_at").clone()
     }
 
     pub fn stats(&self) -> SimOdriveStats {
@@ -218,7 +239,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let mut estimates = Tick::new(self.cfg.estimate_period, start);
         let mut heartbeats = Tick::new(self.cfg.heartbeat_period, start);
         while !self.shared.stop.load(Relaxed) {
-            self.apply_injected_error();
+            self.apply_injected_errors();
             let now = Instant::now();
             let wait = estimates
                 .at
@@ -238,21 +259,21 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 estimates.advance(self.cfg.jitter, r);
             }
             if now >= heartbeats.at {
-                if !self.shared.mute_heartbeats.load(Relaxed) {
-                    self.emit_heartbeats();
-                }
+                self.emit_heartbeats();
                 let r = self.rand();
                 heartbeats.advance(self.cfg.jitter, r);
             }
         }
     }
 
-    fn apply_injected_error(&mut self) {
-        let bits = self.shared.injected_error.swap(0, Relaxed);
-        if bits != 0 {
-            for axis in &mut self.axes {
-                axis.error |= bits;
-            }
+    fn apply_injected_errors(&mut self) {
+        let mut any = false;
+        for (axis, injected) in self.axes.iter_mut().zip(&self.shared.injected_error) {
+            let bits = injected.swap(0, Relaxed);
+            axis.error |= bits;
+            any |= bits != 0;
+        }
+        if any {
             self.idle_faulted_axes();
         }
     }
@@ -301,21 +322,11 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 }
             }
             HostMsg::Estop => {
-                self.shared
-                    .estop_at
-                    .lock()
-                    .expect("estop_at")
-                    .get_or_insert_with(Instant::now);
+                self.shared.estop_at.lock().expect("estop_at")[i].get_or_insert_with(Instant::now);
                 axis.error |= ESTOP_REQUESTED;
                 self.idle_faulted_axes();
-                let _ = self.motor.emergency_stop();
             }
-            HostMsg::ClearErrors => {
-                axis.error = 0;
-                if self.axes.iter().all(|a| a.error == 0) {
-                    self.motor.0.lock().expect("plant").estopped = false;
-                }
-            }
+            HostMsg::ClearErrors => axis.error = 0,
             _ => {}
         }
     }
@@ -346,7 +357,8 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
     }
 
     fn emit_heartbeats(&mut self) {
-        for i in 0..N {
+        let muted = self.shared.mute_heartbeats.load(Relaxed);
+        for i in (0..N).filter(|i| (muted >> i) & 1 == 0) {
             if !self.lost() {
                 let axis = &self.axes[i];
                 let _ = self

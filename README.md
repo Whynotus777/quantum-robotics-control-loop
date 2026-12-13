@@ -66,6 +66,8 @@ The loop is unchanged: `CanSensor` implements `SensorInput` and `CanMotor` imple
 - **Heartbeat health.** `CanSensor::with_health_timeout` also requires a healthy heartbeat from every joint within the timeout; the ODrive demo uses 350 ms (3.5 default heartbeat periods). Without it a drive whose heartbeat producer dies while encoder estimates keep flowing would go unnoticed.
 - **Simulated drive.** `can/sim_odrive.rs` is an ODrive node on the in-memory bus: a thread around the sim plant that decodes the host's CANSimple frames and emits encoder estimates (10 ms) and heartbeats (100 ms) with optional jitter, dropped frames and an injectable axis error. It powers up idle, applies torque only in closed loop with torque control, idles on any error, and latches an e-stop until Clear_Errors. `can/scenarios.rs` runs the real loop through the real codec against it; `control_loop_demo --sim-odrive step|soak|heartbeat|axis-error` prints the numbers (`--sim-seconds` and `--k` set the soak length and time compression, default 3600 s and x4). Compression scales the loop rate and node periods by k, inertia by 1/k², damping and the derivative gain by 1/k; it is wall-clock based, so a busy host shows up as deadline misses.
 - **Real-time mode.** `--rt` (`rt.rs`) puts the loop thread on SCHED_FIFO (`--rt-prio`, default 80), locks memory with `mlockall`, pins it to `--rt-cpu`, pre-faults the stack and the stats buffers, and sleeps to absolute deadlines with `clock_nanosleep(TIMER_ABSTIME)` plus a short spin. Every step the OS denies logs one `rt_degraded` warning and the run continues; pinning is skipped without SCHED_FIFO because it measured worse. Bring-up and measured numbers: [RT.md](RT.md).
+- **Several axes on one bus.** `can/bus_load.rs` computes the worst-case load (frames per second times worst-case stuffed bits, `47 + 8·len + ⌊(33 + 8·len)/4⌋`: 95 bits for a torque command, 135 for an 8-byte frame) and refuses a config over the utilisation limit (default 70 %) with an error that says how many axes or what loop rate would fit; `ODrive::traffic` derives each axis's streams from the codec's own encoders. `can/scenarios.rs` builds `Rig<N>` and `RigConfig`, which runs the check before starting anything, and `control_loop_demo --can ... --odrive ... --bitrate BPS` applies it to a real run. The model is rate arithmetic plus exact bit counts, not an arbitration simulation.
+- **Fault isolation.** `FaultPolicy::AllAxes` (default) makes any drive fault or lost heartbeat fail the read, so the loop e-stops every axis. `FaultPolicy::AxisGroups` (a group id per joint, for instance one per leg, per arm or per wheel pair) instead isolates only the faulted joint's group: the sensor stops waiting on those joints, the motor sends each of them one Estop and no more torque, and the other groups keep running. Clearing the drives' errors and `JointFaults::clear` brings the group back. A fault is seen through the drive's heartbeat, so it is noticed within one heartbeat period. Lost encoder estimates are not isolated: they still stale-stop the whole loop.
 - **Feedback timeout.** `CanSensor::read` waits at most its `timeout` (the demo uses a quarter period) for every joint to report. If one is silent it returns the previous sample unchanged, so the watchdog's sensor timeout trips `StaleSensor`; before any feedback it returns an error (`SensorError`). A drive fault flag is also a read error.
 - **E-stop.** `CanMotor::emergency_stop` sends one e-stop frame per joint; further calls do nothing, and `write` refuses until `rearm()`. Drives must latch the e-stop and treat repeats as no-ops.
 - **Hot path.** Frames are `Copy` arrays, `SocketBus` uses nonblocking `write` and `ppoll`/`read` on stack buffers, and a read absorbs at most 4 frames per joint. Opening the socket allocates, so it happens before the loop.
@@ -120,7 +122,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-124 tests (plus 1 ignored vcan test), all passing locally and in CI:
+139 tests (plus 1 ignored vcan test), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -131,7 +133,9 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
 | `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 17 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
 | `src/can/odrive.rs` | 16 | ODrive golden frames: Set_Axis_State and Set_Input_Vel bytes from the ODrive docs, Set_Input_Torque, Set_Input_Pos, Estop and Set_Controller_Mode from the documented field tables, the docs' candump heartbeats, error-bit heartbeats, non-finite estimates, ignored foreign frames, node-id validation, Clear_Errors and arm frames, and the drive-side decode and encode used by the simulator. |
-| `tests/no_alloc.rs` | 3 | A counting global allocator over whole ticks in steady state (wake-up, sense, control, safety, actuate, accounting): zero allocations on the simulated plant, through the ODrive codec and in-memory bus, and with telemetry attached. |
+| `tests/no_alloc.rs` | 3 | A counting global allocator over whole ticks in steady state (wake-up, sense, control, safety, actuate, accounting): zero allocations on the simulated plant, through the ODrive codec and in-memory bus, with telemetry attached, and for 12 axes under per-group fault isolation. |
+| `src/can/bus_load.rs` | 7 | Worst-case frame lengths against the standard formula, exact stuffed length between the unstuffed and worst-case bounds, runs of equal bits costing stuff bits, the meter's counts, a fitting config, a rejected one with its suggested axes and rate (which then do fit), and the inclusive limit. |
+| `tests/fleet.rs` | 7 | 12 axes at 500 Hz refused on 1 Mbit/s with the documented message, 6 axes refused on 500 kbit/s, measured load under the computed worst case and frame rates matching the rates, all-axes e-stop reaching every axis within 5 ms of each other, group isolation stopping only the faulted half with the loop still running, a contained fault not failing the read, and one Estop per isolated axis with no torque. |
 | `tests/overrun_policy.rs` | 8 | The N-hold / M-e-stop policy on the watchdog (thresholds, recovery, disabled, latched) and in the loop with injected slow ticks, on the sim plant and against the simulated ODrive: held commands equal the last safe one, the alert and JSONL fields appear, the e-stop reaches the motor and the drive. |
 | `src/rt.rs` | 6 | Real-time mode: denied steps are reported and never fatal, pinning skipped without SCHED_FIFO, pinning restricts the CPU mask, the absolute sleep wakes at the deadline and not before, a past deadline returns at once, thread CPU time counts work but not sleep. |
 | `src/step.rs` | 2 | Rise, overshoot and settling metrics of a known trace, and no rise time for a response that never rises. |
@@ -172,6 +176,48 @@ Measured on a shared 8-vCPU cloud VM (Intel Xeon, Linux 6.12, normal scheduler, 
 | ODrive codec + simulated drive, x4 (500 µs) | 185 / 713 / 5849 µs | 6.2 / 14.0 / 70 µs | 2.8 % |
 
 The wall-clock figure over the CAN path is mostly the sensor waiting up to a quarter period for the next 100 Hz estimate, not computing. Compute is far inside the period even at its maximum (140 µs of 2000 µs; 70 µs of 500 µs at x4), so the deadline misses in these runs come from scheduling delay, not from the tick's work. The tick is allocation-free, so there was nothing to optimize in it.
+
+### Several axes on one bus (`--sim-odrive fleet-load|fleet-cpu|fleet-estop`)
+
+Computed worst-case bus load against the load measured on the in-memory bus (exact stuffed bit counts of every frame sent, per simulated second; 70 % limit; estimates 100 Hz and heartbeats 10 Hz per axis). Measured sits 11 to 14 % under the computed figure because real frames stuff fewer bits than the worst case.
+
+| Axes ` loop rate | Bus | Computed worst | Measured | Frames/s measured / expected | Verdict |
+|---|---|---|---|---|---|
+| 2 ` 500 Hz | 1 Mbit/s | 124.7 kbit/s (12.5 %) | 108.6 kbit/s (10.9 %) | 1219 / 1220 | ok |
+| 6 ` 500 Hz | 1 Mbit/s | 374.1 kbit/s (37.4 %) | 323.9 kbit/s (32.4 %) | 3658 / 3660 | ok |
+| 12 ` 500 Hz | 1 Mbit/s | 748 kbit/s (74.8 %) | not started | | rejected: at most 11 axes or 458 Hz |
+| 12 ` 250 Hz | 1 Mbit/s | 463.2 kbit/s (46.3 %) | 399.2 kbit/s (39.9 %) | 4316 / 4320 | ok |
+| 2 ` 500 Hz | 500 kbit/s | 124.7 kbit/s (24.9 %) | 108.6 kbit/s (21.7 %) | 1219 / 1220 | ok |
+| 6 ` 500 Hz | 500 kbit/s | 374 kbit/s (74.8 %) | not started | | rejected: at most 5 axes or 458 Hz |
+| 6 ` 250 Hz | 500 kbit/s | 231.6 kbit/s (46.3 %) | 200.2 kbit/s (40.0 %) | 2159 / 2160 | ok |
+| 12 ` 250 Hz | 500 kbit/s | 463 kbit/s (92.6 %) | not started | | rejected: at most 9 axes or 151 Hz |
+| 12 ` 125 Hz | 500 kbit/s | 320.7 kbit/s (64.1 %) | 276.2 kbit/s (55.2 %) | 2820 / 2820 | ok |
+
+Thread CPU time per tick (`fleet-cpu`, meter off, 10 s runs, shared 8-vCPU box, release build; the tick makes zero allocations at every N, tested at 12):
+
+| Axes ` loop rate | CPU p50 | CPU p99 | CPU max | Max / period |
+|---|---|---|---|---|
+| 1 ` 500 Hz | 6.2 µs | 22.5 µs | 171.6 µs | 8.6 % |
+| 2 ` 500 Hz | 6.6 µs | 18.8 µs | 66.6 µs | 3.3 % |
+| 6 ` 500 Hz | 7.8 µs | 21.4 µs | 46.3 µs | 2.3 % |
+| 2 ` 250 Hz | 6.8 µs | 20.7 µs | 238.2 µs | 6.0 % |
+| 6 ` 250 Hz | 8.5 µs | 21.7 µs | 27.4 µs | 0.7 % |
+| 12 ` 250 Hz | 10.4 µs | 26.7 µs | 105.6 µs | 2.6 % |
+
+The median grows by about 0.4 µs per axis and the p99 barely moves; the maxima are preemption on the shared box, not axis count. The 500 Hz runs at N = 2 and 6 had 7 and 23 deadline overruns (the policy held 2 and 12 cycles) from that contention; the 250 Hz runs had 1 and 0.
+
+Fault of axis 0 injected at 30 heartbeat phases, 100 ms heartbeats (`fleet-estop`): injection to the Estop frame reaching each drive, over every stopped axis.
+
+| Axes | Policy | Axes stopped | Loop e-stopped | Latency p50 / p99 / max | Arrival skew across axes, max |
+|---|---|---|---|---|---|
+| 2 | all axes | 2 | 30 of 30 | 48.3 / 98.3 / 98.3 ms | 0.01 ms |
+| 6 | all axes | 6 | 30 of 30 | 45.7 / 98.3 / 98.3 ms | 0.04 ms |
+| 12 ` 250 Hz | all axes | 12 | 30 of 30 | 48.3 / 98.3 / 98.3 ms | under 0.01 ms |
+| 2 | fault's half | 1 | 0 of 30 | 48.3 / 99.0 / 99.0 ms | |
+| 6 | fault's half | 3 | 0 of 30 | 48.2 / 98.3 / 98.3 ms | |
+| 12 ` 250 Hz | fault's half | 6 | 0 of 30 | 48.2 / 98.2 / 98.2 ms | |
+
+The latency is the heartbeat period, not the loop: a drive reports an error only in its next heartbeat, so the wait is uniform over 0 to 100 ms, and the loop's own reaction plus bus delivery adds under 0.1 ms. Axes are stopped together (skew at most 0.04 ms). To cut the latency, shorten the drives' heartbeat period and budget for it (each 10 ms heartbeat stream costs about 12 kbit/s more worst case per axis than at 100 ms).
 
 ### Step response (`examples/step_response.rs`)
 

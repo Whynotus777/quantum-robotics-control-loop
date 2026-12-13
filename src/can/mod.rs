@@ -4,7 +4,9 @@
 //! ([`generic::GenericV1`] is the vendor-neutral layout), and [`CanSensor`] / [`CanMotor`] implement the
 //! loop's traits on top. A vendor codec (CubeMars, ODrive, ...) is one more module implementing [`JointCodec`].
 
+pub mod bus_load;
 pub mod driver;
+pub mod fleet;
 pub mod generic;
 pub mod mem;
 pub mod odrive;

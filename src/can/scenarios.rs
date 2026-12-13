@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::driver::{CanMotor, CanSensor};
+use super::bus_load::{BusBudget, BusLoad, BusLoadError, BusMeter};
+use super::driver::{CanMotor, CanSensor, FaultPolicy, JointFaults};
 use super::mem::{MemBus, MemHub};
 use super::odrive::{ODrive, ESTOP_REQUESTED};
 use super::sim_odrive::{SimOdrive, SimOdriveConfig, SimOdriveStats};
@@ -20,13 +21,14 @@ use crate::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use crate::step::{step_metrics, Recorder, StepMetrics};
 use crate::{run_loop, LoopConfig, LoopReport, PdController, SafetyConfig, StopFlag, Watchdog};
 
-const NODE: u8 = 3;
 const INERTIA: f64 = 0.02;
 const DAMPING: f64 = 0.05;
 const KP: f64 = 4.0;
 const KD: f64 = 0.4;
 /// Loop rate of every scenario at compression 1.
 pub const LOOP_HZ: f64 = 500.0;
+/// Share of the bus a configuration may use by default; the rest is headroom for retries, e-stop bursts and other nodes.
+pub const MAX_BUS_UTILISATION: f64 = 0.7;
 /// Step response timing shared by the direct and CAN runs.
 const STEP_AT: f64 = 0.2;
 /// Simulated-time limits: three missed estimates and three and a half missed heartbeats.
@@ -37,46 +39,108 @@ const TIMEOUT_FLOOR: Duration = Duration::from_millis(250);
 /// Consecutive late cycles tolerated: scenarios measure misses instead of dying on a busy host.
 const LENIENT_OVERRUNS: u64 = 1_000_000;
 
-/// The loop, codec and simulated drive wired together over an in-memory bus, with the axis armed.
-pub struct Rig {
-    pub node: SimOdrive,
-    pub sensor: CanSensor<MemBus, ODrive<1>, 1>,
-    pub motor: CanMotor<MemBus, ODrive<1>, 1>,
+/// How a [`Rig`] is wired: speed, bus, fault containment and whether sent frames are metered.
+#[derive(Debug, Clone, Copy)]
+pub struct RigConfig<const N: usize> {
+    /// Time compression (see the module docs).
     pub k: f64,
+    /// Loop rate at compression 1.
+    pub loop_hz: f64,
+    pub node: SimOdriveConfig,
+    /// The bus the config must fit; the rig is refused if the computed worst case exceeds it.
+    pub budget: BusBudget,
+    pub policy: FaultPolicy<N>,
+    /// Count every frame sent (costs CPU per send, so leave off when timing the loop).
+    pub meter: bool,
 }
 
-impl Rig {
+impl<const N: usize> Default for RigConfig<N> {
+    fn default() -> Self {
+        Self {
+            k: 1.0,
+            loop_hz: LOOP_HZ,
+            node: SimOdriveConfig::default(),
+            budget: BusBudget::new(1_000_000, MAX_BUS_UTILISATION),
+            policy: FaultPolicy::AllAxes,
+            meter: false,
+        }
+    }
+}
+
+/// The loop, codec and `N` simulated drives wired together over one in-memory bus, with every axis armed.
+pub struct Rig<const N: usize> {
+    pub node: SimOdrive,
+    pub sensor: CanSensor<MemBus, ODrive<N>, N>,
+    pub motor: CanMotor<MemBus, ODrive<N>, N>,
+    pub faults: JointFaults,
+    pub meter: Option<Arc<BusMeter>>,
+    /// The computed worst-case load of this configuration.
+    pub load: BusLoad,
+    pub k: f64,
+    loop_hz: f64,
+}
+
+impl<const N: usize> Rig<N> {
+    /// One axis per node id 1..=N on the default 1 Mbit/s budget; panics if that bus cannot carry `N` axes.
     pub fn new(k: f64, node: SimOdriveConfig) -> Self {
-        let codec = ODrive::new([NODE]).expect("node id");
-        let hub = MemHub::new();
-        let plant: Arc<Mutex<SimMotor<1>>> = shared_plant(INERTIA / (k * k), DAMPING / k);
+        Self::build(RigConfig {
+            k,
+            node,
+            ..Default::default()
+        })
+        .expect("default bus budget")
+    }
+
+    /// Checks the bus budget first, then starts the drives; the error says what would fit.
+    pub fn build(cfg: RigConfig<N>) -> Result<Self, BusLoadError> {
+        let k = cfg.k;
+        let codec = ODrive::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
+        let load = cfg.budget.check(
+            N,
+            &codec.traffic(
+                cfg.loop_hz,
+                cfg.node.estimate_period,
+                cfg.node.heartbeat_period,
+            ),
+        )?;
+        let meter = cfg.meter.then(Arc::<BusMeter>::default);
+        let hub = meter.clone().map_or_else(MemHub::new, MemHub::metered);
+        let plant: Arc<Mutex<SimMotor<N>>> = shared_plant(INERTIA / (k * k), DAMPING / k);
         let (drive_bus, mut host) = (hub.endpoint(), hub.endpoint());
-        let period = Duration::from_secs_f64(1.0 / (LOOP_HZ * k));
+        let period = Duration::from_secs_f64(1.0 / (cfg.loop_hz * k));
+        let faults = JointFaults::default();
         // Both host endpoints exist before the drive starts talking, so none of its first frames is missed.
         let sensor = CanSensor::new(hub.endpoint(), codec, period / 4)
-            .with_health_timeout(scaled(HEALTH_TIMEOUT, k));
-        let motor = CanMotor::new(hub.endpoint(), codec);
-        for frame in codec.arm_frames(0, ControlMode::Torque) {
-            host.send(&frame).expect("arm");
+            .with_health_timeout(scaled(HEALTH_TIMEOUT, k))
+            .with_fault_policy(cfg.policy, faults.clone());
+        let motor = CanMotor::new(hub.endpoint(), codec).with_faults(faults.clone());
+        for joint in 0..N {
+            for frame in codec.arm_frames(joint, ControlMode::Torque) {
+                host.send(&frame).expect("arm");
+            }
         }
-        let node = SimOdrive::spawn(drive_bus, [NODE], plant, node.compressed(k));
-        // Like a real bring-up, start judging the drive only once it is talking.
+        let node = SimOdrive::spawn(drive_bus, codec.nodes(), plant, cfg.node.compressed(k));
+        // Like a real bring-up, start judging the drives only once they are all talking.
         let deadline = Instant::now() + Duration::from_secs(1);
-        while node.stats().estimates_sent == 0 && Instant::now() < deadline {
+        while node.stats().estimates_sent < N as u64 && Instant::now() < deadline {
             thread::sleep(Duration::from_micros(100));
         }
-        Self {
+        Ok(Self {
             node,
             sensor,
             motor,
+            faults,
+            meter,
+            load,
             k,
-        }
+            loop_hz: cfg.loop_hz,
+        })
     }
 
     /// A loop for `sim_seconds` of simulated time that returns at the first e-stop.
     pub fn loop_config(&self, sim_seconds: f64) -> LoopConfig {
         LoopConfig {
-            hz: LOOP_HZ * self.k,
+            hz: self.loop_hz * self.k,
             duration: Duration::from_secs_f64(sim_seconds / self.k),
             run_after_estop: false,
             cpu_time: true,
@@ -84,11 +148,11 @@ impl Rig {
         }
     }
 
-    pub fn controller(&self) -> PdController<1> {
+    pub fn controller(&self) -> PdController<N> {
         PdController::uniform(KP, KD / self.k)
     }
 
-    pub fn watchdog(&self) -> Watchdog<1> {
+    pub fn watchdog(&self) -> Watchdog<N> {
         watchdog(scaled(SENSOR_TIMEOUT, self.k))
     }
 }
@@ -97,7 +161,7 @@ fn scaled(timeout: Duration, k: f64) -> Duration {
     timeout.div_f64(k).max(TIMEOUT_FLOOR.min(timeout))
 }
 
-fn watchdog(sensor_timeout: Duration) -> Watchdog<1> {
+fn watchdog<const N: usize>(sensor_timeout: Duration) -> Watchdog<N> {
     Watchdog::new(SafetyConfig {
         sensor_timeout,
         max_consecutive_overruns: LENIENT_OVERRUNS,
@@ -143,7 +207,7 @@ pub fn step_comparison(target: f64, sim_seconds: f64) -> StepComparison {
     );
     let direct = step_metrics(&sensor.seconds_since(t0), target, STEP_AT);
 
-    let rig = Rig::new(1.0, SimOdriveConfig::default());
+    let rig = Rig::<1>::new(1.0, SimOdriveConfig::default());
     let (cfg, mut controller, mut guard) = (
         rig.loop_config(sim_seconds),
         rig.controller(),
@@ -223,7 +287,7 @@ pub fn soak(sim_seconds: f64, k: f64, rt: Option<RtConfig>) -> Soak {
         drop_probability: 0.01,
         ..Default::default()
     };
-    let mut rig = Rig::new(k, node);
+    let mut rig = Rig::<1>::new(k, node);
     let mut cfg = rig.loop_config(sim_seconds);
     cfg.absolute_sleep = rt.is_some();
     let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
@@ -290,7 +354,7 @@ pub struct EstopRun {
 /// Runs the loop holding 1 rad, calls `inject` on the drive after `inject_at`, and measures how long the loop
 /// takes to get an Estop frame to the drive.
 fn estop_after(inject_at: Duration, inject: impl Fn(&SimOdrive) + Sync) -> EstopRun {
-    let mut rig = Rig::new(1.0, SimOdriveConfig::default());
+    let mut rig = Rig::<1>::new(1.0, SimOdriveConfig::default());
     let cfg = rig.loop_config(3.0);
     let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
     let Rig {
@@ -338,14 +402,14 @@ fn estop_after(inject_at: Duration, inject: impl Fn(&SimOdrive) + Sync) -> Estop
 /// Heartbeats stop while encoder estimates keep flowing.
 pub fn heartbeat_loss() -> EstopRun {
     estop_after(Duration::from_millis(530), |node| {
-        node.mute_heartbeats(true)
+        node.mute_heartbeats(0, true)
     })
 }
 
 /// The drive raises an axis error (ESTOP_REQUESTED bit) and idles; its next heartbeat reports it.
 pub fn axis_error() -> EstopRun {
     estop_after(Duration::from_millis(530), |node| {
-        node.inject_axis_error(ESTOP_REQUESTED)
+        node.inject_axis_error(0, ESTOP_REQUESTED)
     })
 }
 

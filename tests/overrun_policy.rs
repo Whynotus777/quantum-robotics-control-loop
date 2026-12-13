@@ -169,7 +169,7 @@ fn on_the_sim_plant(burst_periods: u32, safety: SafetyConfig) -> Outcome {
 }
 
 fn against_sim_odrive(burst_periods: u32, safety: SafetyConfig) -> (Outcome, Option<Instant>) {
-    let rig = Rig::new(1.0, SimOdriveConfig::default());
+    let rig = Rig::<1>::new(1.0, SimOdriveConfig::default());
     let Rig {
         node,
         mut sensor,

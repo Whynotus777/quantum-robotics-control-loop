@@ -4,7 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Duration;
 
-use quantum_control_core::can::scenarios::Rig;
+use quantum_control_core::can::driver::FaultPolicy;
+use quantum_control_core::can::scenarios::{Rig, RigConfig};
 use quantum_control_core::can::sim_odrive::SimOdriveConfig;
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::telemetry;
@@ -67,8 +68,8 @@ impl<S> Probe<S> {
     }
 }
 
-impl<S: SensorInput<1>> SensorInput<1> for Probe<S> {
-    fn read(&mut self) -> Result<Sample<1>, IoError> {
+impl<S: SensorInput<N>, const N: usize> SensorInput<N> for Probe<S> {
+    fn read(&mut self) -> Result<Sample<N>, IoError> {
         self.marks.push(ALLOCATIONS.with(Cell::get));
         self.inner.read()
     }
@@ -83,7 +84,7 @@ fn config(hz: f64, ticks: usize) -> LoopConfig {
     }
 }
 
-fn lenient() -> Watchdog<1> {
+fn lenient<const N: usize>() -> Watchdog<N> {
     Watchdog::new(SafetyConfig {
         sensor_timeout: Duration::from_secs(1),
         max_consecutive_overruns: u64::MAX,
@@ -126,7 +127,7 @@ fn a_tick_on_the_simulated_plant_allocates_nothing() {
 
 #[test]
 fn a_tick_through_the_odrive_codec_and_bus_allocates_nothing() {
-    let rig = Rig::new(1.0, SimOdriveConfig::default());
+    let rig = Rig::<1>::new(1.0, SimOdriveConfig::default());
     let (cfg, mut controller) = (config(500.0, 1000), rig.controller());
     let Rig {
         node,
@@ -169,4 +170,34 @@ fn a_tick_with_telemetry_attached_allocates_nothing() {
     drop(cfg);
     assert!(collector.join().unwrap().received > 0, "telemetry flowed");
     assert_silent(&sensor, 1500, "telemetry hand-off");
+}
+
+/// Twelve axes on one bus under the per-group isolation policy, the largest and most branchy tick the rigs offer.
+#[test]
+fn a_twelve_axis_tick_with_fault_isolation_allocates_nothing() {
+    let rig = Rig::<12>::build(RigConfig {
+        loop_hz: 250.0,
+        policy: FaultPolicy::AxisGroups([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]),
+        ..Default::default()
+    })
+    .expect("12 axes at 250 Hz fit 1 Mbit/s");
+    let (cfg, mut controller) = (config(250.0, 750), rig.controller());
+    let Rig {
+        node,
+        sensor,
+        mut motor,
+        ..
+    } = rig;
+    let mut sensor = Probe::new(sensor, 750);
+    run_loop(
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut controller,
+        &mut lenient(),
+        &mut |_| [1.0; 12],
+        &StopFlag::new(),
+    );
+    drop(node);
+    assert_silent(&sensor, 750, "12 axes with fault isolation");
 }
