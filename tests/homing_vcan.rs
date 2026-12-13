@@ -12,13 +12,14 @@ use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::can::{CanMotor, CanSensor, GenericV1, JointCodec};
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::homing::{Method, Spec};
+use quantum_control_core::traits::SensorInput;
 
 fn ifname() -> String {
     std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into())
 }
 
 /// Homes on the vcan bus against a simulated drive, with a hard stop under the joint when `stop` is given.
-fn run(method: Method, stop: Option<f64>) -> Homed {
+fn run(method: Method, stop: Option<f64>) -> (Homed, f64) {
     let mut drive_bus = SocketBus::open(&ifname(), &[]).expect("open drive side");
     let alive = Arc::new(AtomicBool::new(true));
     let drive = {
@@ -59,27 +60,26 @@ fn run(method: Method, stop: Option<f64>) -> Homed {
         &mut sensor,
         &mut motor,
         spec,
-        200.0,
+        1000.0,
     );
+    let end = sensor.read().map_or(f64::NAN, |s| s.values[0]);
     alive.store(false, Ordering::SeqCst);
     drive.join().unwrap();
-    result
+    (result, end)
 }
 
 #[test]
 #[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
 fn the_current_position_becomes_zero_over_vcan() {
-    assert_eq!(run(Method::Current, None), Homed::Done { zero_rad: 0.0 });
+    assert_eq!(run(Method::Current, None).0, Homed::Done { zero_rad: 0.0 });
 }
 
 #[test]
 #[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
 fn the_hard_stop_method_finds_the_stop_over_vcan() {
-    match run(Method::HardStop, Some(-0.3)) {
+    let (result, end) = run(Method::HardStop, Some(-0.3));
+    match result {
         Homed::Done { zero_rad } => assert!((zero_rad + 0.3).abs() < 0.03, "zero at {zero_rad}"),
-        other => panic!(
-            "{other:?}; joint ended at {:?}",
-            sensor.read().map(|s| (s.values[0], s.velocities[0]))
-        ),
+        other => panic!("{other:?}; joint ended at {end}"),
     }
 }
