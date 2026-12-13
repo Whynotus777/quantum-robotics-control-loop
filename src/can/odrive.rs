@@ -23,7 +23,10 @@ use std::time::Duration;
 
 use super::bus_load::{AxisTraffic, Stream};
 use super::detection::Detection;
-use super::{ControlMode, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS};
+use super::generic::DriveMsg;
+use super::{
+    ControlMode, DriveSide, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS,
+};
 
 const CMD_HEARTBEAT: u32 = 0x01;
 const CMD_ESTOP: u32 = 0x02;
@@ -220,6 +223,10 @@ impl<const N: usize> JointCodec for ODrive<N> {
         }
     }
 
+    fn arm(&self, joint: usize, mode: ControlMode) -> Vec<Frame> {
+        self.arm_frames(joint, mode).to_vec()
+    }
+
     fn feedback_filters(&self) -> Vec<(u32, u32)> {
         self.nodes
             .iter()
@@ -230,6 +237,52 @@ impl<const N: usize> JointCodec for ODrive<N> {
                 ]
             })
             .collect()
+    }
+}
+
+impl<const N: usize> DriveSide for ODrive<N> {
+    fn decode_host(&self, f: &Frame) -> Option<DriveMsg> {
+        let (node, msg) = decode_host(f)?;
+        let joint = self.nodes.iter().position(|&n| n == node)?;
+        let command = |mode, c| Some(DriveMsg::Command(joint, JointCommand { mode, ..c }));
+        match msg {
+            HostMsg::Torque(nm) => command(ControlMode::Torque, JointCommand::torque(nm)),
+            HostMsg::Velocity {
+                turns_per_s,
+                torque_ff_nm,
+            } => command(
+                ControlMode::Velocity,
+                JointCommand {
+                    velocity_rad_s: turns_per_s * TAU,
+                    torque_nm: torque_ff_nm,
+                    ..JointCommand::default()
+                },
+            ),
+            HostMsg::Position {
+                turns,
+                velocity_ff_turns_per_s,
+                torque_ff_nm,
+            } => command(
+                ControlMode::Position,
+                JointCommand {
+                    position_rad: turns * TAU,
+                    velocity_rad_s: velocity_ff_turns_per_s * TAU,
+                    torque_nm: torque_ff_nm,
+                    ..JointCommand::default()
+                },
+            ),
+            HostMsg::Estop => Some(DriveMsg::Estop(joint)),
+            _ => None,
+        }
+    }
+
+    /// The encoder estimates frame; ODrive reports no torque in it.
+    fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
+        encode_estimates(
+            self.nodes[joint],
+            (fb.position_rad / TAU) as f32,
+            (fb.velocity_rad_s / TAU) as f32,
+        )
     }
 }
 

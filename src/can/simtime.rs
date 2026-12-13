@@ -36,6 +36,7 @@ struct Queued {
     frame: Frame,
     seq: u64,
     from_host: bool,
+    queued_at: Instant,
 }
 
 #[derive(Default)]
@@ -93,6 +94,12 @@ struct World {
     listeners: Vec<Listener>,
     drives: Vec<Drive>,
     injections: Vec<(Instant, usize, Injection)>,
+    /// Only the oldest host frame of a bus takes part in arbitration, as in a transmit queue that sends in order.
+    host_fifo: bool,
+    /// Every frame takes the worst-case stuffed time the queuing analysis assumes, not its exact bit pattern.
+    worst_case_frames: bool,
+    /// Longest a host frame took from being queued to crossing its bus.
+    worst_host_wait: Duration,
 }
 
 impl World {
@@ -103,6 +110,7 @@ impl World {
             frame,
             seq: self.seq,
             from_host,
+            queued_at: self.now,
         });
         if b.inflight.is_none() && b.start.is_none() {
             b.start = Some(self.now);
@@ -161,6 +169,7 @@ impl World {
         };
         b.start = (!b.pending.is_empty()).then_some(self.now);
         if sent.from_host {
+            self.worst_host_wait = self.worst_host_wait.max(self.now - sent.queued_at);
             self.host_frame(bus, &sent.frame);
             return;
         }
@@ -234,11 +243,19 @@ impl World {
 
     /// The bus wins arbitration for the lowest id among what is pending and occupies itself for that frame's exact bits.
     fn start(&mut self, bus: usize) {
-        let (now, bitrate) = (self.now, u64::from(self.budget.bitrate_bps));
+        let now = self.now;
         let b = &mut self.buses[bus];
         b.start = None;
-        let Some(winner) =
-            (0..b.pending.len()).min_by_key(|&i| (b.pending[i].frame.id, b.pending[i].seq))
+        let oldest_host = b
+            .pending
+            .iter()
+            .filter(|q| q.from_host)
+            .map(|q| q.seq)
+            .min();
+        let eligible = |q: &Queued| !self.host_fifo || !q.from_host || Some(q.seq) == oldest_host;
+        let Some(winner) = (0..b.pending.len())
+            .filter(|&i| eligible(&b.pending[i]))
+            .min_by_key(|&i| (b.pending[i].frame.id, b.pending[i].seq))
         else {
             return;
         };
@@ -246,10 +263,12 @@ impl World {
         let bits = self.budget.wire_bits(&sent.frame);
         b.frames += 1;
         b.bits += bits;
-        b.inflight = Some((
-            now + Duration::from_nanos(bits * 1_000_000_000 / bitrate),
-            sent,
-        ));
+        let time = if self.worst_case_frames {
+            self.budget.worst_case_time(sent.frame.len)
+        } else {
+            self.budget.wire_time(&sent.frame)
+        };
+        b.inflight = Some((now + time, sent));
     }
 
     fn take(&mut self, buses: &[SimBus]) -> Option<Arrival> {
@@ -287,6 +306,7 @@ impl SimWorld {
     ) -> Self {
         let now = Instant::now();
         let mut rng = cfg.seed | 1;
+        let phase = |rng: &mut u64| if cfg.aligned { 0.0 } else { uniform(rng) };
         let drives = nodes
             .iter()
             .zip(bus_of)
@@ -295,11 +315,11 @@ impl SimWorld {
                 bus: usize::from(bus),
                 estimates: Tick::new(
                     cfg.estimate_period,
-                    now + cfg.estimate_period.mul_f64(uniform(&mut rng)),
+                    now + cfg.estimate_period.mul_f64(phase(&mut rng)),
                 ),
                 heartbeats: Tick::new(
                     cfg.heartbeat_period,
-                    now + cfg.heartbeat_period.mul_f64(uniform(&mut rng)),
+                    now + cfg.heartbeat_period.mul_f64(phase(&mut rng)),
                 ),
                 muted: (false, false),
                 position: 0.0,
@@ -320,7 +340,27 @@ impl SimWorld {
             listeners: Vec::new(),
             drives,
             injections: Vec::new(),
+            host_fifo: false,
+            worst_case_frames: false,
+            worst_host_wait: Duration::ZERO,
         })))
+    }
+
+    /// Host frames leave in the order they were queued (one at a time per bus) instead of competing by id.
+    pub fn with_host_fifo(self) -> Self {
+        self.0.borrow_mut().host_fifo = true;
+        self
+    }
+
+    /// Charges every frame its worst-case stuffed time instead of its exact bit pattern, so a run is comparable with the analysis.
+    pub fn with_worst_case_frames(self) -> Self {
+        self.0.borrow_mut().worst_case_frames = true;
+        self
+    }
+
+    /// The longest any host frame took from being queued to crossing its bus.
+    pub fn worst_host_wait(&self) -> Duration {
+        self.0.borrow().worst_host_wait
     }
 
     /// A host-side endpoint on `bus`: it sends to the drives and, if `listen`, hears what they send from now on.

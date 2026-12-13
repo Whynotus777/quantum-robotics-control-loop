@@ -2,14 +2,17 @@
 //!
 //! Layers: [`FrameBus`] moves classic 8-byte frames, a [`JointCodec`] maps joints to frames
 //! ([`generic::GenericV1`] is the vendor-neutral layout), and [`CanSensor`] / [`CanMotor`] implement the
-//! loop's traits on top. A vendor codec (CubeMars, ODrive, ...) is one more module implementing [`JointCodec`].
+//! loop's traits on top. A vendor codec (CubeMars AK, MyActuator RMD-X, ODrive, ...); [`Mixed`] combines vendors on one rig is one more module implementing [`JointCodec`].
 
 pub mod bus_load;
+pub mod cubemars;
 pub mod detection;
 pub mod driver;
 pub mod fleet;
 pub mod generic;
 pub mod mem;
+pub mod mixed;
+pub mod myactuator;
 pub mod odrive;
 pub mod queuing;
 pub mod scenarios;
@@ -24,8 +27,11 @@ use std::time::{Duration, Instant};
 
 use crate::traits::IoError;
 
+pub use cubemars::Ak;
 pub use driver::{CanMotor, CanSensor};
-pub use generic::GenericV1;
+pub use generic::{DriveMsg, GenericV1};
+pub use mixed::Mixed;
+pub use myactuator::Rmd;
 pub use odrive::ODrive;
 
 /// Most joints one bus carries: the joint index is a 6-bit field in the frame id.
@@ -168,4 +174,16 @@ pub trait JointCodec {
     fn decode(&self, frame: &Frame) -> Option<Rx>;
     /// `(id, mask)` receive filters covering every frame `decode` understands, so unrelated bus traffic never reaches the loop.
     fn feedback_filters(&self) -> Vec<(u32, u32)>;
+    /// Frames that bring joint `joint` into `mode` before commands count (enter control mode, closed loop); none by default.
+    fn arm(&self, _joint: usize, _mode: ControlMode) -> Vec<Frame> {
+        Vec::new()
+    }
+}
+
+/// The drive's half of a vendor layout, for simulated drives and tests: read the host's frames, write the drive's replies.
+pub trait DriveSide {
+    /// What a host frame asks for; `None` for anything else.
+    fn decode_host(&self, f: &Frame) -> Option<DriveMsg>;
+    /// The frame this vendor's drive sends back with its measurement.
+    fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame;
 }

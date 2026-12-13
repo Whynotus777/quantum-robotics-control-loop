@@ -169,6 +169,21 @@ impl BusBudget {
         }
     }
 
+    /// Bus time of `frame`: exact on classic CAN, the stuffed worst case on CAN FD.
+    pub fn wire_time(&self, frame: &Frame) -> Duration {
+        match self.framing {
+            Framing::Classic => Duration::from_nanos(
+                u64::from(exact_bits(frame)) * 1_000_000_000 / u64::from(self.bitrate_bps),
+            ),
+            Framing::Fd { .. } => self.worst_case_time(frame.len),
+        }
+    }
+
+    /// Bus time of a frame of `len` bytes at the worst-case stuffing the queuing analysis assumes for every frame.
+    pub fn worst_case_time(&self, len: u8) -> Duration {
+        Duration::from_secs_f64(self.equivalent_bits(len.min(8)) / f64::from(self.bitrate_bps))
+    }
+
     /// Worst-case bus time added to fault detection on a bus of `axes` axes: a frame in flight plus every frame all axes could
     /// have pending at one instant (a command and one frame of each background stream per axis) delays the last good frame of a
     /// silent drive, and delays the Estop frames again by the same, which then take their own time one after another.

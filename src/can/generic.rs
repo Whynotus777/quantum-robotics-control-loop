@@ -14,7 +14,7 @@
 //!
 //! Readers reject any frame whose layout major is not 1. A breaking change bumps [`LAYOUT_MAJOR`].
 
-use super::{ControlMode, Frame, JointCodec, JointCommand, JointFeedback, Rx};
+use super::{ControlMode, DriveSide, Frame, JointCodec, JointCommand, JointFeedback, Rx};
 
 pub const LAYOUT_MAJOR: u32 = 1;
 
@@ -112,6 +112,16 @@ impl JointCodec for GenericV1 {
 
     fn feedback_filters(&self) -> Vec<(u32, u32)> {
         vec![(id(KIND_FEEDBACK, 0), 0x7C0)]
+    }
+}
+
+impl DriveSide for GenericV1 {
+    fn decode_host(&self, f: &Frame) -> Option<DriveMsg> {
+        Self::decode_host(self, f)
+    }
+
+    fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
+        Self::encode_feedback(self, joint, fb)
     }
 }
 

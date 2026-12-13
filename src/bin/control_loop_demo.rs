@@ -2,7 +2,7 @@
 //!
 //! Usage: control_loop_demo [--hz 500] [--seconds 5] [--spin-us 100] [--telemetry]
 //!                          [--freeze-sensor-at 2.0] [--rt [--rt-prio 80] [--rt-cpu N]] [--jsonl PATH]
-//!                          [--can IFACE [--odrive N0,N1,N2 [--odrive-arm]]] [--max-torque NM]
+//!                          [--can IFACE [--odrive N0,N1,N2 [--odrive-arm]] [--vendor generic|ak|rmd]] [--max-torque NM]
 //!
 //! `--can` runs the loop over SocketCAN (build with `--features socketcan`): against `examples/can_sim_drive`, or
 //! with `--odrive` against three ODrive axes with those node ids (see ODRIVE.md). `--odrive-arm` first puts each
@@ -72,15 +72,30 @@ struct Odrive {
 #[cfg(feature = "socketcan")]
 fn run_can(
     ifname: &str,
+    vendor: Option<&str>,
     odrive: Option<Odrive>,
     cfg: &LoopConfig,
     controller: &mut PdController<JOINTS>,
     watchdog: &mut Watchdog<JOINTS>,
     setpoints: &mut impl SetpointSource<JOINTS>,
 ) -> Run {
-    use quantum_control_core::can::socket::SocketBus;
-    use quantum_control_core::can::{ControlMode, FrameBus, GenericV1, ODrive};
+    use quantum_control_core::can::cubemars::{Gains, Range};
+    use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
+    use quantum_control_core::can::{Ak, GenericV1, ODrive, Rmd};
 
+    match vendor {
+        Some("ak") => {
+            let codec = Ak::new([1, 2, 3], Range::AK70_10, Gains::default()).expect("AK ids");
+            arm_all(ifname, &codec);
+            return run_over(ifname, codec, None, cfg, controller, watchdog, setpoints);
+        }
+        Some("rmd") => {
+            let codec = Rmd::new([1, 2, 3], RMD_X8_NM_PER_A, 0).expect("RMD ids");
+            return run_over(ifname, codec, None, cfg, controller, watchdog, setpoints);
+        }
+        Some("generic") | None => {}
+        Some(other) => panic!("--vendor {other}: expected generic, ak or rmd"),
+    }
     let Some(Odrive {
         nodes,
         arm,
@@ -93,14 +108,7 @@ fn run_can(
     };
     let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
     if arm {
-        let mut bus = SocketBus::open(ifname, &[]).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
-        for joint in 0..JOINTS {
-            for frame in codec.arm_frames(joint, ControlMode::Torque) {
-                bus.send(&frame).expect("send arm frame");
-            }
-        }
-        // Let each axis's next heartbeat report the new state before the loop starts judging it.
-        std::thread::sleep(Duration::from_millis(500));
+        arm_all(ifname, &codec);
     }
     run_over(
         ifname,
@@ -111,6 +119,21 @@ fn run_can(
         watchdog,
         setpoints,
     )
+}
+
+/// Sends each joint's arming frames (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
+#[cfg(feature = "socketcan")]
+fn arm_all<C: quantum_control_core::can::JointCodec>(ifname: &str, codec: &C) {
+    use quantum_control_core::can::socket::SocketBus;
+    use quantum_control_core::can::{ControlMode, FrameBus};
+
+    let mut bus = SocketBus::open(ifname, &[]).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
+    for joint in 0..JOINTS {
+        for frame in codec.arm(joint, ControlMode::Torque) {
+            bus.send(&frame).expect("send arm frame");
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 #[cfg(feature = "socketcan")]
@@ -161,6 +184,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
 #[cfg(not(feature = "socketcan"))]
 fn run_can(
     _: &str,
+    _: Option<&str>,
     _: Option<Odrive>,
     _: &LoopConfig,
     _: &mut PdController<JOINTS>,
@@ -509,6 +533,7 @@ fn main() {
     let jsonl = arg(&args, "--jsonl");
     let can_if = arg(&args, "--can");
     let odrive = arg(&args, "--odrive").map(|v| parse_nodes(&v));
+    let vendor = arg(&args, "--vendor");
     let odrive_arm = args.iter().any(|a| a == "--odrive-arm");
     let mut safety = SafetyConfig::default();
     if let Some(v) = arg(&args, "--max-torque") {
@@ -567,6 +592,7 @@ fn main() {
     let (report, last_cmd, last_pos) = match can_if {
         Some(ifname) => run_can(
             &ifname,
+            vendor.as_deref(),
             odrive.map(|nodes| Odrive {
                 nodes,
                 arm: odrive_arm,

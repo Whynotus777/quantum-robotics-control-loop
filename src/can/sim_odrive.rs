@@ -40,6 +40,8 @@ pub struct SimOdriveConfig {
     /// Probability that a periodic frame is lost on the bus.
     pub drop_probability: f64,
     pub seed: u64,
+    /// Every drive starts all its periodic frames at the same instant instead of at a seeded phase: the critical instant of the queuing analysis.
+    pub aligned: bool,
     /// Real-time scheduling for the drive thread, which stands in for hardware that never waits for the host's scheduler.
     pub rt: Option<RtConfig>,
 }
@@ -54,6 +56,7 @@ impl Default for SimOdriveConfig {
             late_delay: Duration::ZERO,
             drop_probability: 0.0,
             seed: 1,
+            aligned: false,
             rt: None,
         }
     }
