@@ -26,6 +26,8 @@ use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// The drill trips the stop once every joint turns at least this fast, so the stop is proven on moving joints.
 const MOVING_RAD_S: f64 = 0.3;
+/// How long the drill tolerates silence from a drive before it logs comm loss: three of the slowest feedback period (10 ms, an ODrive's default) that the 1 kHz loop meets.
+const FEEDBACK_STALE_S: f64 = 0.03;
 
 /// The communication-interruption protection time (ms) set on RMD drives (protocol V4.3 section 2.31, command 0xB3): the drive cuts its output when no CAN frame reaches it for this long.
 const RMD_PROTECT_MS: u32 = 200;
@@ -503,8 +505,12 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             .wait_for_feedback(Duration::from_secs(2))
             .map_err(|e| format!("no feedback: {}", e.kind))?;
         let (sink, logger) = spawn_logger(std::io::sink(), 4096);
-        let shared = Shared::<N>::new(sink, Watch::default());
-        let within = Duration::from_secs_f64(period * f64::from(Watch::default().stale_cycles));
+        let watch = Watch {
+            stale_cycles: (FEEDBACK_STALE_S * o.hz) as u32,
+            ..Watch::default()
+        };
+        let shared = Shared::<N>::new(sink, watch);
+        let within = Duration::from_secs_f64(FEEDBACK_STALE_S);
         let mut sensor = ObservedSensor::new(
             sensor.observe(),
             shared.clone(),

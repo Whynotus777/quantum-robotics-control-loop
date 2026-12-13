@@ -158,7 +158,20 @@ fn the_binary_commissions_each_simulated_vendor_on_vcan() {
     {
         let _drives = start("odrive", [1, 2, 3]);
         let (code, doc) = commission("odrive", "odrive", 3, &[]);
-        assert_eq!((code, doc["verdict"].as_str()), (0, Some("pass")), "{doc}");
+        // The crate configures no ODrive watchdog yet, so host silence cannot be proved and the rig cannot pass.
+        assert_eq!((code, doc["verdict"].as_str()), (1, Some("fail")), "{doc}");
+        expect(
+            &doc,
+            &[
+                ("scan", "pass"),
+                ("firmware", "pass"),
+                ("configure", "skipped"),
+                ("confirm", "pass"),
+                ("jog", "pass"),
+                ("host_silence", "unsupported"),
+                ("safe_stop", "pass"),
+            ],
+        );
     }
     {
         // The bus has node 3 but the layout names only 1 and 2: refused before any motion.
