@@ -91,7 +91,7 @@ fn no_feedback_yet_is_an_error_not_a_sample() {
 }
 
 #[test]
-fn startup_waits_for_the_first_feedback_of_every_joint_and_leaves_nothing_stale() {
+fn startup_waits_for_the_first_feedback_of_every_joint_and_holds_it_for_the_first_reads() {
     let (mut sensor, _motor, mut drive, _hub) = rig();
     let sender = thread::spawn(move || {
         thread::sleep(Duration::from_millis(60));
@@ -105,11 +105,10 @@ fn startup_waits_for_the_first_feedback_of_every_joint_and_leaves_nothing_stale(
         "returned before the feedback was sent"
     );
     let mut drive = sender.join().unwrap();
-    assert_eq!(
-        sensor.read().unwrap_err().kind,
-        "no CAN feedback yet",
-        "the startup sample is not reused"
-    );
+    let held = sensor
+        .read()
+        .expect("the startup sample is held until newer feedback");
+    assert_eq!((held.sequence, held.values), (1, POSITIONS));
     send_all(&mut drive, None);
     assert_eq!(sensor.read().unwrap().values, POSITIONS);
 }

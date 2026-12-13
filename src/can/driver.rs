@@ -130,7 +130,8 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     }
 
     /// Startup phase: reads until every live joint has reported feedback once, for at most `timeout`, then restarts the
-    /// silence clocks and forgets that sample, so the loop's first read waits for feedback newer than its own start. Fails with
+    /// silence clocks and keeps that sample as the last one, so the loop's first reads return it as a stale sample until newer
+    /// feedback arrives instead of failing with no feedback yet. Fails with
     /// `"no feedback at startup"` if the timeout passes, and with the drive's own error if a read fails for another reason.
     pub fn wait_for_feedback(&mut self, timeout: Duration) -> Result<(), IoError> {
         let deadline = self.now() + timeout;
@@ -154,7 +155,6 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         self.last_read = now;
         self.last_grace = None;
         self.fresh = 0;
-        self.last = None;
         Ok(())
     }
 

@@ -575,7 +575,7 @@ What this says:
 
 The FIFO queue does not raise the worst command response on the two full configs: the loop enqueues in axis order, which is priority order, so the queue head is the highest-priority command still waiting, and it wins arbitration against drive frames that would beat a low-priority command waiting on its own. It costs a little where the bus is lightly loaded (6 FD axes: +0.06 ms). The FIFO figures are analysis only; no simulation of a FIFO transmit queue exists yet to check them against, and they assume the host enqueues in axis order.
 
-**Startup on real CAN.** `CanSensor::wait_for_feedback` reads until every axis has reported once (at most 2 s), then restarts the silence clocks; if nothing arrives it fails with `no feedback at startup` instead of the loop tripping `SensorError` at cycle 0. The `--can` demo calls it before the loop, and `scripts/run_vcan.sh` no longer sleeps before starting the demo.
+**Startup on real CAN.** `CanSensor::wait_for_feedback` reads until every axis has reported once (at most 2 s), then restarts the silence clocks and keeps that sample for the loop's first reads (a read waits only a quarter period, 500 us, while the simulated drive streams every 1 ms, so dropping it would fail the first read again); if nothing arrives it fails with `no feedback at startup` instead of the loop tripping `SensorError` at cycle 0. The `--can` demo calls it before the loop, and `scripts/run_vcan.sh` no longer sleeps before starting the demo.
 
 ### Step response (`examples/step_response.rs`)
 
