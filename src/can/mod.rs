@@ -11,6 +11,7 @@ pub mod detection;
 pub mod driver;
 pub mod fleet;
 pub mod generic;
+pub mod layout;
 pub mod mem;
 pub mod mixed;
 pub mod myactuator;

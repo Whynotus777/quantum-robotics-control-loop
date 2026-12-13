@@ -54,6 +54,8 @@ pub struct LoopConfig {
     pub absolute_sleep: bool,
     /// Record thread CPU time per cycle (two extra clock reads per cycle) into `StatsSummary::compute_*`.
     pub cpu_time: bool,
+    /// Nominal bit rate of every bus the loop's devices use added together, for the telemetry's bus load (0 = unknown, reported as 0).
+    pub bus_bps: f64,
     /// Optional telemetry sender (non-real-time side); drops samples if full.
     pub telemetry: Option<tokio::sync::mpsc::Sender<crate::telemetry::TelemetrySample>>,
 }
@@ -67,6 +69,7 @@ impl Default for LoopConfig {
             run_after_estop: true,
             absolute_sleep: false,
             cpu_time: false,
+            bus_bps: 0.0,
             telemetry: None,
         }
     }
@@ -165,6 +168,8 @@ where
     let mut last_sequence: Option<u64> = None;
     let mut last_fresh_at = start;
     let mut last_write: Option<Instant> = None;
+    let mut stale_feedback = 0u64;
+    let mut last_bits = 0u64;
 
     for k in 0..total_cycles {
         if stop.is_stopped() {
@@ -190,6 +195,8 @@ where
             if last_sequence != Some(s.sequence) {
                 last_sequence = Some(s.sequence);
                 last_fresh_at = s.captured_at;
+            } else {
+                stale_feedback += 1;
             }
             let age = wake.saturating_duration_since(last_fresh_at);
             watchdog.check_sensor(age);
@@ -233,9 +240,19 @@ where
             last_command = command;
 
             if let Some(tx) = &cfg.telemetry {
+                let bits = sensor.bus_bits() + motor.bus_bits();
+                let bus_load = if cfg.bus_bps > 0.0 {
+                    (bits - last_bits) as f64 / (cfg.bus_bps * dt)
+                } else {
+                    0.0
+                };
+                last_bits = bits;
                 let _ = tx.try_send(crate::telemetry::TelemetrySample {
                     cycle: k,
                     jitter_ns: jitter.as_nanos() as u64,
+                    latency_ns: clock.now().saturating_duration_since(wake).as_nanos() as u64,
+                    bus_load,
+                    stale_feedback,
                     position_rad: s.values[0],
                     command_nm: command[0],
                     estop: watchdog.state() == SafetyState::Estopped,

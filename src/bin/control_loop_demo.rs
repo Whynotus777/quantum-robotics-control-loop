@@ -9,6 +9,9 @@
 //! axis in torque control and closed loop. `--modes m0,m1,m2` runs each joint in its own mode (torque, velocity or position, default torque); the
 //! setpoint is then a speed (rad/s) or a position (rad) that the drive tracks, within per-mode safety limits. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
+//! `--layout NAME|FILE` only validates a joint and bus layout (presets `mixed-6` and `fd-24x3`, or a file under `layouts/`) and prints its per-bus plan.
+//! `--telemetry-jsonl PATH` writes one `control.cycle/1` line per cycle (latency, bus load, stale feedback count); the bus load needs `--can` and uses `--bitrate`.
+//!
 //! `--cpu-time` also records thread CPU time per cycle (valid on a loaded host). `--hold-after N` and `--max-overruns M` set the
 //! overrun policy: N consecutive overruns hold the last safe command, more than M e-stop (defaults 2 and 5).
 //!
@@ -54,6 +57,23 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 type DemoController = ModeController<JOINTS, PdController<JOINTS>>;
 
 type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
+
+/// Validates a layout preset name or file against the bus budget, queuing tolerances and stop bound, prints its plan, and exits non-zero with the reason if it is refused.
+fn check_layout(name_or_path: &str) {
+    use quantum_control_core::can::layout::Layout;
+
+    let layout = match Layout::preset(name_or_path) {
+        Some(preset) => preset,
+        None => Layout::load(name_or_path),
+    };
+    match layout.and_then(|l| l.validate()) {
+        Ok(plan) => print!("layout {name_or_path}: ok\n{plan}"),
+        Err(e) => {
+            eprintln!("layout {name_or_path}: refused: {e}");
+            std::process::exit(2);
+        }
+    }
+}
 
 fn parse_modes(list: &str) -> [ControlMode; JOINTS] {
     let modes: Vec<ControlMode> = list
@@ -562,6 +582,9 @@ fn main() {
     if let Some(mode) = arg(&args, "--sim-odrive") {
         return sim_odrive(&mode, &args, rt);
     }
+    if let Some(layout) = arg(&args, "--layout") {
+        return check_layout(&layout);
+    }
     let hz: f64 = arg(&args, "--hz")
         .map(|v| v.parse().expect("--hz"))
         .unwrap_or(500.0);
@@ -573,7 +596,8 @@ fn main() {
         .unwrap_or(100);
     let freeze_at: Option<f64> =
         arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
-    let want_telemetry = args.iter().any(|a| a == "--telemetry");
+    let telemetry_jsonl = arg(&args, "--telemetry-jsonl");
+    let want_telemetry = telemetry_jsonl.is_some() || args.iter().any(|a| a == "--telemetry");
     let jsonl = arg(&args, "--jsonl");
     let can_if = arg(&args, "--can");
     let odrive = arg(&args, "--odrive").map(|v| parse_nodes(&v));
@@ -616,17 +640,23 @@ fn main() {
         }
     };
 
-    let collector = if want_telemetry {
-        Some(telemetry::spawn_collector())
-    } else {
-        None
-    };
+    let collector = want_telemetry.then(|| match &telemetry_jsonl {
+        Some(path) => telemetry::spawn_jsonl_collector(
+            std::fs::File::create(path).unwrap_or_else(|e| panic!("--telemetry-jsonl {path}: {e}")),
+        ),
+        None => telemetry::spawn_collector(),
+    });
     let cfg = LoopConfig {
         hz,
         duration: Duration::from_secs_f64(seconds),
         spin_tail: Duration::from_micros(spin_us),
         absolute_sleep: rt.is_some(),
         cpu_time: args.iter().any(|a| a == "--cpu-time"),
+        bus_bps: if can_if.is_some() {
+            arg(&args, "--bitrate").map_or(1_000_000.0, |v| v.parse().expect("--bitrate"))
+        } else {
+            0.0
+        },
         run_after_estop: true,
         telemetry: collector.as_ref().map(|(tx, _)| tx.clone()),
     };
@@ -705,8 +735,13 @@ fn main() {
         drop(cfg);
         let s = handle.join().expect("telemetry thread");
         println!(
-            "telemetry (tokio) : received {} samples, max jitter {:.1} us, estop seen {}",
-            s.received, s.max_jitter_us, s.estop_seen
+            "telemetry (tokio) : received {} samples, max jitter {:.1} us, max latency {:.1} us, max bus load {:.1} %, stale feedback {}, estop seen {}",
+            s.received,
+            s.max_jitter_us,
+            s.max_latency_us,
+            s.max_bus_load * 100.0,
+            s.stale_feedback,
+            s.estop_seen
         );
     }
 }

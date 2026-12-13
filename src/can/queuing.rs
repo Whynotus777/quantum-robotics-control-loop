@@ -78,6 +78,16 @@ impl Detection {
         let responses = budget
             .responses(axes, traffic)
             .map_err(QueuingError::Overloaded)?;
+        self.check_responses(budget, &responses, traffic)
+    }
+
+    /// Whether one axis's `responses` (from [`BusBudget::responses`] or [`BusBudget::responses_mixed`]) keep its `traffic` inside the silence this detection tolerates.
+    pub fn check_responses(
+        &self,
+        budget: &BusBudget,
+        responses: &Responses,
+        traffic: &AxisTraffic,
+    ) -> Result<(), QueuingError> {
         let streams = [
             ("estimates", self.estimate_tolerance, self.estimate_period),
             ("heartbeat", self.heartbeat_tolerance, self.heartbeat_period),
@@ -200,14 +210,26 @@ impl BusBudget {
 
     /// Worst-case responses of `axes` axes with `traffic` sharing this bus, or [`Overloaded`].
     pub fn responses(&self, axes: usize, traffic: &AxisTraffic) -> Result<Responses, Overloaded> {
-        let streams: Vec<_> = traffic
-            .background
-            .iter()
-            .chain([&traffic.command])
-            .collect();
+        let each = self.responses_mixed(&vec![traffic; axes])?;
+        let mut worst = Responses {
+            command: Duration::ZERO,
+            background: vec![Duration::ZERO; traffic.background.len()],
+        };
+        for r in each {
+            worst.command = worst.command.max(r.command);
+            for (w, b) in worst.background.iter_mut().zip(r.background) {
+                *w = (*w).max(b);
+            }
+        }
+        Ok(worst)
+    }
+
+    /// Worst-case responses of axes with different traffic sharing this bus, one entry per axis in the order given (which is also their priority: the first wins arbitration), or [`Overloaded`].
+    pub fn responses_mixed(&self, axes: &[&AxisTraffic]) -> Result<Vec<Responses>, Overloaded> {
         let bit = f64::from(self.bitrate_bps).recip();
-        let set: Vec<(f64, f64)> = (0..axes)
-            .flat_map(|_| &streams)
+        let set: Vec<(f64, f64)> = axes
+            .iter()
+            .flat_map(|t| t.background.iter().chain([&t.command]))
             .map(|s| {
                 (
                     self.equivalent_bits_for(s.len, s.extended) * bit,
@@ -215,19 +237,21 @@ impl BusBudget {
                 )
             })
             .collect();
-        let mut worst = vec![0.0f64; streams.len()];
-        for i in 0..set.len() {
-            let slot = i % streams.len();
-            worst[slot] = worst[slot].max(response(&set, i, bit)?);
-        }
         let secs = Duration::from_secs_f64;
-        Ok(Responses {
-            command: secs(worst[streams.len() - 1]),
-            background: worst[..streams.len() - 1]
-                .iter()
-                .map(|&s| secs(s))
-                .collect(),
-        })
+        let mut next = 0;
+        axes.iter()
+            .map(|t| {
+                let background = (0..t.background.len())
+                    .map(|k| response(&set, next + k, bit).map(secs))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let command = secs(response(&set, next + background.len(), bit)?);
+                next += background.len() + 1;
+                Ok(Responses {
+                    command,
+                    background,
+                })
+            })
+            .collect()
     }
 }
 

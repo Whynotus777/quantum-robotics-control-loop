@@ -1,0 +1,31 @@
+# 24 ODrive axes at 1 kHz on 3 CAN FD buses (1 Mbit/s arbitration, 5 Mbit/s data), 8 axes each: the fd-24x3 preset.
+layout 1
+loop_hz 1000
+detection fast1k
+bus 0 fd 1000000 5000000
+bus 1 fd 1000000 5000000
+bus 2 fd 1000000 5000000
+joint 0 odrive id=1 mode=torque bus=0 hz=1000
+joint 1 odrive id=2 mode=torque bus=0 hz=1000
+joint 2 odrive id=3 mode=torque bus=0 hz=1000
+joint 3 odrive id=4 mode=torque bus=0 hz=1000
+joint 4 odrive id=5 mode=torque bus=0 hz=1000
+joint 5 odrive id=6 mode=torque bus=0 hz=1000
+joint 6 odrive id=7 mode=torque bus=0 hz=1000
+joint 7 odrive id=8 mode=torque bus=0 hz=1000
+joint 8 odrive id=1 mode=torque bus=1 hz=1000
+joint 9 odrive id=2 mode=torque bus=1 hz=1000
+joint 10 odrive id=3 mode=torque bus=1 hz=1000
+joint 11 odrive id=4 mode=torque bus=1 hz=1000
+joint 12 odrive id=5 mode=torque bus=1 hz=1000
+joint 13 odrive id=6 mode=torque bus=1 hz=1000
+joint 14 odrive id=7 mode=torque bus=1 hz=1000
+joint 15 odrive id=8 mode=torque bus=1 hz=1000
+joint 16 odrive id=1 mode=torque bus=2 hz=1000
+joint 17 odrive id=2 mode=torque bus=2 hz=1000
+joint 18 odrive id=3 mode=torque bus=2 hz=1000
+joint 19 odrive id=4 mode=torque bus=2 hz=1000
+joint 20 odrive id=5 mode=torque bus=2 hz=1000
+joint 21 odrive id=6 mode=torque bus=2 hz=1000
+joint 22 odrive id=7 mode=torque bus=2 hz=1000
+joint 23 odrive id=8 mode=torque bus=2 hz=1000

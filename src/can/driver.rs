@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Arrival, ControlMode, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
+use super::bus_load::frame_bits;
+use super::{Arrival, ControlMode, Frame, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Frames absorbed per read per joint, so a flooding bus cannot stretch a cycle.
@@ -66,6 +67,8 @@ pub struct CanSensor<B, C, const N: usize> {
     last_grace: Option<Instant>,
     policy: FaultPolicy<N>,
     faults: JointFaults,
+    /// Worst-case bits of the frames read so far.
+    bits: u64,
 }
 
 impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
@@ -104,6 +107,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             last_grace: None,
             policy: FaultPolicy::AllAxes,
             faults: JointFaults::default(),
+            bits: 0,
         }
     }
 
@@ -226,6 +230,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 break;
             };
             self.horizon[bus] = self.horizon[bus].max(at);
+            self.bits += u64::from(frame_bits(&frame));
             match self.codec.decode(&frame) {
                 Some(Rx::Fault(joint)) if joint < N && at >= self.since => {
                     self.contain(joint, "drive fault")?
@@ -291,6 +296,10 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             kind: "no CAN feedback yet",
         })
     }
+
+    fn bus_bits(&self) -> u64 {
+        self.bits
+    }
 }
 
 /// Torque commands to CAN, one frame per joint. After `emergency_stop` succeeds, `write` refuses
@@ -306,6 +315,8 @@ pub struct CanMotor<B, C, const N: usize> {
     faults: JointFaults,
     /// Isolated joints that already got their e-stop frame.
     stopped: u64,
+    /// Worst-case bits of the frames sent so far.
+    bits: u64,
 }
 
 impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
@@ -328,7 +339,14 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
             estopped: false,
             faults: JointFaults::default(),
             stopped: 0,
+            bits: 0,
         }
+    }
+
+    /// Sends `frame` for `joint` on its bus and counts its bits.
+    fn send(&mut self, joint: usize, frame: &Frame) -> Result<(), IoError> {
+        self.bits += u64::from(frame_bits(frame));
+        self.buses[usize::from(self.bus_of[joint])].send(frame)
     }
 
     /// Runs each joint in its own mode: the value `write` gets for joint `j` is a torque (N m), a speed (rad/s) or a position (rad) as `modes[j]` says, sent to a drive that tracks it itself.
@@ -360,17 +378,13 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
             let bit = 1 << joint;
             if faulted & bit != 0 {
                 if self.stopped & bit == 0 {
-                    self.buses[usize::from(self.bus_of[joint])]
-                        .send(&self.codec.encode_estop(joint))?;
+                    self.send(joint, &self.codec.encode_estop(joint))?;
                     self.stopped |= bit;
                 }
                 continue;
             }
-            self.buses[usize::from(self.bus_of[joint])].send(
-                &self
-                    .codec
-                    .encode_command(joint, &JointCommand::setpoint(self.modes[joint], value)),
-            )?;
+            let command = JointCommand::setpoint(self.modes[joint], value);
+            self.send(joint, &self.codec.encode_command(joint, &command))?;
         }
         Ok(())
     }
@@ -383,13 +397,15 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
         }
         let mut result = Ok(());
         for joint in 0..N {
-            if let Err(e) =
-                self.buses[usize::from(self.bus_of[joint])].send(&self.codec.encode_estop(joint))
-            {
+            if let Err(e) = self.send(joint, &self.codec.encode_estop(joint)) {
                 result = Err(e);
             }
         }
         self.estopped = result.is_ok();
         result
+    }
+
+    fn bus_bits(&self) -> u64 {
+        self.bits
     }
 }

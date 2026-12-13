@@ -1,0 +1,13 @@
+# Six joints on three 1 Mbit/s buses at 500 Hz: two ODrive axes (torque), two AK70-10 in MIT mode (position) and two MyActuator RMD-X (velocity).
+layout 1
+loop_hz 500
+detection fast
+bus 0 classic 1000000
+bus 1 classic 1000000
+bus 2 classic 1000000
+joint 0 odrive id=1 mode=torque bus=0 hz=500
+joint 1 odrive id=2 mode=torque bus=0 hz=500
+joint 2 ak id=1 mode=position bus=1 hz=500
+joint 3 ak id=2 mode=position bus=1 hz=500
+joint 4 rmd id=1 mode=velocity bus=2 hz=500
+joint 5 rmd id=2 mode=velocity bus=2 hz=500

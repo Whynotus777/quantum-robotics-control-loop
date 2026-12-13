@@ -22,6 +22,11 @@ pub trait SensorInput<const N: usize> {
     /// Read the latest sample. Must be non-blocking and bounded in time.
     /// Returns `Err` on a device/bus error; the watchdog treats that as a fault.
     fn read(&mut self) -> Result<Sample<N>, IoError>;
+
+    /// Worst-case bits of every frame received so far (see `can::bus_load::frame_bits`); zero for a device that is not a bus.
+    fn bus_bits(&self) -> u64 {
+        0
+    }
 }
 
 /// A sink for actuator commands: motor drivers, servo buses, ...
@@ -30,6 +35,11 @@ pub trait MotorOutput<const N: usize> {
     fn write(&mut self, command: &[f64; N]) -> Result<(), IoError>;
     /// Put actuators in a safe state (zero torque / brakes). Must be idempotent.
     fn emergency_stop(&mut self) -> Result<(), IoError>;
+
+    /// Worst-case bits of every frame sent so far (see `can::bus_load::frame_bits`); zero for a device that is not a bus.
+    fn bus_bits(&self) -> u64 {
+        0
+    }
 }
 
 /// Minimal I/O error type (kept allocation-free).

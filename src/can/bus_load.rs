@@ -31,6 +31,15 @@ pub const fn worst_case_bits_extended(len: u8) -> u32 {
     67 + bits + (54 + bits - 1) / 4
 }
 
+/// Worst-case bits `frame` occupies on a classic bus (CAN FD frames are cheaper, so this over-reports them): cheap enough to count every frame in the loop.
+pub const fn frame_bits(frame: &Frame) -> u32 {
+    if frame.extended {
+        worst_case_bits_extended(frame.len)
+    } else {
+        worst_case_bits(frame.len)
+    }
+}
+
 /// Worst-case bits of a CAN FD frame with bit-rate switch and 11-bit id, as (bits at the nominal bitrate, bits at the data bitrate); `len` is at most 8.
 pub const fn fd_worst_case_bits(len: u8) -> (u32, u32) {
     let payload = 8 * len as u32;
@@ -117,7 +126,7 @@ pub struct Stream {
 
 impl Stream {
     /// Worst-case bits per second, as nominal-bitrate bit times (see `BusBudget::equivalent_bits`).
-    fn worst_bps(&self, budget: &BusBudget) -> f64 {
+    pub(crate) fn worst_bps(&self, budget: &BusBudget) -> f64 {
         self.hz * budget.equivalent_bits_for(self.len, self.extended)
     }
 }
@@ -217,16 +226,41 @@ impl BusBudget {
     /// have pending at one instant (a command and one frame of each background stream per axis) delays the last good frame of a
     /// silent drive, and delays the Estop frames again by the same, which then take their own time one after another.
     pub fn stop_delay(&self, axes: usize, traffic: &AxisTraffic) -> Duration {
-        let ext = traffic.command.extended;
-        let per_axis = self.equivalent_bits_for(traffic.command.len, ext)
-            + traffic
-                .background
-                .iter()
-                .map(|s| self.equivalent_bits_for(s.len, s.extended))
-                .sum::<f64>();
-        let flush = self.equivalent_bits_for(8, ext) + axes as f64 * per_axis;
-        let bits = 2.0 * flush + axes as f64 * self.equivalent_bits_for(0, ext);
-        Duration::from_secs_f64(bits / f64::from(self.bitrate_bps))
+        self.stop_delay_of(&vec![traffic; axes])
+    }
+
+    /// [`Self::stop_delay`] for axes with different traffic, such as drives of several vendors on one bus.
+    pub fn stop_delay_of(&self, axes: &[&AxisTraffic]) -> Duration {
+        let extended = axes.iter().any(|t| t.command.extended);
+        let per_axis = |t: &AxisTraffic| {
+            self.equivalent_bits_for(t.command.len, t.command.extended)
+                + t.background
+                    .iter()
+                    .map(|s| self.equivalent_bits_for(s.len, s.extended))
+                    .sum::<f64>()
+        };
+        let flush =
+            self.equivalent_bits_for(8, extended) + axes.iter().map(|t| per_axis(t)).sum::<f64>();
+        let estops: f64 = axes
+            .iter()
+            .map(|t| self.equivalent_bits_for(0, t.command.extended))
+            .sum();
+        Duration::from_secs_f64((2.0 * flush + estops) / f64::from(self.bitrate_bps))
+    }
+
+    /// Worst-case load of axes with different traffic on this bus (no refusal: compare `utilisation` with `max_utilisation`).
+    pub fn load_of(&self, axes: &[&AxisTraffic]) -> BusLoad {
+        let worst_bps: f64 = axes
+            .iter()
+            .map(|t| {
+                t.command.worst_bps(self)
+                    + t.background.iter().map(|s| s.worst_bps(self)).sum::<f64>()
+            })
+            .sum();
+        BusLoad {
+            worst_bps,
+            utilisation: worst_bps / f64::from(self.bitrate_bps),
+        }
     }
 
     /// Worst-case load of `axes` axes with `traffic`, or the reason it does not fit.
