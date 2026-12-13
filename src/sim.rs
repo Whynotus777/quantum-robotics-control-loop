@@ -27,6 +27,9 @@ pub struct SimMotor<const N: usize> {
     pub disturbance: [f64; N],
     /// Mechanical hard stops per joint, (lower, upper) rad: the position cannot leave this range.
     pub stops: [(f64, f64); N],
+    /// Mid-travel jam per joint: (position where it seizes, rad; creep speed it keeps, rad/s). None for a free joint.
+    pub jam_at: [Option<(f64, f64)>; N],
+    jammed: [bool; N],
 }
 
 impl<const N: usize> SimMotor<N> {
@@ -46,6 +49,8 @@ impl<const N: usize> SimMotor<N> {
             fail_writes: false,
             disturbance: [0.0; N],
             stops: [(f64::NEG_INFINITY, f64::INFINITY); N],
+            jam_at: [None; N],
+            jammed: [false; N],
         }
     }
 
@@ -88,6 +93,12 @@ impl<const N: usize> SimMotor<N> {
                 let a = (u + self.disturbance[i] - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
+                if let Some((at, creep)) = self.jam_at[i] {
+                    self.jammed[i] |= self.position[i].abs() >= at.abs();
+                    if self.jammed[i] {
+                        self.velocity[i] = self.velocity[i].clamp(-creep, creep);
+                    }
+                }
                 let (lower, upper) = self.stops[i];
                 if self.position[i] < lower {
                     self.position[i] = lower;

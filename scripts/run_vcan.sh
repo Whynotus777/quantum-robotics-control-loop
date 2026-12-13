@@ -34,3 +34,27 @@ for vendor in generic ak rmd ak-servo cia402; do
   fi
   echo "OK: demo ran over $CAN_IF with the $vendor drive"
 done
+
+# The event log over vcan: the CiA 402 demo writes control.events/1 lines, which must parse, carry per-joint telemetry and the drive's state changes on the way to enabled.
+target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds $((SECONDS_RUN + 2)) &
+drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
+log="$(mktemp)"
+out="$(target/release/control_loop_demo --can "$CAN_IF" --vendor cia402 --seconds "$SECONDS_RUN" --event-log "$log" --event-hz 50)"; echo "$out"
+kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
+grep -q 'safety *: Running' <<<"$out" || { echo "FAIL: event-log demo did not finish Running" >&2; exit 1; }
+python3 - "$log" <<'PY' || { echo "FAIL: event log" >&2; exit 1; }
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert lines, "empty event log"
+assert all(l["schema"] == "control.events/1" for l in lines), "foreign schema"
+kinds = [l["event"] for l in lines]
+telemetry = [l for l in lines if l["event"] == "telemetry"]
+assert telemetry, "no telemetry lines"
+assert {l["joint"] for l in telemetry} == {0, 1, 2}, "telemetry misses a joint"
+assert "state_change" in kinds, "no state change"
+for l in lines:
+    assert {"cycle", "t_ns", "joint", "position_rad", "velocity_rad_s", "torque_nm", "state"} <= l.keys(), l
+print("event log: %d lines, %d telemetry, %d state changes" % (len(lines), len(telemetry), kinds.count("state_change")))
+PY
+rm -f "$log"
+echo "OK: event log written over $CAN_IF parses as control.events/1"

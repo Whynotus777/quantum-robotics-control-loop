@@ -242,3 +242,49 @@ fn isolating<const N: usize>(cfg: RigConfig<N>, hz: f64, ticks: usize, mask: u64
     );
     assert_silent(&sensor, ticks, what);
 }
+
+/// The event log attached to the loop through the sensor and motor wrappers: emitting records must not allocate on the control thread.
+#[test]
+fn a_tick_with_the_event_log_attached_allocates_nothing() {
+    use quantum_control_core::can::Observation;
+    use quantum_control_core::events::spawn_logger;
+    use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Watch};
+
+    let (sink, logger) = spawn_logger(std::io::sink(), 4096);
+    let shared = Shared::<1>::new(
+        sink.clone(),
+        Watch {
+            telemetry_every: 10,
+            ..Watch::default()
+        },
+    );
+    let plant = shared_plant::<1>(0.02, 0.05);
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
+    let observed = ObservedSensor::new(
+        SimSensor::new(plant.clone()),
+        shared.clone(),
+        |_: &mut SimSensor<1>, _: &mut [Observation; 64]| 0,
+    );
+    let mut sensor = Probe::new(observed, 1500);
+    let mut motor = ObservedMotor::new(SharedMotor(plant), shared);
+    run_loop_with(
+        &clock,
+        &config(1000.0, 1500),
+        &mut sensor,
+        &mut motor,
+        &mut PdController::<1>::uniform(4.0, 0.4),
+        &mut lenient(),
+        &mut |_| [1.0],
+        &StopFlag::new(),
+    );
+    drop(sink);
+    drop(sensor);
+    drop(motor);
+    let summary = logger.join().unwrap();
+    assert!(
+        summary.written > 100,
+        "the log received records: {summary:?}"
+    );
+    assert_eq!(summary.dropped, 0);
+}

@@ -60,6 +60,12 @@ impl<const N: usize> SimDrive<N> {
         self
     }
 
+    /// Seizes joint 'joint' once it reaches 'at_rad', away from any stop: it keeps creeping at 'creep_rad_s' while the drive pushes, as a mechanism that binds mid-travel does.
+    pub fn with_mid_jam(self, joint: usize, at_rad: f64, creep_rad_s: f64) -> Self {
+        self.motor.0.lock().expect("plant").jam_at[joint] = Some((at_rad, creep_rad_s));
+        self
+    }
+
     /// Makes the plant integrate on a virtual clock whose time `tick` reads from the bus (see `set_clock` on the plant).
     pub fn on_bus_clock(&mut self, now: Instant) {
         self.motor.0.lock().expect("plant poisoned").set_clock(now);
