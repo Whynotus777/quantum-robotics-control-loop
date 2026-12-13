@@ -1,4 +1,4 @@
-//! A counting global allocator that proves the loop tick makes zero heap allocations in steady state, on the simulated plant, through the ODrive codec and bus, and with telemetry attached, so allocation-freedom is a tested property instead of a comment.
+//! A counting global allocator on simulated time, so the result does not depend on host load, that proves the loop tick makes zero heap allocations in steady state, on the simulated plant, through the ODrive codec and bus, and with telemetry attached, so allocation-freedom is a tested property instead of a comment.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -6,12 +6,16 @@ use std::time::Duration;
 
 use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::driver::FaultPolicy;
-use quantum_control_core::can::scenarios::{Rig, RigConfig};
-use quantum_control_core::can::sim_odrive::SimOdriveConfig;
+use quantum_control_core::can::scenarios::RigConfig;
+use quantum_control_core::can::simrun::SimRig;
+use quantum_control_core::can::simtime::Injection;
+use quantum_control_core::clock::{Clock, VirtualClock};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::telemetry;
 use quantum_control_core::traits::{IoError, Sample, SensorInput};
-use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
+use quantum_control_core::{
+    run_loop, run_loop_with, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog,
+};
 
 thread_local! {
     // Const-initialised and drop-free, so touching it from inside the allocator never allocates.
@@ -113,8 +117,11 @@ fn assert_silent(probe: &Probe<impl Sized>, ticks: usize, what: &str) {
 #[test]
 fn a_tick_on_the_simulated_plant_allocates_nothing() {
     let plant = shared_plant::<1>(0.02, 0.05);
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
     let mut sensor = Probe::new(SimSensor::new(plant.clone()), 400);
-    run_loop(
+    run_loop_with(
+        &clock,
         &config(1000.0, 400),
         &mut sensor,
         &mut SharedMotor(plant),
@@ -128,26 +135,20 @@ fn a_tick_on_the_simulated_plant_allocates_nothing() {
 
 #[test]
 fn a_tick_through_the_odrive_codec_and_bus_allocates_nothing() {
-    let rig = Rig::<1>::new(1.0, SimOdriveConfig::default());
-    let (cfg, mut controller) = (config(500.0, 1000), rig.controller());
-    let Rig {
-        node,
-        sensor,
-        mut motor,
-        ..
-    } = rig;
-    let mut sensor = Probe::new(sensor, 1000);
-    run_loop(
+    let mut rig = SimRig::<1>::build(RigConfig::default(), 1).expect("fits");
+    let (cfg, mut controller, world) = (config(500.0, 1000), rig.controller(), rig.world.clone());
+    let mut sensor = Probe::new(rig.sensor, 1000);
+    run_loop_with(
+        &world,
         &cfg,
         &mut sensor,
-        &mut motor,
+        &mut rig.motor,
         &mut controller,
         &mut lenient(),
         &mut |_| [1.0],
         &StopFlag::new(),
     );
-    drop(node);
-    assert_silent(&sensor, 1000, "ODrive codec over the in-memory bus");
+    assert_silent(&sensor, 1000, "ODrive codec over the simulated bus");
 }
 
 #[test]
@@ -173,113 +174,70 @@ fn a_tick_with_telemetry_attached_allocates_nothing() {
     assert_silent(&sensor, 1500, "telemetry hand-off");
 }
 
-/// FAST periods with long tolerances: these tests measure allocations, not detection speed, so a descheduled drive thread must not end the run.
-fn patient() -> Detection {
-    Detection {
-        estimate_tolerance: 3.5,
-        heartbeat_tolerance: 3.5,
-        ..Detection::FAST
-    }
-}
-
-/// Twelve axes on one bus under per-group isolation with fast detection, and an estimate feed that dies mid-run, so the
+/// Twelve axes on one bus under per-group isolation with fast detection, and an estimate feed that dies a second in, so the
 /// ticks that detect, contain and e-stop the faulted group are inside what is measured.
 #[test]
 fn a_twelve_axis_tick_through_fault_detection_and_isolation_allocates_nothing() {
-    let rig = Rig::<12>::build(RigConfig {
-        loop_hz: 160.0,
-        detection: Detection {
-            heartbeat_period: Duration::from_millis(10),
-            ..patient()
+    isolating::<12>(
+        RigConfig {
+            loop_hz: 160.0,
+            detection: Detection {
+                heartbeat_period: Duration::from_millis(10),
+                ..Detection::FAST
+            },
+            policy: FaultPolicy::AxisGroups([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]),
+            ..Default::default()
         },
-        policy: FaultPolicy::AxisGroups([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]),
-        ..Default::default()
-    })
-    .expect("12 axes at 160 Hz fit 1 Mbit/s");
-    let (cfg, mut controller) = (config(160.0, 480), rig.controller());
-    let Rig {
-        node,
-        sensor,
-        mut motor,
-        faults,
-        ..
-    } = rig;
-    let mut sensor = Probe::new(sensor, 480);
-    let report = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(Duration::from_secs(1));
-            node.mute_estimates(0, true);
-        });
-        run_loop(
-            &cfg,
-            &mut sensor,
-            &mut motor,
-            &mut controller,
-            &mut lenient(),
-            &mut |_| [1.0; 12],
-            &StopFlag::new(),
-        )
-        .0
-    });
-    assert_eq!(
-        faults.mask(),
-        0b11_1111,
-        "the faulted group was isolated during the measured ticks"
-    );
-    assert!(
-        report.estop_reason.is_none(),
-        "the other group kept running"
-    );
-    assert_silent(
-        &sensor,
+        160.0,
         480,
+        0b11_1111,
         "12 axes through fault detection and isolation",
     );
 }
 
-/// 24 axes sharded over four buses at 500 Hz with fast detection, one group per bus, and one bus's estimate feed dying mid-run, so the multi-bus read and the per-bus isolation are inside what is measured.
+/// 24 axes sharded over four buses at 500 Hz with fast detection, one group per bus, and one bus's estimate feed dying two seconds in, so the multi-bus read and the per-bus isolation are inside what is measured.
 #[test]
 fn a_twenty_four_axis_tick_over_four_buses_allocates_nothing() {
-    let rig = Rig::<24>::build(RigConfig {
-        buses: 4,
-        detection: patient(),
-        policy: FaultPolicy::AxisGroups(std::array::from_fn(|i| (i / 6) as u8)),
-        ..Default::default()
-    })
-    .expect("6 axes per bus fit 1 Mbit/s");
-    let (cfg, mut controller) = (config(500.0, 1500), rig.controller());
-    let Rig {
-        node,
-        sensor,
-        mut motor,
-        faults,
-        ..
-    } = rig;
-    let mut sensor = Probe::new(sensor, 1500);
-    let report = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(Duration::from_secs(2));
-            node.mute_estimates(0, true);
-        });
-        run_loop(
-            &cfg,
-            &mut sensor,
-            &mut motor,
-            &mut controller,
-            &mut lenient(),
-            &mut |_| [1.0; 24],
-            &StopFlag::new(),
-        )
-        .0
-    });
-    assert_eq!(
-        faults.mask() & 0b11_1111,
+    isolating::<24>(
+        RigConfig {
+            buses: 4,
+            policy: FaultPolicy::AxisGroups(std::array::from_fn(|i| (i / 6) as u8)),
+            ..Default::default()
+        },
+        500.0,
+        1500,
         0b11_1111,
-        "bus 0's group was isolated"
+        "24 axes over 4 buses",
+    );
+}
+
+/// Runs the loop on simulated time with axis 0's estimates muted a third of the way in, and checks that the group in `mask` was isolated while the rest kept running and no tick allocated.
+fn isolating<const N: usize>(cfg: RigConfig<N>, hz: f64, ticks: usize, mask: u64, what: &str) {
+    let mut rig = SimRig::<N>::build(cfg, 1).expect("fits");
+    let world = rig.world.clone();
+    let fault_at = world.now() + Duration::from_secs_f64(ticks as f64 / hz / 3.0);
+    world.schedule(fault_at, 0, Injection::MuteEstimates);
+    let (cfg, mut controller) = (config(hz, ticks), rig.controller());
+    let mut sensor = Probe::new(rig.sensor, ticks);
+    let report = run_loop_with(
+        &world,
+        &cfg,
+        &mut sensor,
+        &mut rig.motor,
+        &mut controller,
+        &mut lenient(),
+        &mut |_| [1.0; N],
+        &StopFlag::new(),
+    )
+    .0;
+    assert_eq!(
+        rig.faults.mask() & mask,
+        mask,
+        "{what}: the faulted group was isolated during the measured ticks"
     );
     assert!(
         report.estop_reason.is_none(),
-        "the other buses kept running"
+        "{what}: the other axes kept running"
     );
-    assert_silent(&sensor, 1500, "24 axes over 4 buses");
+    assert_silent(&sensor, ticks, what);
 }

@@ -2,6 +2,8 @@
 //!
 //! Usage: first_motion --can IFACE (--scan | --vendor generic|ak|ak-servo|rmd|odrive [--id N] [--torque-cap NM] [--delta RAD] [--hz HZ] [--confirm-first-motion])
 //!
+//! With `--iq-stream` an ODrive is first asked its version (Get_Version) and, if the version is in the endpoint table, armed to stream its measured current (Get_Iq).
+//!
 //! Set the drive's feedback rate to the loop rate (--hz, default 200): a drive that reports faster than the loop reads backs the frames up.
 
 use std::collections::BTreeSet;
@@ -11,6 +13,7 @@ use quantum_control_core::can::ak_servo::ServoScale;
 use quantum_control_core::can::bringup::{first_motion, Plan};
 use quantum_control_core::can::cubemars::{Gains, Range};
 use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
+use quantum_control_core::can::odrive_endpoints::read_endpoints;
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::can::{
     Ak, AkServo, CanMotor, CanSensor, FrameBus, GenericV1, JointCodec, ODrive, Rmd, Rx,
@@ -123,6 +126,11 @@ fn main() {
     }
     let vendor = arg(&args, "--vendor").expect("--vendor generic|ak|ak-servo|rmd|odrive");
     let id = number(&args, "--id", 1.0) as u8;
+    let iq_stream = args.iter().any(|a| a == "--iq-stream");
+    if iq_stream && vendor != "odrive" {
+        eprintln!("--iq-stream is only for --vendor odrive");
+        std::process::exit(2);
+    }
     let d = Plan::default();
     let plan = Plan {
         torque_cap_nm: number(&args, "--torque-cap", d.torque_cap_nm),
@@ -157,6 +165,28 @@ fn main() {
             false,
             &plan,
         ),
+        "odrive" if iq_stream => {
+            // Its own socket with a match-all filter: the Get_Version reply is outside the codec's feedback filters.
+            let mut bus = SocketBus::open(&ifname, &[RxFilter { id: 0, mask: 0 }])
+                .unwrap_or_else(|e| panic!("open {ifname}: {e}"));
+            match read_endpoints(&mut bus, id, Duration::from_secs(1)) {
+                Ok(e) => {
+                    println!(
+                        "ODrive id {id}: firmware {}.{}.{} hardware {}.{}.{}, iq_msg_rate_ms endpoint {}",
+                        e.version.fw[0], e.version.fw[1], e.version.fw[2], e.version.hw[0], e.version.hw[1], e.version.hw[2], e.iq_msg_rate_ms
+                    );
+                    let hz = plan.hz.round() as u32;
+                    let codec = ODrive::new([id])
+                        .expect("id")
+                        .with_iq_stream(e.iq_msg_rate_ms, (1000 / hz.max(1)).max(1));
+                    go(&ifname, codec, true, &plan)
+                }
+                Err(e) => {
+                    eprintln!("REFUSED: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "odrive" => go(&ifname, ODrive::new([id]).expect("id"), true, &plan),
         other => panic!("--vendor {other}: expected generic, ak, ak-servo, rmd or odrive"),
     }

@@ -14,6 +14,8 @@ pub struct SimMotor<const N: usize> {
     last_update: Instant,
     /// Virtual time set from outside; the wall clock when None.
     pub(crate) clock: Option<Instant>,
+    /// A virtual clock the plant reads instead of `clock`, shared with the loop's clock.
+    followed: Option<std::sync::Arc<std::sync::Mutex<Instant>>>,
     inertia: f64,
     damping: f64,
     sequence: u64,
@@ -35,6 +37,7 @@ impl<const N: usize> SimMotor<N> {
             last_command: [0.0; N],
             last_update: Instant::now(),
             clock: None,
+            followed: None,
             inertia,
             damping,
             sequence: 0,
@@ -54,8 +57,17 @@ impl<const N: usize> SimMotor<N> {
         self.clock = Some(now);
     }
 
+    /// Makes the plant integrate on the shared time of a virtual clock (see `clock::VirtualClock`).
+    pub fn follow_clock(&mut self, clock: std::sync::Arc<std::sync::Mutex<Instant>>) {
+        self.last_update = *clock.lock().expect("clock poisoned");
+        self.followed = Some(clock);
+    }
+
     fn now(&self) -> Instant {
-        self.clock.unwrap_or_else(Instant::now)
+        match &self.followed {
+            Some(c) => *c.lock().expect("clock poisoned"),
+            None => self.clock.unwrap_or_else(Instant::now),
+        }
     }
 
     fn integrate(&mut self, now: Instant) {

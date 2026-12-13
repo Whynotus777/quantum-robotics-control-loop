@@ -7,10 +7,11 @@ use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use quantum_control_core::clock::{Clock, VirtualClock};
 use quantum_control_core::controller::Controller;
 use quantum_control_core::safety::{EstopReason, SafetyConfig, SafetyState, Watchdog};
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
-use quantum_control_core::{run_loop, LoopConfig, LoopReport, PdController, StopFlag};
+use quantum_control_core::{run_loop_with, LoopConfig, LoopReport, PdController, StopFlag};
 
 /// Safety config that never e-stops on late cycles, so these tests check the behaviour they
 /// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
@@ -35,12 +36,16 @@ struct Rig {
     motor: SharedMotor<ARM>,
     pd: PdController<ARM>,
     wd: Watchdog<ARM>,
+    clock: VirtualClock,
 }
 
 impl Rig {
     fn new() -> Self {
         let plant = shared_plant::<ARM>(J, B);
+        let clock = VirtualClock::new();
+        plant.lock().unwrap().follow_clock(clock.shared());
         Self {
+            clock,
             sensor: SimSensor::new(plant.clone()),
             motor: SharedMotor(plant.clone()),
             pd: PdController::uniform(KP, KD),
@@ -59,7 +64,8 @@ impl Rig {
             duration: Duration::from_secs_f64(seconds),
             ..Default::default()
         };
-        run_loop(
+        run_loop_with(
+            &self.clock,
             &cfg,
             &mut self.sensor,
             &mut self.motor,
@@ -171,7 +177,7 @@ fn sinusoidal_reference_is_tracked_within_the_linear_model_error() {
 #[test]
 fn frozen_sensor_stops_the_whole_arm() {
     let mut rig = Rig::new();
-    rig.sensor.freeze_after = Some(std::time::Instant::now() + Duration::from_millis(300));
+    rig.sensor.freeze_after = Some(rig.clock.now() + Duration::from_millis(300));
     let (report, last_cmd, _) = rig.run(1.0, |_| TARGETS);
     assert_eq!(report.estop_reason, Some(EstopReason::StaleSensor));
     let at = report.estop_cycle.unwrap();
@@ -199,7 +205,7 @@ fn motor_write_fault_mid_run_estops_the_arm() {
 #[test]
 fn after_a_fault_reset_and_driver_recovery_the_arm_converges_again() {
     let mut rig = Rig::new();
-    rig.sensor.freeze_after = Some(std::time::Instant::now() + Duration::from_millis(200));
+    rig.sensor.freeze_after = Some(rig.clock.now() + Duration::from_millis(200));
     let (first, ..) = rig.run(0.6, |_| TARGETS);
     assert_eq!(first.final_safety, SafetyState::Estopped);
 
@@ -238,7 +244,12 @@ fn a_custom_stateful_controller_removes_the_disturbance_offset() {
     // Integral action (ki = 8, stable for this plant) drives the offset to zero.
     let d = [0.8, -0.4, 0.0, 0.2, -0.8, 0.0];
     let plant = shared_plant::<ARM>(J, B);
-    plant.lock().unwrap().disturbance = d;
+    let clock = VirtualClock::new();
+    {
+        let mut p = plant.lock().unwrap();
+        p.disturbance = d;
+        p.follow_clock(clock.shared());
+    }
     let mut sensor = SimSensor::new(plant.clone());
     let mut motor = SharedMotor(plant);
     let mut pid = PidController {
@@ -252,7 +263,8 @@ fn a_custom_stateful_controller_removes_the_disturbance_offset() {
         duration: Duration::from_secs(4),
         ..Default::default()
     };
-    let (report, _, pos) = run_loop(
+    let (report, _, pos) = run_loop_with(
+        &clock,
         &cfg,
         &mut sensor,
         &mut motor,

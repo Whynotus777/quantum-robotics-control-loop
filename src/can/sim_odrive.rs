@@ -42,6 +42,8 @@ pub struct SimOdriveConfig {
     pub seed: u64,
     /// The flat-endpoint id the simulated drive treats as `iq_msg_rate_ms` (none: Get_Iq is never sent).
     pub iq_endpoint: Option<u16>,
+    /// What the simulated drive reports to Get_Version: hardware version, firmware version and unreleased flag.
+    pub version: ([u8; 3], [u8; 3], u8),
     /// Every drive starts all its periodic frames at the same instant instead of at a seeded phase: the critical instant of the queuing analysis.
     pub aligned: bool,
     /// Real-time scheduling for the drive thread, which stands in for hardware that never waits for the host's scheduler.
@@ -59,6 +61,7 @@ impl Default for SimOdriveConfig {
             drop_probability: 0.0,
             seed: 1,
             iq_endpoint: None,
+            version: ([4, 4, 58], [0, 6, 12], 0),
             aligned: false,
             rt: None,
         }

@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::bus_load::BusBudget;
-use super::odrive::{decode_host, encode_estimates, encode_heartbeat, encode_iq, HostMsg};
+use super::odrive::{
+    decode_host, encode_estimates, encode_heartbeat, encode_iq, encode_version, HostMsg,
+};
 use super::sim_odrive::{uniform, Axis, Reaction, SimOdriveConfig, Tick};
 use super::{Arrival, Frame, FrameBus};
 use crate::clock::Clock;
@@ -202,7 +204,10 @@ impl World {
             .find(|d| d.axis.node == node && d.bus == bus)
         {
             d.advance(now, plant);
-            if let HostMsg::WriteParam { endpoint, value } = msg {
+            if msg == HostMsg::GetVersion {
+                let (hw, fw, unreleased) = self.cfg.version;
+                self.enqueue(bus, encode_version(node, hw, fw, unreleased), false);
+            } else if let HostMsg::WriteParam { endpoint, value } = msg {
                 if self.cfg.iq_endpoint == Some(endpoint) {
                     d.iq = (value > 0)
                         .then(|| Tick::new(Duration::from_millis(u64::from(value)), now));

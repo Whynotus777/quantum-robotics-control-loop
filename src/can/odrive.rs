@@ -28,6 +28,7 @@ use super::{
     ControlMode, DriveSide, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS,
 };
 
+const CMD_GET_VERSION: u32 = 0x00;
 const CMD_HEARTBEAT: u32 = 0x01;
 const CMD_ESTOP: u32 = 0x02;
 const CMD_RX_SDO: u32 = 0x04;
@@ -354,6 +355,8 @@ pub enum HostMsg {
         input_mode: u32,
     },
     ClearErrors,
+    /// Get_Version request: the drive answers with its version.
+    GetVersion,
     /// RxSdo write of a 32-bit parameter: the endpoint id comes from the firmware's flat_endpoints.json.
     WriteParam {
         endpoint: u16,
@@ -372,6 +375,7 @@ pub fn decode_host(f: &Frame) -> Option<(u8, HostMsg)> {
     };
     let milli_at = |at: usize| f64::from(i16::from_le_bytes([f.data[at], f.data[at + 1]])) / 1e3;
     let msg = match (f.id & 0x1F, f.len) {
+        (CMD_GET_VERSION, 0) => HostMsg::GetVersion,
         (CMD_ESTOP, 0) => HostMsg::Estop,
         (CMD_SET_AXIS_STATE, 4..) => HostMsg::SetAxisState(u32_at(0)),
         (CMD_SET_CONTROLLER_MODE, 8) => HostMsg::SetControllerMode {
@@ -396,6 +400,30 @@ pub fn decode_host(f: &Frame) -> Option<(u8, HostMsg)> {
         _ => return None,
     };
     Some((node, msg))
+}
+
+/// A Get_Version reply: the node id and the hardware and firmware version it reports (protocol version and the unreleased flag included).
+pub fn decode_version(f: &Frame) -> Option<(u8, super::odrive_endpoints::Version)> {
+    if f.id > 0x7FF || f.id & 0x1F != CMD_GET_VERSION || f.len != 8 {
+        return None;
+    }
+    let d = &f.data;
+    Some((
+        (f.id >> 5) as u8,
+        super::odrive_endpoints::Version {
+            hw: [d[1], d[2], d[3]],
+            fw: [d[4], d[5], d[6]],
+            unreleased: d[7],
+        },
+    ))
+}
+
+/// Drive side: a node's Get_Version reply for the version `hw` / `fw` (release build).
+pub fn encode_version(node: u8, hw: [u8; 3], fw: [u8; 3], unreleased: u8) -> Frame {
+    frame(
+        id(node, CMD_GET_VERSION),
+        &[2, hw[0], hw[1], hw[2], fw[0], fw[1], fw[2], unreleased],
+    )
 }
 
 /// Drive side: a node's Heartbeat frame.

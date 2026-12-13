@@ -1,5 +1,7 @@
 //! The loop's source of time and waiting behind one trait, so production reads the system clock and a deterministic simulation substitutes virtual time without any other difference in the loop's code path.
 
+use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant};
 
 /// Where the fixed-rate loop gets "now" and how it waits for its next release.
@@ -27,6 +29,47 @@ impl Clock for SystemClock {
             crate::rt::sleep_until_abs(deadline, spin_tail);
         } else {
             crate::loop_rt::sleep_until(deadline, spin_tail);
+        }
+    }
+}
+
+/// A clock that moves only when the loop waits for its next release (it jumps straight to the deadline) or when something calls `advance`, so a loop runs in virtual time with no dependence on host load. Clone it to share one time with the plant and with a controller that simulates slow ticks.
+#[derive(Clone)]
+pub struct VirtualClock(Arc<Mutex<Instant>>);
+
+impl VirtualClock {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    /// The shared time, for a plant that integrates on it.
+    pub fn shared(&self) -> Arc<Mutex<Instant>> {
+        self.0.clone()
+    }
+
+    /// Moves time forward by `by`, as a slow controller or a stall does.
+    pub fn advance(&self, by: Duration) {
+        {
+            let mut t = self.0.lock().expect("clock poisoned");
+            *t += by;
+        }
+    }
+}
+
+impl Default for VirtualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for VirtualClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().expect("clock poisoned")
+    }
+
+    fn sleep_until(&self, deadline: Instant, _spin_tail: Duration) {
+        if *self.0.lock().expect("clock poisoned") < deadline {
+            *self.0.lock().expect("clock poisoned") = deadline;
         }
     }
 }

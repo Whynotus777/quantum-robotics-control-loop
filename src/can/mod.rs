@@ -18,6 +18,7 @@ pub mod mem;
 pub mod mixed;
 pub mod myactuator;
 pub mod odrive;
+pub mod odrive_endpoints;
 pub mod queuing;
 pub mod scenarios;
 pub mod schedule;

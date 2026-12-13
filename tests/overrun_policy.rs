@@ -1,4 +1,4 @@
-//! Tests the overrun safety policy (N consecutive deadline overruns hold the last safe command and raise an alert, more than M e-stop) on the watchdog alone and in the running loop with injected slow ticks, on the simulated plant and against the simulated ODrive.
+//! On virtual time, tests the overrun safety policy (N consecutive deadline overruns hold the last safe command and raise an alert, more than M e-stop) on the watchdog alone and in the running loop with injected slow ticks, on the simulated plant and against the simulated ODrive.
 
 use std::ops::Range;
 use std::thread;
@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use quantum_control_core::alerts::{evaluate, AlertRules};
 use quantum_control_core::can::scenarios::Rig;
 use quantum_control_core::can::sim_odrive::SimOdriveConfig;
+use quantum_control_core::clock::VirtualClock;
 use quantum_control_core::controller::Controller;
 use quantum_control_core::report::HostInfo;
 use quantum_control_core::safety::EstopReason;
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
 use quantum_control_core::traits::{IoError, MotorOutput};
 use quantum_control_core::{
-    run_loop, LoopConfig, LoopReport, SafetyConfig, SafetyState, StopFlag, Watchdog,
+    run_loop, run_loop_with, LoopConfig, LoopReport, SafetyConfig, SafetyState, StopFlag, Watchdog,
 };
 
 const PERIOD: Duration = Duration::from_millis(2);
@@ -88,6 +89,7 @@ struct Script {
     calls: u64,
     slow: Range<u64>,
     delay: Duration,
+    clock: Option<VirtualClock>,
 }
 
 impl Controller<1> for Script {
@@ -95,7 +97,10 @@ impl Controller<1> for Script {
         let call = self.calls;
         self.calls += 1;
         if self.slow.contains(&call) {
-            thread::sleep(self.delay);
+            match &self.clock {
+                Some(clock) => clock.advance(self.delay),
+                None => thread::sleep(self.delay),
+            }
         }
         [call as f64 * 0.001]
     }
@@ -139,25 +144,35 @@ fn config(ticks: u64) -> LoopConfig {
     }
 }
 
-fn script(burst_periods: u32) -> Script {
+fn script(burst_periods: u32, clock: Option<&VirtualClock>) -> Script {
     Script {
         calls: 0,
         slow: 100..101,
         delay: PERIOD * burst_periods,
+        clock: clock.cloned(),
     }
 }
 
-fn on_the_sim_plant(burst_periods: u32, safety: SafetyConfig) -> Outcome {
+/// A virtual clock and a plant that integrates on it.
+fn plant_on_virtual_time() -> (VirtualClock, quantum_control_core::sim::SharedMotor<1>) {
+    let clock = VirtualClock::new();
     let plant = shared_plant::<1>(0.02, 0.05);
+    plant.lock().unwrap().follow_clock(clock.shared());
+    (clock, SharedMotor(plant))
+}
+
+fn on_the_sim_plant(burst_periods: u32, safety: SafetyConfig) -> Outcome {
+    let (clock, plant) = plant_on_virtual_time();
     let mut motor = Recording {
-        inner: SharedMotor(plant.clone()),
+        inner: plant.clone(),
         written: Vec::with_capacity(400),
     };
-    let (report, ..) = run_loop(
+    let (report, ..) = run_loop_with(
+        &clock,
         &config(300),
-        &mut SimSensor::new(plant),
+        &mut SimSensor::new(plant.0.clone()),
         &mut motor,
-        &mut script(burst_periods),
+        &mut script(burst_periods, Some(&clock)),
         &mut Watchdog::new(safety),
         &mut |_| [0.0],
         &StopFlag::new(),
@@ -184,7 +199,7 @@ fn against_sim_odrive(burst_periods: u32, safety: SafetyConfig) -> (Outcome, Opt
         &config(300),
         &mut sensor,
         &mut motor,
-        &mut script(burst_periods),
+        &mut script(burst_periods, None),
         &mut Watchdog::new(safety),
         &mut |_| [0.0],
         &StopFlag::new(),
@@ -253,19 +268,20 @@ fn assert_estopped_for_overruns(o: &Outcome) {
 
 #[test]
 fn a_deadline_estop_reaches_the_motor_even_though_the_loop_ends_on_it() {
-    let plant = shared_plant::<1>(0.02, 0.05);
-    let mut motor = SharedMotor(plant.clone());
-    let (report, ..) = run_loop(
+    let (clock, plant) = plant_on_virtual_time();
+    let mut motor = plant.clone();
+    let (report, ..) = run_loop_with(
+        &clock,
         &config(300),
-        &mut SimSensor::new(plant.clone()),
+        &mut SimSensor::new(plant.0.clone()),
         &mut motor,
-        &mut script(12),
+        &mut script(12, Some(&clock)),
         &mut Watchdog::new(policy(2, 3)),
         &mut |_| [0.0],
         &StopFlag::new(),
     );
     assert_eq!(report.estop_reason, Some(EstopReason::DeadlineMisses));
-    assert!(plant.lock().unwrap().estopped, "the motor was told");
+    assert!(plant.0.lock().unwrap().estopped, "the motor was told");
     assert!(report.estop_cycle.is_some());
 }
 
