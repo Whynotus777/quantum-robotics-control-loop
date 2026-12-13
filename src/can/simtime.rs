@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::bus_load::exact_bits;
 use super::odrive::{decode_host, encode_estimates, encode_heartbeat};
 use super::sim_odrive::{uniform, Axis, Reaction, SimOdriveConfig, Tick};
-use super::{Frame, FrameBus};
+use super::{Arrival, Frame, FrameBus};
 use crate::clock::Clock;
 use crate::traits::IoError;
 
@@ -50,7 +50,7 @@ struct Bus {
 
 struct Listener {
     bus: usize,
-    frames: VecDeque<(u64, Frame)>,
+    frames: VecDeque<(u64, Frame, Instant)>,
 }
 
 struct Drive {
@@ -169,7 +169,7 @@ impl World {
             if l.frames.len() == LISTENER_CAPACITY {
                 l.frames.pop_front();
             }
-            l.frames.push_back((self.delivered, sent.frame));
+            l.frames.push_back((self.delivered, sent.frame, self.now));
         }
     }
 
@@ -252,12 +252,14 @@ impl World {
         ));
     }
 
-    fn take(&mut self, buses: &[SimBus]) -> Option<Frame> {
-        let oldest = buses
+    fn take(&mut self, buses: &[SimBus]) -> Option<Arrival> {
+        let (bus, listener) = buses
             .iter()
-            .filter_map(|b| b.listener)
-            .min_by_key(|&l| self.listeners[l].frames.front().map_or(u64::MAX, |f| f.0))?;
-        self.listeners[oldest].frames.pop_front().map(|f| f.1)
+            .enumerate()
+            .filter_map(|(i, b)| Some((i, b.listener?)))
+            .min_by_key(|&(_, l)| self.listeners[l].frames.front().map_or(u64::MAX, |f| f.0))?;
+        let (_, frame, at) = self.listeners[listener].frames.pop_front()?;
+        Some(Arrival { frame, at, bus })
     }
 
     fn run_until(&mut self, t: Instant) {
@@ -388,20 +390,23 @@ impl FrameBus for SimBus {
         Ok(())
     }
 
-    fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError> {
-        Self::recv_many(std::slice::from_mut(self), timeout)
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
+        Ok(Self::recv_many_stamped(std::slice::from_mut(self), timeout)?.map(|a| (a.frame, a.at)))
     }
 
-    /// Waits in virtual time: runs the world until a frame reaches one of `buses` or `timeout` has passed.
-    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError> {
+    /// Waits in virtual time: runs the world until a frame reaches one of `buses` or `timeout` has passed; the frame's arrival is when the bus finished carrying it.
+    fn recv_many_stamped(
+        buses: &mut [Self],
+        timeout: Duration,
+    ) -> Result<Option<Arrival>, IoError> {
         let Some(first) = buses.first() else {
             return Ok(None);
         };
         let mut w = first.world.0.borrow_mut();
         let deadline = w.now + timeout;
         loop {
-            if let Some(frame) = w.take(buses) {
-                return Ok(Some(frame));
+            if let Some(arrival) = w.take(buses) {
+                return Ok(Some(arrival));
             }
             match w.next_event().filter(|&e| e <= deadline) {
                 Some(next) => w.fire(next),

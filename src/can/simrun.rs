@@ -38,6 +38,16 @@ pub struct SimRig<const N: usize> {
 impl<const N: usize> SimRig<N> {
     /// Checks the bus budget like [`Rig::build`] (time compression `cfg.k` is not used), then starts the drives from `seed`.
     pub fn build(cfg: RigConfig<N>, seed: u64) -> Result<Self, ShardError> {
+        Self::build_with_backlog(cfg, seed, WARM_UP)
+    }
+
+    /// [`Self::build`] with the sensor's buses listening from the start and the drives talking for `backlog` before the sensor is
+    /// built, so it starts with that much unread traffic, as a host that resumes after a stall does.
+    pub fn build_with_backlog(
+        cfg: RigConfig<N>,
+        seed: u64,
+        backlog: Duration,
+    ) -> Result<Self, ShardError> {
         let codec = ODrive::new(std::array::from_fn(|i| i as u8 + 1)).expect("node ids");
         let assignment = assign::<N>(
             &cfg.budget,
@@ -68,9 +78,9 @@ impl<const N: usize> SimRig<N> {
                 .expect("arm");
             }
         }
-        let start = world.now();
-        world.run_until(start + WARM_UP);
         let listeners: Vec<_> = (0..used).map(|b| world.endpoint(b, true)).collect();
+        let start = world.now();
+        world.run_until(start + backlog);
         let faults = JointFaults::default();
         let period = Duration::from_secs_f64(1.0 / cfg.loop_hz);
         let mut sensor = CanSensor::sharded(listeners, codec, period / 4)
@@ -81,7 +91,7 @@ impl<const N: usize> SimRig<N> {
         // Like a real bring-up, hand the loop a sensor that already holds a complete sample.
         while sensor.read().is_err() {
             assert!(
-                world.now() < start + 2 * WARM_UP,
+                world.now() < start + 2 * backlog,
                 "the drives never reported"
             );
         }

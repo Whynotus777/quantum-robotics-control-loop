@@ -153,3 +153,20 @@ fn a_backlog_on_one_bus_does_not_keep_the_sensor_from_a_complete_sample() {
         [0.25, 0.5]
     );
 }
+
+#[test]
+fn a_frame_carries_the_instant_it_arrived() {
+    let (mut hosts, mut drives) = buses(1);
+    let before = Instant::now();
+    drives[0].send(&feedback(0)).unwrap();
+    let (frame, at) = hosts[0]
+        .recv_stamped(Duration::from_millis(100))
+        .unwrap()
+        .expect("a frame");
+    assert_eq!(frame, feedback(0));
+    let slack = Duration::from_millis(1);
+    assert!(
+        at + slack >= before && at <= Instant::now() + slack,
+        "{at:?}"
+    );
+}

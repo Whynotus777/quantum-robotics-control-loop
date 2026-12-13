@@ -30,7 +30,7 @@ pub use odrive::ODrive;
 /// Most joints one bus carries: the joint index is a 6-bit field in the frame id.
 pub const MAX_JOINTS: usize = 64;
 
-/// Longest sleep between polls of several buses by the default `recv_many`.
+/// Longest sleep between polls of several buses by the default `recv_many_stamped`.
 const POLL_SLICE: Duration = Duration::from_micros(50);
 
 /// A classic CAN frame (11-bit id, up to 8 data bytes); `Copy` so sending never allocates.
@@ -41,40 +41,66 @@ pub struct Frame {
     pub data: [u8; 8],
 }
 
+/// A frame with the instant it reached the host (when the bus delivered it, not when it was read) and which of the buses of a
+/// multi-bus read it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arrival {
+    pub frame: Frame,
+    pub at: Instant,
+    pub bus: usize,
+}
+
 /// A CAN interface. Both calls are bounded in time and allocation-free.
 pub trait FrameBus {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError>;
+
+    /// Next frame and the instant it arrived, waiting at most `timeout` (zero = poll); `Ok(None)` on timeout. A bus that
+    /// cannot tell when a frame arrived stamps it with the time it is read.
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError>;
+
     /// Next frame, waiting at most `timeout` (zero = poll); `Ok(None)` on timeout.
-    fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError>;
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError> {
+        Ok(self.recv_stamped(timeout)?.map(|(frame, _)| frame))
+    }
 
     /// The time this bus's frames are stamped with: the system clock, or the virtual clock of a simulated bus.
     fn now(&self) -> Instant {
         Instant::now()
     }
 
-    /// Next frame from any of `buses` (the first bus with one waiting), within `timeout`. The default polls every
-    /// bus in turn with short sleeps; implementations that can wait on all of them at once should override it.
-    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError>
+    /// Next frame from any of `buses` with its arrival time and bus (the first bus with one waiting), within `timeout`. The
+    /// default polls every bus in turn with short sleeps; implementations that can wait on all of them at once should override it.
+    fn recv_many_stamped(buses: &mut [Self], timeout: Duration) -> Result<Option<Arrival>, IoError>
     where
         Self: Sized,
     {
         poll_many(buses, timeout)
     }
+
+    /// [`Self::recv_many_stamped`] without the arrival.
+    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError>
+    where
+        Self: Sized,
+    {
+        Ok(Self::recv_many_stamped(buses, timeout)?.map(|a| a.frame))
+    }
 }
 
-/// The portable `recv_many`: poll each bus without waiting, then sleep a slice and repeat until `timeout`.
+/// The portable `recv_many_stamped`: poll each bus without waiting, then sleep a slice and repeat until `timeout`.
 pub fn poll_many<B: FrameBus>(
     buses: &mut [B],
     timeout: Duration,
-) -> Result<Option<Frame>, IoError> {
-    if let [bus] = buses {
-        return bus.recv(timeout);
+) -> Result<Option<Arrival>, IoError> {
+    if let [only] = buses {
+        return Ok(only
+            .recv_stamped(timeout)?
+            .map(|(frame, at)| Arrival { frame, at, bus: 0 }));
     }
     let deadline = Instant::now() + timeout;
     loop {
-        for bus in buses.iter_mut() {
-            if let Some(frame) = bus.recv(Duration::ZERO)? {
-                return Ok(Some(frame));
+        for (bus, endpoint) in buses.iter_mut().enumerate() {
+            if let Some((frame, at)) = endpoint.recv_stamped(Duration::ZERO)? {
+                return Ok(Some(Arrival { frame, at, bus }));
             }
         }
         let left = deadline.saturating_duration_since(Instant::now());

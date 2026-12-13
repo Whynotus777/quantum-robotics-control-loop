@@ -3,20 +3,20 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::bus_load::BusMeter;
-use super::{poll_many, Frame, FrameBus};
+use super::{poll_many, Arrival, Frame, FrameBus};
 use crate::traits::IoError;
 
 /// Frames a node buffers before dropping its oldest, like a kernel socket buffer, so an endpoint that never reads cannot grow without bound.
 const QUEUE_LIMIT: usize = 1024;
 // Queues are allocated at that size up front, so sending never allocates.
 
-/// One endpoint's receive queue and the bus it sits on; each frame carries its send order across the whole hub.
+/// One endpoint's receive queue and the bus it sits on; each frame carries its send order across the whole hub and the instant it was sent, which is when it arrives.
 struct Queue {
     bus: usize,
-    frames: VecDeque<(u64, Frame)>,
+    frames: VecDeque<(u64, Frame, Instant)>,
 }
 
 /// Everything the hub's mutex guards.
@@ -108,13 +108,13 @@ impl FrameBus for MemBus {
             meter.record(frame);
         }
         let mut hub = self.shared.hub.lock().map_err(|_| POISONED)?;
-        let order = self.shared.sent.fetch_add(1, Relaxed);
+        let (order, at) = (self.shared.sent.fetch_add(1, Relaxed), Instant::now());
         for (i, q) in hub.queues.iter_mut().enumerate() {
             if i != self.me && q.bus == self.bus {
                 if q.frames.len() == QUEUE_LIMIT {
                     q.frames.pop_front();
                 }
-                q.frames.push_back((order, *frame));
+                q.frames.push_back((order, *frame, at));
             }
         }
         self.wake.notify_all();
@@ -124,20 +124,32 @@ impl FrameBus for MemBus {
         Ok(())
     }
 
-    fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError> {
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
         let hub = self.shared.hub.lock().map_err(|_| POISONED)?;
         let (mut hub, _) = self
             .wake
             .wait_timeout_while(hub, timeout, |h| h.queues[self.me].frames.is_empty())
             .map_err(|_| POISONED)?;
-        Ok(hub.queues[self.me].frames.pop_front().map(|(_, f)| f))
+        Ok(hub.queues[self.me]
+            .frames
+            .pop_front()
+            .map(|(_, f, at)| (f, at)))
     }
 
     /// One condvar wait for all of `buses` when they share a hub, returning frames in the order they were sent.
-    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError> {
+    fn recv_many_stamped(
+        buses: &mut [Self],
+        timeout: Duration,
+    ) -> Result<Option<Arrival>, IoError> {
         match buses {
             [] => return Ok(None),
-            [only] => return only.recv(timeout),
+            [only] => {
+                return Ok(only.recv_stamped(timeout)?.map(|(frame, at)| Arrival {
+                    frame,
+                    at,
+                    bus: 0,
+                }))
+            }
             _ => {}
         }
         let shared = buses[0].shared.clone();
@@ -158,8 +170,12 @@ impl FrameBus for MemBus {
         // The oldest waiting frame of any bus, so one bus's backlog cannot hold back the others' feedback.
         let oldest = buses
             .iter()
-            .filter_map(|b| Some((hub.queues[b.me].frames.front()?.0, b.me)))
+            .enumerate()
+            .filter_map(|(i, b)| Some((hub.queues[b.me].frames.front()?.0, i)))
             .min();
-        Ok(oldest.and_then(|(_, me)| hub.queues[me].frames.pop_front().map(|(_, f)| f)))
+        Ok(oldest.and_then(|(_, bus)| {
+            let (_, frame, at) = hub.queues[buses[bus].me].frames.pop_front()?;
+            Some(Arrival { frame, at, bus })
+        }))
     }
 }

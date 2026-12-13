@@ -9,7 +9,11 @@ use quantum_control_core::can::fleet::{quantile, Fault, Isolation};
 use quantum_control_core::can::odrive::ODrive;
 use quantum_control_core::can::scenarios::{RigConfig, MAX_BUS_UTILISATION};
 use quantum_control_core::can::shard::assign;
-use quantum_control_core::can::simrun::{isolation, run};
+use quantum_control_core::can::simrun::{isolation, run, SimRig};
+use quantum_control_core::can::simtime::Injection;
+use quantum_control_core::clock::Clock;
+use quantum_control_core::traits::SensorInput;
+use quantum_control_core::{run_loop_with, StopFlag};
 
 const LIMIT: Duration = Duration::from_millis(20);
 const TRIALS: usize = 30;
@@ -118,4 +122,76 @@ fn a_seed_fixes_every_figure_and_another_seed_moves_them() {
     };
     assert_eq!(latencies(3), latencies(3));
     assert_ne!(latencies(3), latencies(4));
+}
+
+#[test]
+fn a_backlog_of_drive_frames_at_start_does_not_isolate_healthy_buses() {
+    for backlog_ms in [50, 80] {
+        let cfg = config::<24>(4, true);
+        let mut rig = SimRig::<24>::build_with_backlog(cfg, 1, Duration::from_millis(backlog_ms))
+            .expect("fits");
+        let loop_cfg = rig.loop_config(1.0);
+        let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+        let (report, ..) = run_loop_with(
+            &rig.world,
+            &loop_cfg,
+            &mut rig.sensor,
+            &mut rig.motor,
+            &mut controller,
+            &mut guard,
+            &mut |_| [1.0; 24],
+            &StopFlag::new(),
+        );
+        let stopped = rig.world.estop_times().iter().flatten().count();
+        assert!(
+            report.estop_reason.is_none(),
+            "{backlog_ms} ms backlog: {:?}",
+            report.estop_reason
+        );
+        assert_eq!(
+            (rig.faults.mask(), stopped),
+            (0, 0),
+            "{backlog_ms} ms backlog isolated a healthy bus"
+        );
+    }
+}
+
+#[test]
+fn a_second_stall_inside_the_grace_window_does_not_isolate_healthy_buses() {
+    let mut rig = SimRig::<24>::build(config::<24>(4, true), 1).expect("fits");
+    // Reads every 2 ms, then two host stalls back to back: the first (13 ms) is forgiven, the second (24 ms) is not, and
+    // its backlog is deeper than one read drains, so silence must be judged by arrival and not by the clock.
+    for pause_ms in [2, 2, 13, 24, 2, 2, 2] {
+        let until = rig.world.now() + Duration::from_millis(pause_ms);
+        rig.world.run_until(until);
+        rig.sensor.read().expect("a healthy sample");
+        assert_eq!(rig.faults.mask(), 0, "a stall was blamed on the drives");
+    }
+}
+
+#[test]
+fn a_dead_drive_behind_a_start_up_backlog_is_isolated_within_budget() {
+    let cfg = config::<24>(4, true);
+    let mut rig =
+        SimRig::<24>::build_with_backlog(cfg, 1, Duration::from_millis(50)).expect("fits");
+    let injected_at = rig.world.now();
+    rig.world.schedule(injected_at, 0, Injection::MuteEstimates);
+    let loop_cfg = rig.loop_config(0.2);
+    let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+    run_loop_with(
+        &rig.world,
+        &loop_cfg,
+        &mut rig.sensor,
+        &mut rig.motor,
+        &mut controller,
+        &mut guard,
+        &mut |_| [1.0; 24],
+        &StopFlag::new(),
+    );
+    rig.world
+        .run_until(rig.world.now() + Duration::from_millis(20));
+    let stops = rig.world.estop_times();
+    let latency = stops[0].expect("the dead drive's bus was stopped") - injected_at;
+    assert!(latency < Duration::from_millis(20), "{latency:?}");
+    assert_eq!(stops.iter().flatten().count(), 6, "only its own bus");
 }

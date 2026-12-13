@@ -4,9 +4,9 @@ use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{poll_many, Frame, FrameBus};
+use super::{poll_many, Arrival, Frame, FrameBus};
 use crate::traits::IoError;
 
 /// Kernel receive filter: a frame is delivered when `frame.id & mask == id & mask`.
@@ -46,6 +46,8 @@ impl SocketBus {
         })?;
         // SAFETY: both descriptors are fresh and nothing else owns them.
         let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        stamp_arrivals(&a)?;
+        stamp_arrivals(&b)?;
         Ok((Self { fd: a, served: 0 }, Self { fd: b, served: 0 }))
     }
 
@@ -100,33 +102,92 @@ impl SocketBus {
                 len as u32,
             )
         })?;
+        stamp_arrivals(&fd)?;
         Ok(Self { fd, served: 0 })
     }
+}
+
+/// Asks the kernel to attach the time each frame arrived (`CLOCK_REALTIME`) to it as a control message.
+fn stamp_arrivals(fd: &OwnedFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: the pointer and size describe `on`.
+    check(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as u32,
+        )
+    })
 }
 
 /// Most sockets one `ppoll` waits on (its descriptor array lives on the stack).
 const MAX_POLLED: usize = 8;
 
 impl SocketBus {
-    /// Reads one waiting frame without blocking.
-    fn read_frame(&self) -> Result<Option<Frame>, IoError> {
-        // SAFETY: all-zero is a valid `can_frame`.
-        let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
+    /// Reads one waiting frame without blocking, with the instant the kernel received it (the read time if it did not say).
+    fn read_frame(&self) -> Result<Option<(Frame, Instant)>, IoError> {
+        // SAFETY: all-zero is a valid `can_frame` and `msghdr`.
+        let (mut raw, mut msg): (libc::can_frame, libc::msghdr) = unsafe { std::mem::zeroed() };
         let size = size_of::<libc::can_frame>();
-        // SAFETY: the pointer and size describe `raw`.
-        let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut raw).cast(), size) };
+        let mut iov = libc::iovec {
+            iov_base: (&raw mut raw).cast(),
+            iov_len: size,
+        };
+        // Room, aligned for a `cmsghdr`, for the one timestamp control message.
+        let mut control = [0u64; 8];
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = size_of_val(&control) as _;
+        // SAFETY: `msg` points at buffers that outlive the call and are as large as it says.
+        let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, 0) };
         match usize::try_from(n) {
-            Ok(n) if n == size => Ok(Some(Frame {
-                id: raw.can_id,
-                len: raw.can_dlc.min(8),
-                data: raw.data,
-            })),
+            Ok(n) if n == size => Ok(Some((
+                Frame {
+                    id: raw.can_id,
+                    len: raw.can_dlc.min(8),
+                    data: raw.data,
+                },
+                arrival_time(&msg),
+            ))),
             _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Ok(None),
             _ => Err(IoError {
                 kind: "CAN read failed",
             }),
         }
     }
+}
+
+/// The kernel's arrival timestamp in `msg` as a monotonic instant: now, less how long ago (on the realtime clock) it says the frame arrived.
+fn arrival_time(msg: &libc::msghdr) -> Instant {
+    let now = Instant::now();
+    // SAFETY: the control messages were just written by `recvmsg` and are walked with the libc macros.
+    let stamp = unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(msg);
+        while !cmsg.is_null()
+            && ((*cmsg).cmsg_level, (*cmsg).cmsg_type) != (libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS)
+        {
+            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
+        }
+        (!cmsg.is_null())
+            .then(|| std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::timespec>()))
+    };
+    let Some(sent) = stamp else {
+        return now;
+    };
+    let mut real = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `real` is valid for the call to write.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut real) };
+    let age_ns = (i128::from(real.tv_sec) - i128::from(sent.tv_sec)) * 1_000_000_000
+        + i128::from(real.tv_nsec)
+        - i128::from(sent.tv_nsec);
+    now.checked_sub(Duration::from_nanos(age_ns.max(0) as u64))
+        .unwrap_or(now)
 }
 
 impl FrameBus for SocketBus {
@@ -150,12 +211,15 @@ impl FrameBus for SocketBus {
         }
     }
 
-    fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError> {
-        Self::recv_many(std::slice::from_mut(self), timeout)
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
+        Ok(Self::recv_many_stamped(std::slice::from_mut(self), timeout)?.map(|a| (a.frame, a.at)))
     }
 
     /// One `ppoll` over every socket (up to [`MAX_POLLED`], more fall back to polling), so a loop on several interfaces wakes for whichever frame comes first and serves the ready buses in turn.
-    fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError> {
+    fn recv_many_stamped(
+        buses: &mut [Self],
+        timeout: Duration,
+    ) -> Result<Option<Arrival>, IoError> {
         if buses.len() > MAX_POLLED {
             return poll_many(buses, timeout);
         }
@@ -197,9 +261,9 @@ impl FrameBus for SocketBus {
             .min_by_key(|&i| buses[i].served)
         {
             pfds[i].revents = 0;
-            if let Some(frame) = buses[i].read_frame()? {
+            if let Some((frame, at)) = buses[i].read_frame()? {
                 buses[i].served = buses.iter().map(|b| b.served).max().unwrap_or(0) + 1;
-                return Ok(Some(frame));
+                return Ok(Some(Arrival { frame, at, bus: i }));
             }
         }
         Ok(None)

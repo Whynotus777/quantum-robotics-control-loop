@@ -4,11 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
+use super::{Arrival, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Frames absorbed per read per joint, so a flooding bus cannot stretch a cycle.
 const FRAMES_PER_JOINT: usize = 4;
+
+/// How far behind the clock silence is judged while frames wait unread: a host that resumes with a backlog is not blamed on
+/// the drives for what it has not read yet, but one more than this far behind is no longer given the benefit.
+const MAX_BACKLOG: Duration = Duration::from_millis(100);
 
 /// What a drive fault does to the other axes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,7 +55,13 @@ pub struct CanSensor<B, C, const N: usize> {
     last_health: [Instant; N],
     feedback_timeout: Option<Duration>,
     last_feedback: [Instant; N],
+    /// Per bus, the newest arrival read so far, or the clock once the bus has nothing more waiting: silence is judged up to here.
+    horizon: Vec<Instant>,
+    /// The bus each joint's frames came from, once one has.
+    bus_seen: [Option<u8>; N],
     last_read: Instant,
+    /// When the sensor started listening: a fault reported by a frame older than this described a time before it was watching.
+    since: Instant,
     /// When silence clocks were last restarted after a loop stall (see `read`).
     last_grace: Option<Instant>,
     policy: FaultPolicy<N>,
@@ -75,6 +85,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         assert!(!buses.is_empty(), "a sensor needs a bus");
         let now = buses[0].now();
         Self {
+            since: now,
+            horizon: vec![now; buses.len()],
+            bus_seen: [None; N],
             buses,
             codec,
             timeout,
@@ -132,6 +145,15 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         self.buses[0].now()
     }
 
+    /// The instant up to which `joint`'s silence is judged: what its bus has delivered so far (never more than
+    /// [`MAX_BACKLOG`] behind `now`), or `now` for a joint not yet heard from.
+    fn judged_until(&self, joint: usize, now: Instant) -> Instant {
+        self.bus_seen[joint].map_or(now, |bus| {
+            let floor = now.checked_sub(MAX_BACKLOG).unwrap_or(now);
+            self.horizon[usize::from(bus)].max(floor)
+        })
+    }
+
     /// The joints still expected to report.
     fn live(&self) -> u64 {
         Self::ALL & !self.faults.mask()
@@ -162,39 +184,59 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             self.last_grace = Some(started);
         }
         self.last_read = started;
+        let mut drained = false;
         for _ in 0..FRAMES_PER_JOINT * N {
             let wait = if self.fresh & self.live() == self.live() {
                 Duration::ZERO
             } else {
                 deadline.saturating_duration_since(self.now())
             };
-            let Some(frame) = B::recv_many(&mut self.buses, wait)? else {
+            let Some(Arrival { frame, at, bus }) = B::recv_many_stamped(&mut self.buses, wait)?
+            else {
+                drained = true;
                 break;
             };
+            self.horizon[bus] = self.horizon[bus].max(at);
             match self.codec.decode(&frame) {
-                Some(Rx::Fault(joint)) if joint < N => self.contain(joint, "drive fault")?,
+                Some(Rx::Fault(joint)) if joint < N && at >= self.since => {
+                    self.contain(joint, "drive fault")?
+                }
                 Some(Rx::Feedback(joint, fb)) if joint < N => {
                     self.position[joint] = fb.position_rad;
                     self.velocity[joint] = fb.velocity_rad_s;
                     self.fresh |= 1 << joint;
-                    self.last_feedback[joint] = self.now();
+                    self.last_feedback[joint] = self.last_feedback[joint].max(at);
+                    self.bus_seen[joint] = Some(bus as u8);
                 }
-                Some(Rx::Health(joint)) if joint < N => self.last_health[joint] = self.now(),
+                Some(Rx::Health(joint)) if joint < N => {
+                    self.last_health[joint] = self.last_health[joint].max(at);
+                    self.bus_seen[joint] = Some(bus as u8);
+                }
                 _ => {}
             }
         }
+        let now = self.now();
+        if drained {
+            self.horizon.fill(now);
+        }
         if let Some(limit) = self.health_timeout {
-            let now = self.now();
             for joint in 0..N {
-                if now.saturating_duration_since(self.last_health[joint]) > limit {
+                if self
+                    .judged_until(joint, now)
+                    .saturating_duration_since(self.last_health[joint])
+                    > limit
+                {
                     self.contain(joint, "heartbeat lost")?;
                 }
             }
         }
         if let Some(limit) = self.feedback_timeout {
-            let now = self.now();
             for joint in 0..N {
-                if now.saturating_duration_since(self.last_feedback[joint]) > limit {
+                if self
+                    .judged_until(joint, now)
+                    .saturating_duration_since(self.last_feedback[joint])
+                    > limit
+                {
                     self.contain(joint, "feedback lost")?;
                 }
             }
