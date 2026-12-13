@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::can::cia402::{tripped, STATE_MASK_HIGH, SW_QUICK_STOP};
 use crate::can::driver::JointFaults;
-use crate::can::{CanSensor, FrameBus, JointCodec, Observation};
+use crate::can::{CanSensor, ControlMode, FrameBus, JointCodec, Observation};
 use crate::events::{Event, EventSink, Record, Trigger};
 use crate::supervisor::{Limits, Ramp};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
@@ -123,6 +123,8 @@ pub struct Shared<const N: usize> {
     silent_now_shared: AtomicU64,
     /// Isolated joints whose drive still reports a fault or quick stop, or that are silent (bit i is joint i).
     holding: AtomicU64,
+    /// The joints commanded in position mode (bit i is joint i): their command is a setpoint, so a joint is pushing when it is that far from it.
+    position_mode: AtomicU64,
 }
 
 impl<const N: usize> Shared<N> {
@@ -148,6 +150,7 @@ impl<const N: usize> Shared<N> {
             unhealthy: AtomicU64::new(0),
             silent_now_shared: AtomicU64::new(0),
             holding: AtomicU64::new(0),
+            position_mode: AtomicU64::new(0),
         })
     }
 
@@ -402,10 +405,16 @@ where
         }
         let w = self.shared.watch;
         for i in 0..N {
-            let command = f64::from_bits(self.shared.command[i].load(Relaxed));
+            let raw = f64::from_bits(self.shared.command[i].load(Relaxed));
             let j = &mut self.joints[i];
             j.position = s.values[i];
             j.velocity = s.velocities[i];
+            // A position setpoint pushes by the distance still to go; a speed or torque command pushes by its own size.
+            let command = if self.shared.position_mode.load(Relaxed) & (1 << i) != 0 {
+                raw - j.position
+            } else {
+                raw
+            };
             if !s.torques[i].is_nan() {
                 j.torque = s.torques[i];
             }
@@ -484,6 +493,10 @@ impl<M, const N: usize> ObservedMotor<M, N> {
     /// Arms the coordinated safe stop with the per-joint deceleration limits.
     pub fn with_safe_stop(mut self, limits: Limits<N>) -> Result<Self, String> {
         limits.check()?;
+        let position = (0..N).filter(|&i| limits.modes[i] == ControlMode::Position);
+        self.shared
+            .position_mode
+            .store(position.fold(0, |mask, i| mask | (1 << i)), Relaxed);
         self.safe_stop = Some(limits);
         Ok(self)
     }
