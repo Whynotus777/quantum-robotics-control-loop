@@ -23,6 +23,8 @@ pub struct SocketBus {
     served: u64,
     /// Frames that arrived without a kernel timestamp and were stamped with the read time instead.
     unstamped: Cell<u64>,
+    /// One end of a socketpair, which has no loopback, so it may command without being cloned from a sensor socket.
+    point_to_point: bool,
 }
 
 fn check(rc: i32) -> io::Result<()> {
@@ -51,7 +53,10 @@ impl SocketBus {
         let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         stamp_arrivals(&a)?;
         stamp_arrivals(&b)?;
-        Ok((Self::new(a), Self::new(b)))
+        let (mut a, mut b) = (Self::new(a), Self::new(b));
+        a.point_to_point = true;
+        b.point_to_point = true;
+        Ok((a, b))
     }
 
     /// Opens a nonblocking raw CAN socket on `ifname` (e.g. `can0`, `vcan0`) that receives only frames
@@ -139,12 +144,32 @@ impl SocketBus {
             fd,
             served: 0,
             unstamped: Cell::new(0),
+            point_to_point: false,
         }
+    }
+
+    /// Opens one socket on `ifname` and returns its two handles: the sensor's, receiving `filters`, and the commander's, which transmits. Both are the same socket, so the sensor never receives what the commander sends (see [`Self::try_clone`]); this is the only way to get a command handle that is echo-safe for AK drives.
+    pub fn open_pair(ifname: &str, filters: &[RxFilter]) -> io::Result<(Self, Commander)> {
+        let sensor = Self::open(ifname, filters)?;
+        let commander = Commander(sensor.try_clone()?);
+        Ok((sensor, commander))
+    }
+
+    /// Marks this end of a `pair` as a command handle. A socketpair is point to point and never loops a frame back to another
+    /// local socket, so its ends need no shared socket; an interface socket must not use this, and OPEN`pair` is its only safe source.
+    pub fn into_commander(self) -> Commander {
+        assert!(
+            self.point_to_point,
+            "only a socketpair end may become a commander on its own; an interface socket gets its commander from open_pair"
+        );
+        Commander(self)
     }
 
     /// A second handle on the same socket, sharing its receive queue and its identity. SocketCAN does not loop a socket's own sends back to itself (CAN_RAW_RECV_OWN_MSGS is off by default), so a motor that transmits through a handle of the sensor's socket cannot have its commands delivered to the sensor, which separate sockets on one interface would allow.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self::new(self.fd.try_clone()?))
+        let mut clone = Self::new(self.fd.try_clone()?);
+        clone.point_to_point = self.point_to_point;
+        Ok(clone)
     }
 
     /// How many frames so far carried no kernel arrival stamp (zero on a socket whose `SO_TIMESTAMPNS` works).
@@ -218,6 +243,27 @@ fn arrival_time(msg: &libc::msghdr) -> Option<Instant> {
         now.checked_sub(Duration::from_nanos(age_ns.max(0) as u64))
             .unwrap_or(now),
     )
+}
+
+/// The command handle of [`SocketBus::open_pair`]: a clone of the sensor socket, which is the only way to send host commands
+/// without the sensor receiving them back (an AK command can decode as feedback). `CanMotor` over SocketCAN takes this, not a `SocketBus`.
+pub struct Commander(SocketBus);
+
+impl Commander {
+    /// Another command handle on the same socket, for a second bus shard or a second sender.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(self.0.try_clone()?))
+    }
+}
+
+impl FrameBus for Commander {
+    fn send(&mut self, frame: &Frame) -> Result<(), IoError> {
+        self.0.send(frame)
+    }
+
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
+        self.0.recv_stamped(timeout)
+    }
 }
 
 impl FrameBus for SocketBus {

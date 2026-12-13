@@ -11,6 +11,7 @@ use quantum_control_core::can::odrive::{
     decode_host, encode_estimates, encode_heartbeat, AxisState, HostMsg, ESTOP_REQUESTED,
 };
 use quantum_control_core::can::scenarios::RigConfig;
+use quantum_control_core::can::CommandBus;
 use quantum_control_core::can::{FrameBus, ODrive};
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
@@ -119,7 +120,7 @@ fn faulted_bench(
     policy: FaultPolicy<3>,
 ) -> (
     CanSensor<impl FrameBus, ODrive<3>, 3>,
-    CanMotor<impl FrameBus, ODrive<3>, 3>,
+    CanMotor<impl CommandBus, ODrive<3>, 3>,
     impl FrameBus,
     ODrive<3>,
 ) {
@@ -161,7 +162,10 @@ fn a_fault_fails_the_read_under_all_axes_and_is_contained_under_groups() {
 fn an_isolated_group_gets_one_estop_each_and_no_torque_while_the_rest_keep_their_commands() {
     let (mut sensor, mut motor, mut drives, _) = faulted_bench(FaultPolicy::AxisGroups([0, 0, 1]));
     sensor.read().unwrap();
-    let mut seen = |motor: &mut CanMotor<_, ODrive<3>, 3>| {
+    fn seen<B: CommandBus>(
+        motor: &mut CanMotor<B, ODrive<3>, 3>,
+        drives: &mut impl FrameBus,
+    ) -> Vec<(u8, bool)> {
         motor.write(&[0.1, 0.2, 0.3]).unwrap();
         let mut msgs = Vec::new();
         while let Some(frame) = drives.recv(Duration::ZERO).unwrap() {
@@ -171,10 +175,13 @@ fn an_isolated_group_gets_one_estop_each_and_no_torque_while_the_rest_keep_their
         }
         msgs.sort();
         msgs
-    };
-    assert_eq!(seen(&mut motor), [(1, true), (2, true), (3, false)]);
+    }
     assert_eq!(
-        seen(&mut motor),
+        seen(&mut motor, &mut drives),
+        [(1, true), (2, true), (3, false)]
+    );
+    assert_eq!(
+        seen(&mut motor, &mut drives),
         [(3, false)],
         "stopped axes are not told twice"
     );

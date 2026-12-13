@@ -19,7 +19,7 @@ cargo build -q --release --features socketcan --example can_sim_drive --bin cont
 cargo test -q --release --features socketcan --test can_vcan --test extended_frames -- --ignored --test-threads=1
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
-for vendor in generic ak rmd; do
+for vendor in generic ak rmd ak-servo; do
   target/release/examples/can_sim_drive --can "$CAN_IF" --vendor "$vendor" --seconds $((SECONDS_RUN + 2)) &
   drive=$!; trap 'kill "$drive" 2>/dev/null || true' EXIT
   out="$(target/release/control_loop_demo --can "$CAN_IF" --vendor "$vendor" --seconds "$SECONDS_RUN")"; echo "$out"

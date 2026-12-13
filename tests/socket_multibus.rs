@@ -46,6 +46,10 @@ fn a_read_returns_the_frame_of_whichever_bus_has_one_and_times_out_when_none_doe
 fn a_sharded_driver_reads_and_commands_every_bus_through_real_descriptors() {
     let (hosts, mut drives) = buses(2);
     let (cmd_hosts, mut cmd_drives) = buses(2);
+    let cmd_hosts: Vec<_> = cmd_hosts
+        .into_iter()
+        .map(SocketBus::into_commander)
+        .collect();
     let mut sensor = CanSensor::<_, _, 2>::sharded(hosts, GenericV1, Duration::from_millis(50));
     let mut motor = CanMotor::<_, _, 2>::sharded(cmd_hosts, [0, 1], GenericV1);
     drives[0].send(&feedback(0)).unwrap();

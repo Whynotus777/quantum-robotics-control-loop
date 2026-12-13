@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::traits::IoError;
 
+pub use ak_servo::AkServo;
 pub use cubemars::Ak;
 pub use driver::{CanMotor, CanSensor};
 pub use generic::{DriveMsg, GenericV1};
@@ -72,6 +73,17 @@ pub struct Arrival {
 }
 
 /// A CAN interface. Both calls are bounded in time and allocation-free.
+/// A bus a host may send commands on. A SocketCAN Xsocket::SocketBus] opened on its own is not one: on a real interface its sends
+/// are looped back to the sensor socket, and an AK command can decode as feedback. Host commands go through Xsocket::Commander],
+/// cloned from the sensor socket by Xsocket::SocketBus::open_pair]. Simulated buses and socketpair ends have no loopback and are command buses.
+pub trait CommandBus: FrameBus {}
+
+impl CommandBus for mem::MemBus {}
+impl CommandBus for simtime::SimBus {}
+
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+impl CommandBus for socket::Commander {}
+
 pub trait FrameBus {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError>;
 

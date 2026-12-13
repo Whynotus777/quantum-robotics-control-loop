@@ -17,6 +17,10 @@
 use std::f64::consts::PI;
 
 use super::generic::DriveMsg;
+use std::time::Duration;
+
+use super::bus_load::{AxisTraffic, Stream};
+use super::detection::Detection;
 use super::{
     ControlMode, DriveSide, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS,
 };
@@ -29,6 +33,30 @@ const POSITION: u32 = 4;
 pub const STATUS: u32 = 0x29;
 
 const DEG_PER_RAD: f64 = 180.0 / PI;
+
+/// Highest rate the drive uploads its status frame at (manual section 5.2.1: 1 to 500 Hz).
+pub const STATUS_HZ: f64 = 500.0;
+
+impl Detection {
+    /// The AK servo drive uploads one status frame, carrying the error code and the measurements, at `STATUS`; modelled as both of an ODrive's
+    /// streams so the queuing and bound checks apply unchanged, with FAST_1KHZ tolerances.
+    pub const AK_SERVO: Self = Self {
+        estimate_period: Duration::from_millis(2),
+        heartbeat_period: Duration::from_millis(2),
+        ..Self::FAST_1KHZ
+    };
+}
+
+/// Torque the simulated drive applies to follow `c` from its measured position and velocity: the command itself in torque mode,
+/// and a P or PD law in the drive's own velocity and position modes, within 5 N m.
+pub fn tracking_torque(c: &JointCommand, position_rad: f64, velocity_rad_s: f64) -> f64 {
+    match c.mode {
+        ControlMode::Torque => c.torque_nm,
+        ControlMode::Velocity => 0.5 * (c.velocity_rad_s - velocity_rad_s),
+        ControlMode::Position => 20.0 * (c.position_rad - position_rad) - 0.5 * velocity_rad_s,
+    }
+    .clamp(-5.0, 5.0)
+}
 
 /// Conversion between the servo protocol's electrical units and the joint's SI units.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +101,23 @@ impl<const N: usize> AkServo<N> {
             return Err("duplicate node id");
         }
         Ok(Self { ids, scale })
+    }
+
+    /// One extended command frame per joint at the loop rate, and the extended status frame the drive uploads at `status_hz` (at most
+    /// 500 Hz), the drive's only periodic frame.
+    pub fn traffic(&self, loop_hz: f64, status_hz: f64) -> AxisTraffic {
+        let stream = |len: u8, hz: f64| Stream {
+            len,
+            hz,
+            extended: true,
+        };
+        AxisTraffic {
+            command: stream(
+                self.encode_command(0, &JointCommand::torque(0.0)).len,
+                loop_hz,
+            ),
+            background: vec![stream(8, status_hz)],
+        }
     }
 
     fn frame(&self, joint: usize, mode: u32, data: [u8; 8], len: u8) -> Frame {
@@ -167,7 +212,6 @@ impl<const N: usize> DriveSide for AkServo<N> {
         ]));
         let command = |mode, c| Some(DriveMsg::Command(joint, JointCommand { mode, ..c }));
         match f.id >> 8 {
-            CURRENT if v == 0.0 => Some(DriveMsg::Estop(joint)),
             CURRENT => command(
                 ControlMode::Torque,
                 JointCommand::torque(v / 1000.0 * self.scale.nm_per_amp),
@@ -336,9 +380,9 @@ mod tests {
             panic!("not a command")
         };
         assert!((got.position_rad - 0.3).abs() < 1e-4);
-        assert_eq!(
-            ak.decode_host(&ak.encode_estop(1)),
-            Some(DriveMsg::Estop(1))
+        // The e-stop is a zero-current command, which the drive side reads as a zero-torque command.
+        assert!(
+            matches!(ak.decode_host(&ak.encode_estop(1)), Some(DriveMsg::Command(1, c)) if c.torque_nm == 0.0)
         );
     }
 

@@ -84,17 +84,30 @@ fn run_can(
     use quantum_control_core::can::{Ak, GenericV1, ODrive, Rmd};
 
     match vendor {
+        Some("ak-servo") => {
+            let codec = quantum_control_core::can::AkServo::new(
+                [1, 2, 3],
+                quantum_control_core::can::ak_servo::ServoScale::default(),
+            )
+            .expect("AK ids");
+            return run_over(
+                ifname, codec, false, None, cfg, controller, watchdog, setpoints,
+            );
+        }
         Some("ak") => {
             let codec = Ak::new([1, 2, 3], Range::AK70_10, Gains::default()).expect("AK ids");
-            arm_all(ifname, &codec);
-            return run_over(ifname, codec, None, cfg, controller, watchdog, setpoints);
+            return run_over(
+                ifname, codec, true, None, cfg, controller, watchdog, setpoints,
+            );
         }
         Some("rmd") => {
             let codec = Rmd::new([1, 2, 3], RMD_X8_NM_PER_A, 0).expect("RMD ids");
-            return run_over(ifname, codec, None, cfg, controller, watchdog, setpoints);
+            return run_over(
+                ifname, codec, false, None, cfg, controller, watchdog, setpoints,
+            );
         }
         Some("generic") | None => {}
-        Some(other) => panic!("--vendor {other}: expected generic, ak or rmd"),
+        Some(other) => panic!("--vendor {other}: expected generic, ak, rmd or ak-servo"),
     }
     let Some(Odrive {
         nodes,
@@ -103,16 +116,14 @@ fn run_can(
     }) = odrive
     else {
         return run_over(
-            ifname, GenericV1, None, cfg, controller, watchdog, setpoints,
+            ifname, GenericV1, false, None, cfg, controller, watchdog, setpoints,
         );
     };
     let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
-    if arm {
-        arm_all(ifname, &codec);
-    }
     run_over(
         ifname,
         codec,
+        arm,
         Some(detection),
         cfg,
         controller,
@@ -123,11 +134,12 @@ fn run_can(
 
 /// Sends each joint's arming frames (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
 #[cfg(feature = "socketcan")]
-fn arm_all<C: quantum_control_core::can::JointCodec>(ifname: &str, codec: &C) {
-    use quantum_control_core::can::socket::SocketBus;
+fn arm_all<C: quantum_control_core::can::JointCodec>(
+    bus: &mut quantum_control_core::can::socket::Commander,
+    codec: &C,
+) {
     use quantum_control_core::can::{ControlMode, FrameBus};
 
-    let mut bus = SocketBus::open(ifname, &[]).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
     for joint in 0..JOINTS {
         for frame in codec.arm(joint, ControlMode::Torque) {
             bus.send(&frame).expect("send arm frame");
@@ -137,9 +149,11 @@ fn arm_all<C: quantum_control_core::can::JointCodec>(ifname: &str, codec: &C) {
 }
 
 #[cfg(feature = "socketcan")]
+#[allow(clippy::too_many_arguments)] // the loop parts and the arm flag are separate on purpose
 fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     ifname: &str,
     codec: C,
+    arm: bool,
     detection: Option<Detection>,
     cfg: &LoopConfig,
     controller: &mut PdController<JOINTS>,
@@ -149,19 +163,14 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
     use quantum_control_core::can::socket::{RxFilter, SocketBus};
     use quantum_control_core::can::{CanMotor, CanSensor};
 
-    let open = |filters: &[RxFilter]| {
-        SocketBus::open(ifname, filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"))
-    };
     let filters: Vec<RxFilter> = codec
         .feedback_filters()
         .into_iter()
         .map(|(id, mask)| RxFilter { id, mask })
         .collect();
     // The motor socket only transmits.
-    let sensor_bus = open(&filters);
-    let motor_bus = sensor_bus
-        .try_clone()
-        .unwrap_or_else(|e| panic!("clone {ifname}: {e}"));
+    let (sensor_bus, motor_bus) =
+        SocketBus::open_pair(ifname, &filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
     let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec, cfg.period() / 4);
     if let Some(d) = detection {
         sensor = sensor
@@ -169,6 +178,10 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
             .with_feedback_timeout(d.estimate_timeout());
     }
     // The motor transmits through the sensor's own socket, so the sensor never hears the host's commands (AK commands share the reply id).
+    let mut motor_bus = motor_bus;
+    if arm {
+        arm_all(&mut motor_bus, &codec);
+    }
     let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec);
     // Startup: the drives may not have streamed yet, and a read waits only a quarter period, so wait (bounded) for the first feedback.
     if let Err(e) = sensor.wait_for_feedback(STARTUP_TIMEOUT) {

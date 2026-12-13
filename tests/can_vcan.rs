@@ -24,6 +24,17 @@ fn second_bus(filters: &[RxFilter]) -> SocketBus {
     bus_on("CAN_IF2", "vcan1", filters)
 }
 
+/// Sensor and commander handles of one socket, the echo-safe host wiring.
+fn pair(filters: &[RxFilter]) -> (SocketBus, quantum_control_core::can::socket::Commander) {
+    let ifname = std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into());
+    SocketBus::open_pair(&ifname, filters).expect("open_pair")
+}
+
+fn second_pair(filters: &[RxFilter]) -> (SocketBus, quantum_control_core::can::socket::Commander) {
+    let ifname = std::env::var("CAN_IF2").unwrap_or_else(|_| "vcan1".into());
+    SocketBus::open_pair(&ifname, filters).expect("open_pair")
+}
+
 #[test]
 #[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
 fn commands_estop_and_feedback_cross_a_real_socket() {
@@ -31,7 +42,7 @@ fn commands_estop_and_feedback_cross_a_real_socket() {
         id: 0x100,
         mask: 0x700,
     }]);
-    let mut motor = CanMotor::<_, _, 2>::new(bus(&[]), GenericV1);
+    let mut motor = CanMotor::<_, _, 2>::new(pair(&[]).1, GenericV1);
     let mut sensor = CanSensor::<_, _, 2>::new(
         bus(&[RxFilter {
             id: 0x140,
@@ -92,7 +103,7 @@ fn one_loop_reads_and_commands_across_two_real_sockets() {
         Duration::from_millis(50),
     );
     let mut motor =
-        CanMotor::<_, _, 2>::sharded(vec![bus(&[]), second_bus(&[])], [0, 1], GenericV1);
+        CanMotor::<_, _, 2>::sharded(vec![pair(&[]).1, second_pair(&[]).1], [0, 1], GenericV1);
 
     for (j, drive) in [&mut drive0, &mut drive1].into_iter().enumerate() {
         let fb = JointFeedback {
@@ -242,4 +253,47 @@ fn the_sensor_socket_does_not_take_the_hosts_own_ak_command_for_feedback() {
     drive.send(&reply).unwrap();
     let s = sensor.read().unwrap();
     assert!((s.values[0] - 0.5).abs() < 1e-3, "{:?}", s.values);
+}
+
+/// Echo safety through the API: the commander that `open_pair` returns shares the sensor socket, so on an AK drive the sensor
+/// never reads the host's own command as feedback, while the drive still hears it. A separately opened socket cannot become a commander.
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn the_commander_from_open_pair_is_echo_safe_on_an_ak_drive() {
+    use quantum_control_core::can::cubemars::{Gains, Range};
+    use quantum_control_core::can::{Ak, ControlMode, JointCodec, JointCommand, Rx};
+
+    let codec = Ak::<1>::new([1], Range::AK70_10, Gains::default()).unwrap();
+    let filters = [RxFilter { id: 1, mask: 0x7FF }];
+    // Position -12.402 rad packs to 0x0100: the command starts with the driver id and decodes as feedback.
+    let command = codec.encode_command(
+        0,
+        &JointCommand {
+            position_rad: -12.40234375,
+            mode: ControlMode::Position,
+            ..JointCommand::torque(0.0)
+        },
+    );
+    assert!(matches!(codec.decode(&command), Some(Rx::Feedback(0, _))));
+
+    let separate = std::panic::catch_unwind(|| bus(&[]).into_commander());
+    assert!(
+        separate.is_err(),
+        "a separately opened interface socket became a command handle"
+    );
+
+    let (sensor_bus, mut commander) = pair(&filters);
+    let mut sensor = CanSensor::<_, _, 1>::new(sensor_bus, codec, Duration::from_millis(20));
+    let mut drive = bus(&filters);
+    commander.send(&command).unwrap();
+    assert_eq!(
+        drive.recv(Duration::from_millis(100)).unwrap(),
+        Some(command),
+        "the drive still hears the command"
+    );
+    let read = sensor.read();
+    assert!(
+        read.is_err(),
+        "the sensor read the host's own command as feedback: {read:?}"
+    );
 }

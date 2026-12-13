@@ -112,6 +112,7 @@ fn main() {
     }
     command_responses();
     tx_orders();
+    servo();
 }
 
 /// Worst command response with the host queue served by id and first in, first out, for the fullest classic and FD buses.
@@ -153,5 +154,57 @@ fn tx_orders() {
             ms(by_id.background[0]),
             ms(by_id.background[1]),
         );
+    }
+}
+
+/// AK servo-mode preset: extended command frames at the loop rate and the extended status frame at 500 Hz.
+fn servo() {
+    let codec = quantum_control_core::can::AkServo::<1>::new(
+        [1],
+        quantum_control_core::can::ak_servo::ServoScale::default(),
+    )
+    .expect("node id");
+    let detection = Detection::AK_SERVO;
+    println!();
+    println!("AK servo mode (extended frames, status upload at 500 Hz):");
+    println!("| Loop | Bus | 70 % load | + queuing deadlines | + detector tolerance | + 20 ms bound | Worst command / status response at the last |");
+    println!("|---|---|---|---|---|---|---|");
+    for loop_hz in [500.0, 1000.0] {
+        let traffic = codec.traffic(loop_hz, quantum_control_core::can::ak_servo::STATUS_HZ);
+        for (bus, budget) in [
+            (
+                "classic 1 Mbit/s",
+                BusBudget::new(1_000_000, MAX_BUS_UTILISATION),
+            ),
+            (
+                "FD 1 / 5 Mbit/s",
+                BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION),
+            ),
+        ] {
+            let fits: Vec<[bool; 4]> = (1..=MOST)
+                .map(|n| limits(&budget, loop_hz, &detection, &traffic, n))
+                .collect();
+            let most = |c: usize| {
+                fits.iter()
+                    .take_while(|f| f[..=c].iter().all(|ok| *ok))
+                    .count()
+            };
+            let last = most(3).max(1);
+            let r = budget.responses(last, &traffic).expect("converges");
+            let status = r
+                .background
+                .iter()
+                .map(|d| d.as_secs_f64())
+                .fold(0.0, f64::max);
+            println!(
+                "| {loop_hz} Hz | {bus} | {} | {} | {} | {} | {:.2} / {:.2} ms at {last} axes |",
+                most(0),
+                most(1),
+                most(2),
+                most(3),
+                r.command.as_secs_f64() * 1e3,
+                status * 1e3,
+            );
+        }
     }
 }

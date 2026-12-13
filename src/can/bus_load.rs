@@ -217,14 +217,15 @@ impl BusBudget {
     /// have pending at one instant (a command and one frame of each background stream per axis) delays the last good frame of a
     /// silent drive, and delays the Estop frames again by the same, which then take their own time one after another.
     pub fn stop_delay(&self, axes: usize, traffic: &AxisTraffic) -> Duration {
-        let per_axis = self.equivalent_bits(traffic.command.len)
+        let ext = traffic.command.extended;
+        let per_axis = self.equivalent_bits_for(traffic.command.len, ext)
             + traffic
                 .background
                 .iter()
-                .map(|s| self.equivalent_bits(s.len))
+                .map(|s| self.equivalent_bits_for(s.len, s.extended))
                 .sum::<f64>();
-        let flush = self.equivalent_bits(8) + axes as f64 * per_axis;
-        let bits = 2.0 * flush + axes as f64 * self.equivalent_bits(0);
+        let flush = self.equivalent_bits_for(8, ext) + axes as f64 * per_axis;
+        let bits = 2.0 * flush + axes as f64 * self.equivalent_bits_for(0, ext);
         Duration::from_secs_f64(bits / f64::from(self.bitrate_bps))
     }
 

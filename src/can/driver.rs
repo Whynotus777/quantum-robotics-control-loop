@@ -306,7 +306,7 @@ pub struct CanMotor<B, C, const N: usize> {
     stopped: u64,
 }
 
-impl<B: FrameBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
+impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
     pub fn new(bus: B, codec: C) -> Self {
         Self::sharded(vec![bus], [0; N], codec)
     }
@@ -341,7 +341,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
     }
 }
 
-impl<B: FrameBus, C: JointCodec, const N: usize> MotorOutput<N> for CanMotor<B, C, N> {
+impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for CanMotor<B, C, N> {
     fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
         if self.estopped {
             return Err(IoError { kind: "e-stopped" });
