@@ -73,16 +73,19 @@ pub struct Arrival {
 }
 
 /// A CAN interface. Both calls are bounded in time and allocation-free.
-/// A bus a host may send commands on. A SocketCAN Xsocket::SocketBus] opened on its own is not one: on a real interface its sends
-/// are looped back to the sensor socket, and an AK command can decode as feedback. Host commands go through Xsocket::Commander],
-/// cloned from the sensor socket by Xsocket::SocketBus::open_pair]. Simulated buses and socketpair ends have no loopback and are command buses.
+/// A bus a host may send commands on. A SocketCAN [`socket::SocketBus`] opened on its own is not one: on a real interface its sends
+/// are looped back to the sensor socket, and an AK command can decode as feedback. Host commands go through [`socket::Commander`],
+/// cloned from the sensor socket by [`socket::SocketBus::open_pair`]. Simulated buses and socketpair ends have no loopback and are command buses.
 pub trait CommandBus: FrameBus {}
 
 impl CommandBus for mem::MemBus {}
 impl CommandBus for simtime::SimBus {}
 
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
-impl CommandBus for socket::Commander {}
+impl CommandBus for socket::SocketBus<socket::Shared> {}
+
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+impl CommandBus for socket::SocketBus<socket::Pair> {}
 
 pub trait FrameBus {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError>;

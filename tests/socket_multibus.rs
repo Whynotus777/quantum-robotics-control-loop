@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use quantum_control_core::can::generic::{DriveMsg, GenericV1};
-use quantum_control_core::can::socket::SocketBus;
+use quantum_control_core::can::socket::{Pair, SocketBus};
 use quantum_control_core::can::{CanMotor, CanSensor, Frame, FrameBus, JointFeedback};
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
 /// `k` buses as (host end, drive end) pairs.
-fn buses(k: usize) -> (Vec<SocketBus>, Vec<SocketBus>) {
+fn buses(k: usize) -> (Vec<SocketBus<Pair>>, Vec<SocketBus<Pair>>) {
     (0..k)
         .map(|_| SocketBus::pair().expect("socketpair"))
         .unzip()
@@ -46,10 +46,6 @@ fn a_read_returns_the_frame_of_whichever_bus_has_one_and_times_out_when_none_doe
 fn a_sharded_driver_reads_and_commands_every_bus_through_real_descriptors() {
     let (hosts, mut drives) = buses(2);
     let (cmd_hosts, mut cmd_drives) = buses(2);
-    let cmd_hosts: Vec<_> = cmd_hosts
-        .into_iter()
-        .map(SocketBus::into_commander)
-        .collect();
     let mut sensor = CanSensor::<_, _, 2>::sharded(hosts, GenericV1, Duration::from_millis(50));
     let mut motor = CanMotor::<_, _, 2>::sharded(cmd_hosts, [0, 1], GenericV1);
     drives[0].send(&feedback(0)).unwrap();
@@ -84,7 +80,7 @@ fn a_sharded_driver_reads_and_commands_every_bus_through_real_descriptors() {
 }
 
 /// Floods bus 0 from its drive end for as long as `stop` stays clear.
-fn flood(mut drive: SocketBus, stop: &AtomicBool) {
+fn flood(mut drive: SocketBus<Pair>, stop: &AtomicBool) {
     let frame = feedback(0);
     while !stop.load(Relaxed) {
         let _ = drive.send(&frame);

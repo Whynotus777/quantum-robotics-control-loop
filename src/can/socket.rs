@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::ffi::CString;
 use std::io;
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -17,14 +18,37 @@ pub struct RxFilter {
     pub mask: u32,
 }
 
-pub struct SocketBus {
+/// A socket on a real interface: it receives, and sends frames that the other local sockets on that interface also receive, so it is not a [`CommandBus`].
+#[derive(Debug, Clone, Copy)]
+pub struct Interface;
+
+/// A clone of an [`Interface`] socket (see [`SocketBus::open_pair`]): the host's command handle, which the sensor socket never hears.
+#[derive(Debug, Clone, Copy)]
+pub struct Shared;
+
+/// One end of a socketpair: point to point, so a send is never looped back to another local socket.
+#[derive(Debug, Clone, Copy)]
+pub struct Pair;
+
+/// The command handle of [`SocketBus::open_pair`], the only way to send host commands on an interface without the sensor receiving them back (an AK command can decode as feedback).
+pub type Commander = SocketBus<Shared>;
+
+/// A SocketCAN [`FrameBus`] whose role `R` says what it may do: only a [`Commander`] or a socketpair end is a [`CommandBus`], so a motor cannot be built on a socket opened on its own:
+///
+/// ```compile_fail
+/// use quantum_control_core::can::socket::SocketBus;
+/// use quantum_control_core::can::{CanMotor, GenericV1};
+///
+/// let bus = SocketBus::open("vcan0", &[]).unwrap();
+/// let _motor = CanMotor::<_, _, 1>::new(bus, GenericV1);
+/// ```
+pub struct SocketBus<R = Interface> {
     fd: OwnedFd,
     /// When this bus last had a frame taken by `recv_many` (a counter shared by the buses read together): the least recently served ready bus goes first.
     served: u64,
     /// Frames that arrived without a kernel timestamp and were stamped with the read time instead.
     unstamped: Cell<u64>,
-    /// One end of a socketpair, which has no loopback, so it may command without being cloned from a sensor socket.
-    point_to_point: bool,
+    role: PhantomData<R>,
 }
 
 fn check(rc: i32) -> io::Result<()> {
@@ -35,7 +59,7 @@ fn check(rc: i32) -> io::Result<()> {
     }
 }
 
-impl SocketBus {
+impl SocketBus<Pair> {
     /// Two connected buses over a Unix datagram socketpair carrying the same `can_frame` bytes as an interface, so the real
     /// `write`, `ppoll` and `read` path runs with no vcan or root. Unlike a CAN bus it is point to point: a frame sent on one end is received on the other.
     pub fn pair() -> io::Result<(Self, Self)> {
@@ -53,12 +77,11 @@ impl SocketBus {
         let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         stamp_arrivals(&a)?;
         stamp_arrivals(&b)?;
-        let (mut a, mut b) = (Self::new(a), Self::new(b));
-        a.point_to_point = true;
-        b.point_to_point = true;
-        Ok((a, b))
+        Ok((Self::new(a), Self::new(b)))
     }
+}
 
+impl SocketBus<Interface> {
     /// Opens a nonblocking raw CAN socket on `ifname` (e.g. `can0`, `vcan0`) that receives only frames
     /// matching `filters`; an empty slice makes it transmit-only. Allocates, so call it before the loop starts.
     pub fn open(ifname: &str, filters: &[RxFilter]) -> io::Result<Self> {
@@ -138,45 +161,44 @@ const EFF_MASK: u32 = 0x1FFF_FFFF;
 
 const MAX_POLLED: usize = 8;
 
-impl SocketBus {
+impl<R> SocketBus<R> {
     fn new(fd: OwnedFd) -> Self {
         Self {
             fd,
             served: 0,
             unstamped: Cell::new(0),
-            point_to_point: false,
+            role: PhantomData,
         }
-    }
-
-    /// Opens one socket on `ifname` and returns its two handles: the sensor's, receiving `filters`, and the commander's, which transmits. Both are the same socket, so the sensor never receives what the commander sends (see [`Self::try_clone`]); this is the only way to get a command handle that is echo-safe for AK drives.
-    pub fn open_pair(ifname: &str, filters: &[RxFilter]) -> io::Result<(Self, Commander)> {
-        let sensor = Self::open(ifname, filters)?;
-        let commander = Commander(sensor.try_clone()?);
-        Ok((sensor, commander))
-    }
-
-    /// Marks this end of a `pair` as a command handle. A socketpair is point to point and never loops a frame back to another
-    /// local socket, so its ends need no shared socket; an interface socket must not use this, and OPEN`pair` is its only safe source.
-    pub fn into_commander(self) -> Commander {
-        assert!(
-            self.point_to_point,
-            "only a socketpair end may become a commander on its own; an interface socket gets its commander from open_pair"
-        );
-        Commander(self)
-    }
-
-    /// A second handle on the same socket, sharing its receive queue and its identity. SocketCAN does not loop a socket's own sends back to itself (CAN_RAW_RECV_OWN_MSGS is off by default), so a motor that transmits through a handle of the sensor's socket cannot have its commands delivered to the sensor, which separate sockets on one interface would allow.
-    pub fn try_clone(&self) -> io::Result<Self> {
-        let mut clone = Self::new(self.fd.try_clone()?);
-        clone.point_to_point = self.point_to_point;
-        Ok(clone)
     }
 
     /// How many frames so far carried no kernel arrival stamp (zero on a socket whose `SO_TIMESTAMPNS` works).
     pub fn unstamped_frames(&self) -> u64 {
         self.unstamped.get()
     }
+}
 
+impl SocketBus<Shared> {
+    /// Another command handle on the same socket, for a second bus shard or a second sender.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self::new(self.fd.try_clone()?))
+    }
+}
+
+impl SocketBus<Interface> {
+    /// Opens one socket on `ifname` and returns its two handles: the sensor's, receiving `filters`, and the commander's, which transmits. Both are the same socket, so the sensor never receives what the commander sends (see [`Self::try_clone`]); this is the only way to get a command handle that is echo-safe for AK drives.
+    pub fn open_pair(ifname: &str, filters: &[RxFilter]) -> io::Result<(Self, Commander)> {
+        let sensor = Self::open(ifname, filters)?;
+        let commander = sensor.try_clone()?;
+        Ok((sensor, commander))
+    }
+
+    /// A second handle on the same socket, sharing its receive queue and its identity. SocketCAN does not loop a socket's own sends back to itself (CAN_RAW_RECV_OWN_MSGS is off by default), so a motor that transmits through a handle of the sensor's socket cannot have its commands delivered to the sensor, which separate sockets on one interface would allow.
+    pub fn try_clone(&self) -> io::Result<Commander> {
+        Ok(SocketBus::new(self.fd.try_clone()?))
+    }
+}
+
+impl<R> SocketBus<R> {
     /// Reads one waiting frame without blocking, with the instant the kernel received it (the read time if it did not say).
     fn read_frame(&self) -> Result<Option<(Frame, Instant)>, IoError> {
         // SAFETY: all-zero is a valid `can_frame` and `msghdr`.
@@ -245,28 +267,7 @@ fn arrival_time(msg: &libc::msghdr) -> Option<Instant> {
     )
 }
 
-/// The command handle of [`SocketBus::open_pair`]: a clone of the sensor socket, which is the only way to send host commands
-/// without the sensor receiving them back (an AK command can decode as feedback). `CanMotor` over SocketCAN takes this, not a `SocketBus`.
-pub struct Commander(SocketBus);
-
-impl Commander {
-    /// Another command handle on the same socket, for a second bus shard or a second sender.
-    pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self(self.0.try_clone()?))
-    }
-}
-
-impl FrameBus for Commander {
-    fn send(&mut self, frame: &Frame) -> Result<(), IoError> {
-        self.0.send(frame)
-    }
-
-    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
-        self.0.recv_stamped(timeout)
-    }
-}
-
-impl FrameBus for SocketBus {
+impl<R> FrameBus for SocketBus<R> {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError> {
         // SAFETY: all-zero is a valid `can_frame`.
         let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };

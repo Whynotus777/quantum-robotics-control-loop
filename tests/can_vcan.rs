@@ -256,7 +256,7 @@ fn the_sensor_socket_does_not_take_the_hosts_own_ak_command_for_feedback() {
 }
 
 /// Echo safety through the API: the commander that `open_pair` returns shares the sensor socket, so on an AK drive the sensor
-/// never reads the host's own command as feedback, while the drive still hears it. A separately opened socket cannot become a commander.
+/// never reads the host's own command as feedback, while the drive still hears it.
 #[test]
 #[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
 fn the_commander_from_open_pair_is_echo_safe_on_an_ak_drive() {
@@ -275,12 +275,6 @@ fn the_commander_from_open_pair_is_echo_safe_on_an_ak_drive() {
         },
     );
     assert!(matches!(codec.decode(&command), Some(Rx::Feedback(0, _))));
-
-    let separate = std::panic::catch_unwind(|| bus(&[]).into_commander());
-    assert!(
-        separate.is_err(),
-        "a separately opened interface socket became a command handle"
-    );
 
     let (sensor_bus, mut commander) = pair(&filters);
     let mut sensor = CanSensor::<_, _, 1>::new(sensor_bus, codec, Duration::from_millis(20));
