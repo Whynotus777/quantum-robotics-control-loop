@@ -66,6 +66,7 @@ jobs:
           cargo run --release --bin control_loop_demo -- --sim-odrive fleet-plan --detect fast --axes 24 --buses 4
           cargo run --release --bin control_loop_demo -- --sim-odrive fleet-plan --detect fast --axes 24 --buses 2 --fd-data-bitrate 5000000
           cargo run --release --bin control_loop_demo -- --sim-odrive fleet-estop --detect fast --axes 12 --buses 2 --policy bus --trials 3
+          cargo run --release --bin control_loop_demo -- --sim-odrive fleet-estop --detect fast --fault heartbeat --axes 24 --buses 4 --policy bus --trials 30 --sim-time --seed 1
           if cargo run --release --bin control_loop_demo -- --sim-odrive fleet-load --detect fast --axes 24 --buses 2 2>/dev/null; then exit 1; fi
           jq -e '.schema == "control.loop_report/1" and .cores' "$RUNNER_TEMP/r.jsonl"
           jq -e 'select(.event == "demo" and .estop_reason == "SensorError")' "$RUNNER_TEMP/r.jsonl"

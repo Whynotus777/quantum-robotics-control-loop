@@ -1,5 +1,7 @@
 //! Multi-axis scenarios on one or several simulated CAN buses (measured against computed bus load, per-tick CPU time as axes are added, and coordinated e-stop latency under each fault-isolation policy), so a config's limits are numbers produced by the real loop, codec and drives before it meets a real bus.
 //!
+//! Wall-clock figures move with host load; [`super::simrun`] runs the same scenarios on simulated time for figures a seed fixes.
+//!
 //! Limits: bus load is rate arithmetic plus exact bit counts of the frames sent, not an arbitration simulation, and
 //! the drive threads send all axes' periodic frames in one burst. E-stop latency includes up to 1 ms for the
 //! simulated drive thread to notice an injected fault, and is dominated by the drives' heartbeat period.
