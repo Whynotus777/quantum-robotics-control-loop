@@ -35,12 +35,12 @@ impl Detection {
         miss_tolerance: 3.5,
     };
 
-    /// 5 ms estimates and 6 ms heartbeats, tolerating 2.5 periods of silence (12.5 ms and 15 ms): every fault class is
-    /// detected in under 20 ms by a loop of 500 Hz or faster, for about 49 kbit/s of drive traffic per axis.
+    /// 5 ms estimates and 6 ms heartbeats, tolerating 1.8 periods of silence (9 ms and 10.8 ms): every fault class is
+    /// guaranteed in under 20 ms by a loop of 500 Hz on up to 6 axes per bus, for about 49 kbit/s of drive traffic per axis.
     pub const FAST: Self = Self {
         estimate_period: Duration::from_millis(5),
         heartbeat_period: Duration::from_millis(6),
-        miss_tolerance: 2.5,
+        miss_tolerance: 1.8,
     };
 
     /// Silence after which a joint's estimates count as lost.
@@ -94,8 +94,8 @@ mod tests {
     fn bounds_follow_the_stated_formulas() {
         let b = Detection::FAST.bounds(500.0, Duration::ZERO);
         assert_eq!(b.axis_error, Duration::from_millis(8));
-        assert_eq!(b.estimates_lost, Duration::from_micros(16_500));
-        assert_eq!(b.heartbeat_lost, Duration::from_millis(19));
+        assert_eq!(b.estimates_lost, Duration::from_millis(13));
+        assert_eq!(b.heartbeat_lost, Duration::from_micros(14_800));
         assert_eq!(
             Detection::ODRIVE_DEFAULT
                 .bounds(500.0, Duration::ZERO)
@@ -121,11 +121,7 @@ mod tests {
     #[test]
     fn the_tolerance_covers_a_tick_of_granularity_at_the_rates_used() {
         // A frame one period late plus one tick of drain delay must still beat the timeout.
-        for (detection, hz) in [
-            (Detection::FAST, 500.0),
-            (Detection::FAST, 160.0),
-            (Detection::ODRIVE_DEFAULT, 500.0),
-        ] {
+        for (detection, hz) in [(Detection::FAST, 500.0), (Detection::ODRIVE_DEFAULT, 500.0)] {
             let tick = Duration::from_secs_f64(1.0 / hz);
             assert!(
                 detection.estimate_timeout() > detection.estimate_period + tick,

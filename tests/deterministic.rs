@@ -59,7 +59,7 @@ fn gate<const N: usize>(buses: usize) {
         for run in table::<N>(buses, bus_policy, SEED) {
             println!("{run}");
             let worst = quantile(&run.latencies, 1.0);
-            assert!(worst < LIMIT && worst <= run.bound, "{run}");
+            assert!(worst <= run.bound && run.bound < LIMIT, "{run}");
             assert!(
                 run.latencies.len() >= TRIALS,
                 "every trial stopped an axis: {run}"
