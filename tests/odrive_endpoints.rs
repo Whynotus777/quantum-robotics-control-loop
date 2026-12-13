@@ -128,3 +128,28 @@ fn bring_up_refuses_an_unknown_version_before_arming() {
         Err(Unknown::NotInTable(_))
     ));
 }
+
+#[test]
+fn watchdog_ids_come_from_the_file_of_the_drives_own_build_and_only_with_the_right_types() {
+    use quantum_control_core::can::odrive_endpoints::{watchdog_from_flat, Version, Watchdog};
+    let version = Version {
+        hw: [4, 4, 58],
+        fw: [0, 6, 12],
+        unreleased: 0,
+    };
+    let file = |fw: &str, kind: &str| {
+        format!(
+            r#"{{"fw_version":"{fw}","hw_version":"4.4.58","endpoints":{{"axis0.config.enable_watchdog":{{"id":7,"type":"bool"}},"axis0.config.watchdog_timeout":{{"id":9,"type":"{kind}"}}}}}}"#
+        )
+    };
+    assert_eq!(
+        watchdog_from_flat(&file("0.6.12-1", "float"), version),
+        Ok(Watchdog {
+            enable: 7,
+            timeout: 9
+        })
+    );
+    assert!(watchdog_from_flat(&file("0.6.11", "float"), version).is_err());
+    assert!(watchdog_from_flat(&file("0.6.12", "uint32"), version).is_err());
+    assert!(watchdog_from_flat("{}", version).is_err());
+}

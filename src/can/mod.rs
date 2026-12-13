@@ -245,6 +245,11 @@ pub trait JointCodec {
         None
     }
 
+    /// A frame that keeps a drive's own command watchdog fed while the host only waits (commissioning's settle time after arming); none by default.
+    fn settle_frame(&self, _joint: usize) -> Option<Frame> {
+        None
+    }
+
     /// The drive-to-host frame 'frame' as an event-log observation (emergency frame, drive state); none by default.
     fn observe(&self, _frame: &Frame) -> Option<Observation> {
         None

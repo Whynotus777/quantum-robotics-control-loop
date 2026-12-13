@@ -13,6 +13,8 @@ socketcan = []
 libc = "0.2"
 
 [dependencies]
+# Reads the ODrive flat_endpoints.json that commissioning is given.
+serde_json = "1"
 # Only used by the optional non-real-time telemetry side task (--telemetry).
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
@@ -21,7 +23,6 @@ lto = "thin"
 codegen-units = 1
 
 [dev-dependencies]
-serde_json = "1"
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [[example]]

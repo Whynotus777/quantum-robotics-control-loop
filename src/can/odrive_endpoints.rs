@@ -147,3 +147,42 @@ pub fn read_endpoints<B: FrameBus>(
         }
     }
 }
+
+/// The flat-endpoint ids of the ODrive watchdog parameters of axis 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watchdog {
+    /// 'axis0.config.enable_watchdog' (bool).
+    pub enable: u16,
+    /// 'axis0.config.watchdog_timeout' (float, seconds).
+    pub timeout: u16,
+}
+
+/// The watchdog ids from the text of a 'flat_endpoints.json', refused unless the file belongs to the firmware and hardware 'version' the drive reported (the ids differ between builds) and the two parameters have the types this crate writes.
+pub fn watchdog_from_flat(json: &str, version: Version) -> Result<Watchdog, String> {
+    let doc: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("endpoints file: {e}"))?;
+    let text = |key: &str| doc[key].as_str().unwrap_or_default().to_string();
+    let fw = text("fw_version");
+    let want_fw = format!("{}.{}.{}", version.fw[0], version.fw[1], version.fw[2]);
+    let want_hw = format!("{}.{}.{}", version.hw[0], version.hw[1], version.hw[2]);
+    if fw.split('-').next() != Some(want_fw.as_str()) || text("hw_version") != want_hw {
+        return Err(format!(
+            "the endpoints file is for firmware {fw} on hardware {}, the drive reports {want_fw} on {want_hw}",
+            text("hw_version")
+        ));
+    }
+    let find = |name: &str, kind: &str| -> Result<u16, String> {
+        let e = &doc["endpoints"][name];
+        match (
+            e["id"].as_u64().and_then(|i| u16::try_from(i).ok()),
+            e["type"].as_str(),
+        ) {
+            (Some(id), Some(t)) if t == kind => Ok(id),
+            _ => Err(format!("the endpoints file has no {kind} parameter {name}")),
+        }
+    };
+    Ok(Watchdog {
+        enable: find("axis0.config.enable_watchdog", "bool")?,
+        timeout: find("axis0.config.watchdog_timeout", "float")?,
+    })
+}

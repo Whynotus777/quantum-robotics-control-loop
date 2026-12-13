@@ -43,6 +43,8 @@ pub struct SimOdriveConfig {
     pub seed: u64,
     /// The flat-endpoint id the simulated drive treats as `iq_msg_rate_ms` (none: Get_Iq is never sent).
     pub iq_endpoint: Option<u16>,
+    /// The flat-endpoint ids the simulated drive treats as 'enable_watchdog' and 'watchdog_timeout' (none: writes to them are ignored). An enabled watchdog that is not fed by a Set_Input message or Set_Axis_State within the timeout drops the axis out of closed loop with WATCHDOG_TIMER_EXPIRED, as the drive does.
+    pub watchdog_endpoints: Option<(u16, u16)>,
     /// What the simulated drive reports to Get_Version: hardware version, firmware version and unreleased flag.
     pub version: ([u8; 3], [u8; 3], u8),
     /// Every drive starts all its periodic frames at the same instant instead of at a seeded phase: the critical instant of the queuing analysis.
@@ -62,6 +64,7 @@ impl Default for SimOdriveConfig {
             drop_probability: 0.0,
             seed: 1,
             iq_endpoint: None,
+            watchdog_endpoints: None,
             version: ([4, 4, 58], [0, 6, 12], 0),
             aligned: false,
             rt: None,
@@ -346,7 +349,19 @@ impl Axis {
     }
 }
 
+/// ODrive.Error.WATCHDOG_TIMER_EXPIRED.
+const WATCHDOG_EXPIRED: u32 = 0x0100_0000;
+
+/// One axis's watchdog: whether it is enabled, its timeout and when it was last fed.
+#[derive(Clone, Copy, Default)]
+struct Dog {
+    enabled: bool,
+    timeout: Duration,
+    fed: Option<Instant>,
+}
+
 struct Node<B, const N: usize> {
+    dogs: [Dog; N],
     buses: Vec<B>,
     bus_of: [u8; N],
     axes: [Axis; N],
@@ -370,6 +385,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             buses,
             bus_of,
             axes: nodes.map(Axis::new),
+            dogs: [Dog::default(); N],
             motor: SharedMotor(plant.clone()),
             sensor: SimSensor::new(plant),
             rng: cfg.seed | 1,
@@ -391,6 +407,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let mut heartbeats = Tick::new(self.cfg.heartbeat_period, start);
         while !self.shared.stop.load(Relaxed) {
             self.apply_injected_errors();
+            self.expire_watchdogs();
             let now = Instant::now();
             let wait = estimates
                 .at
@@ -412,6 +429,22 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 self.emit_heartbeats();
                 heartbeats.advance(self.cfg.delay(&mut self.rng));
             }
+        }
+    }
+
+    /// An enabled, unfed watchdog drops its axis out of closed loop with an error.
+    fn expire_watchdogs(&mut self) {
+        let now = Instant::now();
+        let mut any = false;
+        for (axis, dog) in self.axes.iter_mut().zip(&self.dogs) {
+            let late = dog.fed.is_some_and(|f| now.duration_since(f) > dog.timeout);
+            if dog.enabled && late && axis.state == AxisState::ClosedLoopControl {
+                axis.error |= WATCHDOG_EXPIRED;
+                any |= axis.idle_if_faulted();
+            }
+        }
+        if any {
+            self.drive();
         }
     }
 
@@ -452,6 +485,25 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             let _ = self.buses[usize::from(self.bus_of[i])]
                 .send(&encode_version(node, hw, fw, unreleased));
             return;
+        }
+        if let (HostMsg::WriteParam { endpoint, value }, Some((enable, timeout))) =
+            (msg, self.cfg.watchdog_endpoints)
+        {
+            let dog = &mut self.dogs[i];
+            if endpoint == enable {
+                dog.enabled = value != 0;
+            } else if endpoint == timeout {
+                dog.timeout = Duration::from_secs_f64(f64::from(f32::from_bits(value)));
+            }
+        }
+        if matches!(
+            msg,
+            HostMsg::Torque(_)
+                | HostMsg::Velocity { .. }
+                | HostMsg::Position { .. }
+                | HostMsg::SetAxisState(_)
+        ) {
+            self.dogs[i].fed = Some(Instant::now());
         }
         match self.axes[i].on_host(msg) {
             Reaction::Nothing => {}

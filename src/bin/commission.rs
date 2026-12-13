@@ -1,7 +1,7 @@
 //! One-command bring-up of a new CAN bus: scans, checks firmware, configures, asks the operator to confirm, jogs each joint, proves the drive quick-stops on host silence and drills the coordinated safe stop, then writes a schema-versioned JSON report.
 //!
 //! ```text
-//! commission --can can0 --layout robot.layout [--json report.json] [--dry-run] [--yes] [--seconds 1] [--hz 1000]
+//! commission --can can0 --layout robot.layout [--json report.json] [--dry-run] [--yes] [--seconds 1] [--hz 1000] [--endpoints flat_endpoints.json]
 //! ```
 //!
 //! Exit status: 0 when every stage passes, 1 when one fails, 2 when commissioning was refused (unknown node, id collision, declined confirmation, bad layout or arguments). `--dry-run` scans and checks firmware and moves nothing; `--yes` skips the typed confirmation and is for CI only (the report records it).
@@ -35,6 +35,9 @@ fn main() -> ExitCode {
             yes: args.iter().any(|a| a == "--yes"),
             scan_seconds: number(&args, "--seconds", defaults.scan_seconds)?,
             hz: number(&args, "--hz", defaults.hz)?,
+            endpoints: arg(&args, "--endpoints")
+                .map(|p| std::fs::read_to_string(&p).map_err(|e| format!("--endpoints {p}: {e}")))
+                .transpose()?,
             ..defaults
         };
         Ok((need("--can")?, layout, opts))

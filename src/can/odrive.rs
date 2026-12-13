@@ -130,6 +130,15 @@ impl<const N: usize> ODrive<N> {
         })
     }
 
+    /// An RxSdo write of the 32-bit value 'value' (a float's bits for a float parameter) to flat endpoint 'endpoint'.
+    pub fn write_param(&self, joint: usize, endpoint: u16, value: u32) -> Frame {
+        let mut data = [0; 8];
+        data[0] = 1;
+        data[1..3].copy_from_slice(&endpoint.to_le_bytes());
+        data[4..].copy_from_slice(&value.to_le_bytes());
+        frame(id(self.nodes[joint], CMD_RX_SDO), &data)
+    }
+
     /// Set_Axis_State, e.g. `ClosedLoopControl` to arm and `Idle` to disarm.
     pub fn set_axis_state(&self, joint: usize, state: AxisState) -> Frame {
         frame(
@@ -194,6 +203,11 @@ impl<const N: usize> ODrive<N> {
 }
 
 impl<const N: usize> JointCodec for ODrive<N> {
+    /// A zero torque: every Set_Input message feeds the drive's watchdog.
+    fn settle_frame(&self, joint: usize) -> Option<Frame> {
+        Some(self.encode_command(joint, &JointCommand::torque(0.0)))
+    }
+
     fn encode_command(&self, joint: usize, c: &JointCommand) -> Frame {
         let node = self.nodes[joint];
         let (pos, vel) = (c.position_rad / TAU, c.velocity_rad_s / TAU);

@@ -11,7 +11,7 @@ use crate::can::cia402::{
 };
 use crate::can::layout::{Joint, Layout, Vendor};
 use crate::can::myactuator::RMD_X8_NM_PER_A;
-use crate::can::odrive_endpoints::lookup;
+use crate::can::odrive_endpoints::{lookup, watchdog_from_flat};
 use crate::can::scan::{scan, Finding, Report as Scan};
 use crate::can::{
     CanMotor, CanSensor, CommandBus, ControlMode, Frame, FrameBus, JointCodec, ODrive, Observation,
@@ -31,6 +31,8 @@ const FEEDBACK_STALE_S: f64 = 0.03;
 
 /// The communication-interruption protection time (ms) set on RMD drives (protocol V4.3 section 2.31, command 0xB3): the drive cuts its output when no CAN frame reaches it for this long.
 const RMD_PROTECT_MS: u32 = 200;
+/// The host-silence time every vendor's drive is configured to react after (ms).
+const PROTECT_MS: u32 = RMD_PROTECT_MS;
 
 /// Reads per cycle of a one-joint sensor on a bus that carries up to 4 drives.
 const BURST: usize = 8;
@@ -146,6 +148,8 @@ pub struct Options {
     pub inertia_kg_m2: f64,
     /// Loop rate of the jog and the drill.
     pub hz: f64,
+    /// The text of the 'flat_endpoints.json' of the ODrive firmware build on the bus; without it no ODrive parameter is written and host silence cannot be proved.
+    pub endpoints: Option<String>,
 }
 
 impl Default for Options {
@@ -159,6 +163,7 @@ impl Default for Options {
             decel_rad_s2: 5.0,
             inertia_kg_m2: 0.02,
             hz: 1000.0,
+            endpoints: None,
         }
     }
 }
@@ -360,6 +365,9 @@ fn arm<C: JointCodec, B: CommandBus, K: Clock, const N: usize>(
     let mut next = clock.now();
     for cycle in 0..(0.3 * hz) as u64 {
         keep_alive(codec, bus, cycle);
+        for f in (0..N).filter_map(|j| codec.settle_frame(j)) {
+            let _ = bus.send(&f);
+        }
         next += Duration::from_secs_f64(1.0 / hz);
         clock.sleep_until(next, Duration::ZERO);
     }
@@ -817,6 +825,39 @@ fn configure_rmd<S: Site>(site: &S, joints: &[&Joint]) -> Result<Stage, String> 
     Ok(per_joint("configure", results))
 }
 
+/// Enables the watchdog of each ODrive axis 0 (timeout [PROTECT_MS]) with the endpoint ids of the given build's file; the drive resets it with every command, so nothing feeds it separately. Whether it took effect is proved by the host-silence stage.
+fn configure_odrive<S: Site>(
+    site: &S,
+    joints: &[&Joint],
+    scanned: &Scan,
+    json: &str,
+) -> Result<Stage, String> {
+    let (_rx, mut tx) = site.pair()?;
+    let mut results = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        let outcome = scanned
+            .nodes
+            .iter()
+            .find(|n| n.id == j.id)
+            .and_then(|n| n.version)
+            .ok_or_else(|| "no Get_Version reply".to_string())
+            .and_then(|v| watchdog_from_flat(json, v))
+            .and_then(|w| {
+                let codec = ODrive::<1>::new([j.id])?;
+                let timeout = (f64::from(PROTECT_MS) / 1e3) as f32;
+                for f in [
+                    codec.write_param(0, w.timeout, timeout.to_bits()),
+                    codec.write_param(0, w.enable, 1),
+                ] {
+                    tx.send(&f).map_err(io)?;
+                }
+                Ok(format!("watchdog enabled with a {PROTECT_MS} ms timeout"))
+            });
+        results.push(result(i, j, outcome));
+    }
+    Ok(per_joint("configure", results))
+}
+
 /// The newest sample waiting on 'sensor' (a drive that streams feedback leaves a backlog behind a silence).
 fn latest(sensor: &mut impl SensorInput<1>) -> Option<Sample<1>> {
     let mut last: Option<Sample<1>> = None;
@@ -832,9 +873,27 @@ fn latest(sensor: &mut impl SensorInput<1>) -> Option<Sample<1>> {
 
 /// Spins an RMD joint at low torque, goes silent for three protection times, then reads its speed with a zero-torque command: a drive that cut its output has slowed to under half its speed, one that kept the torque has not.
 fn silence_rmd<S: Site>(site: &S, opts: &Options, j: &Joint) -> Result<String, String> {
-    let codec = Rmd::<1>::new([j.id], RMD_X8_NM_PER_A, 0)?;
+    silence_torque(site, opts, Rmd::<1>::new([j.id], RMD_X8_NM_PER_A, 0)?, None)
+}
+
+/// The same proof for an ODrive whose watchdog [configure_odrive] set: its axis is armed first and drops out of closed loop when the host goes silent.
+fn silence_odrive<S: Site>(site: &S, opts: &Options, j: &Joint) -> Result<String, String> {
+    let codec = ODrive::<1>::new([j.id])?;
+    let pre = vec![codec.clear_errors(0)];
+    silence_torque(site, opts, codec, Some(pre))
+}
+
+fn silence_torque<S: Site, C: JointCodec + Copy>(
+    site: &S,
+    opts: &Options,
+    codec: C,
+    arm_with: Option<Vec<Frame>>,
+) -> Result<String, String> {
     let clock = site.clock();
-    let (rx, tx) = site.pair()?;
+    let (rx, mut tx) = site.pair()?;
+    if let Some(pre) = arm_with {
+        arm::<_, _, _, 1>(&codec, &mut tx, &clock, opts.hz, &pre)?;
+    }
     let period = Duration::from_secs_f64(1.0 / opts.hz);
     let mut sensor = CanSensor::<_, _, 1>::new(rx, codec, period / 4);
     let mut motor = CanMotor::<_, _, 1>::new(tx, codec).with_modes([ControlMode::Torque]);
@@ -857,7 +916,7 @@ fn silence_rmd<S: Site>(site: &S, opts: &Options, j: &Joint) -> Result<String, S
             "the joint did not spin up ({before:.2} rad/s), so nothing was proven"
         ));
     }
-    let silent = Duration::from_millis(u64::from(RMD_PROTECT_MS) * 3 + 100);
+    let silent = Duration::from_millis(u64::from(PROTECT_MS) * 3 + 100);
     clock.sleep_until(clock.now() + silent, Duration::ZERO);
     let _ = latest(&mut sensor);
     motor.write(&[0.0]).map_err(io)?;
@@ -974,6 +1033,9 @@ pub fn run<S: Site>(
         configure_stage(site, &joints).unwrap_or_else(|e| stage("configure", Status::Fail, e))
     } else if rmd {
         configure_rmd(site, &joints).unwrap_or_else(|e| stage("configure", Status::Fail, e))
+    } else if let Some(json) = &opts.endpoints {
+        configure_odrive(site, &joints, &scanned, json)
+            .unwrap_or_else(|e| stage("configure", Status::Fail, e))
     } else {
         skip(
             "configure",
@@ -1036,13 +1098,15 @@ pub fn run<S: Site>(
                 result(i, j, silence(site, opts, j))
             } else if rmd {
                 result(i, j, silence_rmd(site, opts, j))
+            } else if opts.endpoints.is_some() {
+                result(i, j, silence_odrive(site, opts, j))
             } else {
                 JointResult {
                     joint: i,
                     id: j.id,
                     status: Status::Unsupported,
                     detail:
-                        "no host-silence reaction this crate can configure or observe on this drive"
+                        "no host-silence reaction this crate can configure or observe on this drive (give the build's flat_endpoints.json to set the ODrive watchdog)"
                             .into(),
                 }
             }
