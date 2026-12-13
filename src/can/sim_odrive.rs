@@ -1,4 +1,4 @@
-//! Simulated ODrive CANSimple axes on any frame bus (one thread around the existing plant that answers host frames and emits encoder estimates and heartbeats per axis at ODrive rates), so the real codec and loop are exercised end to end with jitter, dropped frames and per-axis faults and no hardware.
+//! Simulated ODrive CANSimple axes on any frame bus, or spread over several (one thread around the existing plant that answers host frames and emits encoder estimates and heartbeats per axis at ODrive rates), so the real codec and loop are exercised end to end with jitter, dropped frames and per-axis faults and no hardware.
 //!
 //! Each axis follows the documented state machine: it powers up in idle and velocity control, applies torque
 //! commands only in closed loop with the torque control mode, goes idle on any axis error, latches an e-stop until
@@ -16,8 +16,8 @@ use super::odrive::{
     decode_host, encode_estimates, encode_heartbeat, AxisState, HostMsg, ESTOP_REQUESTED,
 };
 use super::{Frame, FrameBus};
-use crate::sim::{SimMotor, SimSensor};
-use crate::traits::SensorInput;
+use crate::sim::{SharedMotor, SimMotor, SimSensor};
+use crate::traits::{MotorOutput, SensorInput};
 
 const TAU: f64 = std::f64::consts::TAU;
 const CONTROL_TORQUE: u32 = 1;
@@ -80,6 +80,8 @@ struct Shared {
     heartbeats: AtomicU64,
     dropped: AtomicU64,
     applied: AtomicU64,
+    /// Bit i set once axis i has sent an estimate (first word) and a heartbeat (second).
+    reported: [AtomicU64; 2],
 }
 
 fn set_bit(mask: &AtomicU64, axis: usize, on: bool) {
@@ -91,10 +93,10 @@ fn set_bit(mask: &AtomicU64, axis: usize, on: bool) {
     }
 }
 
-/// Handle to running simulated axes; dropping it stops their threads.
+/// Handle to running simulated axes; dropping it stops the thread.
 pub struct SimOdrive {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl SimOdrive {
@@ -108,13 +110,14 @@ impl SimOdrive {
     where
         B: FrameBus + Send + 'static,
     {
-        Self::spawn_sharded(vec![(bus, u64::MAX)], nodes, plant, cfg)
+        Self::spawn_sharded(vec![bus], [0; N], nodes, plant, cfg)
     }
 
-    /// Starts the axes over several buses, one thread per bus: bus `i` of `buses` carries the joints set in its mask,
-    /// and every joint shares `plant` and the fault and e-stop bookkeeping.
+    /// Starts the axes on several buses, joint `j` on `buses[bus_of[j]]`. One thread serves all of them, so the buses are not
+    /// independent timelines: a host-side scheduling stall hits every drive at once, as a stalled host does, instead of one bus at a time.
     pub fn spawn_sharded<B, const N: usize>(
-        buses: Vec<(B, u64)>,
+        buses: Vec<B>,
+        bus_of: [u8; N],
         nodes: [u8; N],
         plant: Arc<Mutex<SimMotor<N>>>,
         cfg: SimOdriveConfig,
@@ -132,15 +135,22 @@ impl SimOdrive {
             heartbeats: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             applied: AtomicU64::new(0),
+            reported: [AtomicU64::new(0), AtomicU64::new(0)],
         });
-        let threads = buses
-            .into_iter()
-            .map(|(bus, own)| {
-                let (plant, shared) = (plant.clone(), shared.clone());
-                thread::spawn(move || Node::new(bus, own, nodes, plant, cfg, shared).run())
-            })
-            .collect();
-        Self { shared, threads }
+        let thread = thread::spawn({
+            let shared = shared.clone();
+            move || Node::new(buses, bus_of, nodes, plant, cfg, shared).run()
+        });
+        Self {
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    /// Whether every axis has sent at least one encoder estimate and one heartbeat, so a host that starts judging now sees all of them.
+    pub fn all_reported(&self) -> bool {
+        let all = u64::MAX >> (64 - self.shared.injected_error.len());
+        self.shared.reported.iter().all(|r| r.load(Relaxed) == all)
     }
 
     /// Raises `bits` in axis `axis`'s error word: it idles at once and its next heartbeat reports the error.
@@ -181,7 +191,7 @@ impl SimOdrive {
 impl Drop for SimOdrive {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
-        for t in self.threads.drain(..) {
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
@@ -218,11 +228,10 @@ struct Axis {
 }
 
 struct Node<B, const N: usize> {
-    bus: B,
+    buses: Vec<B>,
+    bus_of: [u8; N],
     axes: [Axis; N],
-    /// Joints this thread's bus carries.
-    own: u64,
-    plant: Arc<Mutex<SimMotor<N>>>,
+    motor: SharedMotor<N>,
     sensor: SimSensor<N>,
     cfg: SimOdriveConfig,
     shared: Arc<Shared>,
@@ -231,15 +240,16 @@ struct Node<B, const N: usize> {
 
 impl<B: FrameBus, const N: usize> Node<B, N> {
     fn new(
-        bus: B,
-        own: u64,
+        buses: Vec<B>,
+        bus_of: [u8; N],
         nodes: [u8; N],
         plant: Arc<Mutex<SimMotor<N>>>,
         cfg: SimOdriveConfig,
         shared: Arc<Shared>,
     ) -> Self {
         Self {
-            bus,
+            buses,
+            bus_of,
             axes: nodes.map(|node| Axis {
                 node,
                 state: AxisState::Idle,
@@ -247,9 +257,8 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 control_mode: CONTROL_VELOCITY,
                 torque_nm: 0.0,
             }),
-            own,
-            sensor: SimSensor::new(plant.clone()),
-            plant,
+            motor: SharedMotor(plant.clone()),
+            sensor: SimSensor::new(plant),
             rng: cfg.seed | 1,
             cfg,
             shared,
@@ -276,11 +285,11 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 .min(heartbeats.at)
                 .saturating_duration_since(now)
                 .min(POLL);
-            let mut next = self.bus.recv(wait);
+            let mut next = B::recv_many(&mut self.buses, wait);
             // Handle everything queued before reporting state, so a heartbeat never lags a command already received.
             while let Ok(Some(frame)) = next {
                 self.handle(&frame);
-                next = self.bus.recv(Duration::ZERO);
+                next = B::recv_many(&mut self.buses, Duration::ZERO);
             }
             let now = Instant::now();
             if now >= estimates.at {
@@ -298,15 +307,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
 
     fn apply_injected_errors(&mut self) {
         let mut any = false;
-        for (i, (axis, injected)) in self
-            .axes
-            .iter_mut()
-            .zip(&self.shared.injected_error)
-            .enumerate()
-        {
-            if (self.own >> i) & 1 == 0 {
-                continue;
-            }
+        for (axis, injected) in self.axes.iter_mut().zip(&self.shared.injected_error) {
             let bits = injected.swap(0, Relaxed);
             axis.error |= bits;
             any |= bits != 0;
@@ -318,38 +319,23 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
 
     /// A faulted axis drops out of closed loop and stops driving torque.
     fn idle_faulted_axes(&mut self) {
-        for (i, axis) in self.axes.iter_mut().enumerate() {
-            if (self.own >> i) & 1 == 1 && axis.error != 0 {
-                axis.state = AxisState::Idle;
-                axis.torque_nm = 0.0;
-            }
+        for axis in self.axes.iter_mut().filter(|a| a.error != 0) {
+            axis.state = AxisState::Idle;
+            axis.torque_nm = 0.0;
         }
         self.drive();
     }
 
     fn drive(&mut self) {
-        if let Ok(mut plant) = self.plant.lock() {
-            for (i, axis) in self
-                .axes
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| (self.own >> i) & 1 == 1)
-            {
-                plant.set_torque(i, axis.torque_nm);
-            }
-        }
+        let torques = std::array::from_fn(|i| self.axes[i].torque_nm);
+        let _ = self.motor.write(&torques);
     }
 
     fn handle(&mut self, frame: &Frame) {
         let Some((node, msg)) = decode_host(frame) else {
             return;
         };
-        let Some(i) = self
-            .axes
-            .iter()
-            .position(|a| a.node == node)
-            .filter(|i| (self.own >> i) & 1 == 1)
-        else {
+        let Some(i) = self.axes.iter().position(|a| a.node == node) else {
             return;
         };
         let axis = &mut self.axes[i];
@@ -396,29 +382,30 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let Ok(sample) = self.sensor.read() else {
             return;
         };
-        let sending = !self.shared.mute_estimates.load(Relaxed) & self.own;
-        for i in (0..N).filter(|i| (sending >> i) & 1 == 1) {
+        let muted = self.shared.mute_estimates.load(Relaxed);
+        for i in (0..N).filter(|i| (muted >> i) & 1 == 0) {
             if !self.lost() {
                 let frame = encode_estimates(
                     self.axes[i].node,
                     (sample.values[i] / TAU) as f32,
                     (sample.velocities[i] / TAU) as f32,
                 );
-                let _ = self.bus.send(&frame);
+                let _ = self.buses[usize::from(self.bus_of[i])].send(&frame);
                 self.shared.estimates.fetch_add(1, Relaxed);
+                self.shared.reported[0].fetch_or(1 << i, Relaxed);
             }
         }
     }
 
     fn emit_heartbeats(&mut self) {
-        let sending = !self.shared.mute_heartbeats.load(Relaxed) & self.own;
-        for i in (0..N).filter(|i| (sending >> i) & 1 == 1) {
+        let muted = self.shared.mute_heartbeats.load(Relaxed);
+        for i in (0..N).filter(|i| (muted >> i) & 1 == 0) {
             if !self.lost() {
                 let axis = &self.axes[i];
-                let _ = self
-                    .bus
+                let _ = self.buses[usize::from(self.bus_of[i])]
                     .send(&encode_heartbeat(axis.node, axis.error, axis.state));
                 self.shared.heartbeats.fetch_add(1, Relaxed);
+                self.shared.reported[1].fetch_or(1 << i, Relaxed);
             }
         }
     }

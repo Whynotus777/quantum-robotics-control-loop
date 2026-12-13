@@ -52,6 +52,8 @@ pub struct CanSensor<B, C, const N: usize> {
     feedback_timeout: Option<Duration>,
     last_feedback: [Instant; N],
     last_read: Instant,
+    /// When silence clocks were last restarted after a loop stall (see `read`).
+    last_grace: Option<Instant>,
     policy: FaultPolicy<N>,
     faults: JointFaults,
 }
@@ -84,6 +86,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             feedback_timeout: None,
             last_feedback: [Instant::now(); N],
             last_read: Instant::now(),
+            last_grace: None,
             policy: FaultPolicy::AllAxes,
             faults: JointFaults::default(),
         }
@@ -133,16 +136,24 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
     fn read(&mut self) -> Result<Sample<N>, IoError> {
         let started = Instant::now();
         let deadline = started + self.timeout;
-        // Silence only counts while the host is listening: after a stall of the loop itself (the frames the bus
-        // held meanwhile are not yet drained) the silence clocks start over, and the overrun policy owns the stall.
+        // Silence only counts while the host is listening: after a stall of the loop itself longer than the detection
+        // window (the drives' frames since then are not yet drained, or never came because the whole host stood still)
+        // the silence clocks start over, and the overrun policy owns the stall. The restart is granted once per two
+        // windows, so a loop that keeps stalling cannot hide a dead drive: it adds at most one window to detecting one.
         let limit = self
             .health_timeout
             .into_iter()
             .chain(self.feedback_timeout)
             .min();
-        if limit.is_some_and(|l| started.saturating_duration_since(self.last_read) > l) {
+        if limit.is_some_and(|l| {
+            started.saturating_duration_since(self.last_read) > l
+                && self
+                    .last_grace
+                    .is_none_or(|g| started.saturating_duration_since(g) > 2 * l)
+        }) {
             self.last_health = [started; N];
             self.last_feedback = [started; N];
+            self.last_grace = Some(started);
         }
         self.last_read = started;
         for _ in 0..FRAMES_PER_JOINT * N {

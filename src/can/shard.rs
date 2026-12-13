@@ -21,13 +21,6 @@ impl<const N: usize> Assignment<N> {
     pub fn buses(&self) -> usize {
         self.loads.len()
     }
-
-    /// The axes on `bus` as a bit mask (bit i is axis i).
-    pub fn mask(&self, bus: usize) -> u64 {
-        (0..N)
-            .filter(|&i| usize::from(self.bus_of[i]) == bus)
-            .fold(0, |mask, i| mask | (1u64 << i))
-    }
 }
 
 /// No assignment of the axes to the given buses fits the budget.
@@ -117,7 +110,6 @@ mod tests {
             a.loads.iter().map(|l| l.0).collect::<Vec<_>>(),
             [3, 3, 2, 2]
         );
-        assert_eq!(a.mask(1), 0b11_1000);
         assert!(a
             .loads
             .windows(2)

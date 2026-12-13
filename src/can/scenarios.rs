@@ -124,9 +124,7 @@ impl<const N: usize> Rig<N> {
         let hub = MemHub::with_meters(meters.clone());
         let plant: Arc<Mutex<SimMotor<N>>> = shared_plant(INERTIA / (k * k), DAMPING / k);
         let ends = |hub: &MemHub| (0..used).map(|b| hub.endpoint_on(b)).collect::<Vec<_>>();
-        let drives = (0..used)
-            .map(|b| (hub.endpoint_on(b), assignment.mask(b)))
-            .collect();
+        let drives = ends(&hub);
         let mut hosts = ends(&hub);
         let period = Duration::from_secs_f64(1.0 / (cfg.loop_hz * k));
         let faults = JointFaults::default();
@@ -144,10 +142,16 @@ impl<const N: usize> Rig<N> {
                     .expect("arm");
             }
         }
-        let node = SimOdrive::spawn_sharded(drives, codec.nodes(), plant, node.compressed(k));
+        let node = SimOdrive::spawn_sharded(
+            drives,
+            assignment.bus_of,
+            codec.nodes(),
+            plant,
+            node.compressed(k),
+        );
         // Like a real bring-up, start judging the drives only once they are all talking.
         let deadline = Instant::now() + Duration::from_secs(1);
-        while node.stats().estimates_sent < N as u64 && Instant::now() < deadline {
+        while !node.all_reported() && Instant::now() < deadline {
             thread::sleep(Duration::from_micros(100));
         }
         Ok(Self {

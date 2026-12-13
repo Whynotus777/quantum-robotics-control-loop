@@ -1,12 +1,12 @@
 //! Multi-axis behaviour on one bus or several (budget refusal, automatic bus assignment, cross-bus e-stop, measured against computed load, fault containment per policy, e-stop coordination), so scaling from one joint to a whole arm, drone or base is checked by tests instead of assumed.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quantum_control_core::can::bus_load::BusBudget;
 use quantum_control_core::can::detection::Detection;
 use quantum_control_core::can::driver::{CanMotor, CanSensor, FaultPolicy, JointFaults};
 use quantum_control_core::can::fleet::{isolation, quantile, run, Fault};
-use quantum_control_core::can::mem::MemHub;
+use quantum_control_core::can::mem::{MemBus, MemHub};
 use quantum_control_core::can::odrive::{
     decode_host, encode_estimates, encode_heartbeat, AxisState, HostMsg, ESTOP_REQUESTED,
 };
@@ -409,4 +409,51 @@ fn a_backlog_on_one_bus_does_not_hide_the_feedback_of_another() {
     sensor
         .read()
         .expect("frames are taken in the order they were sent");
+}
+
+/// A sensor whose drive reported once and then went silent for good, with a 20 ms feedback window.
+fn dead_drive_sensor() -> CanSensor<MemBus, ODrive<1>, 1> {
+    let hub = MemHub::new();
+    let mut sensor = CanSensor::<_, _, 1>::new(
+        hub.endpoint(),
+        ODrive::new([1]).unwrap(),
+        Duration::from_millis(1),
+    )
+    .with_feedback_timeout(Duration::from_millis(20));
+    hub.endpoint().send(&encode_estimates(1, 0.0, 0.0)).unwrap();
+    sensor.read().expect("reported");
+    sensor
+}
+
+#[test]
+fn a_dead_drive_still_trips_one_window_after_a_forgiven_stall() {
+    let mut sensor = dead_drive_sensor();
+    std::thread::sleep(Duration::from_millis(60));
+    sensor.read().expect("the stall is forgiven once");
+    let resumed = Instant::now();
+    while sensor.read().is_ok() {
+        assert!(
+            resumed.elapsed() < Duration::from_millis(200),
+            "never tripped"
+        );
+    }
+    let after = resumed.elapsed();
+    assert!(
+        after >= Duration::from_millis(15),
+        "tripped early: {after:?}"
+    );
+}
+
+#[test]
+fn a_loop_that_keeps_stalling_cannot_hide_a_dead_drive() {
+    let mut sensor = dead_drive_sensor();
+    // Every gap is over the window, so each read asks for a restart of the silence clocks; only the first is granted.
+    let tripped = (0..4).any(|_| {
+        std::thread::sleep(Duration::from_millis(25));
+        sensor.read().is_err()
+    });
+    assert!(
+        tripped,
+        "four stalled reads (100 ms) of a 20 ms window never tripped"
+    );
 }

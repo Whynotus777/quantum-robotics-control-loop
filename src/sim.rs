@@ -62,12 +62,6 @@ impl<const N: usize> SimMotor<N> {
         }
     }
 
-    /// Sets one joint's torque, leaving the others as they are.
-    pub fn set_torque(&mut self, joint: usize, torque_nm: f64) {
-        self.integrate(Instant::now());
-        self.last_command[joint] = torque_nm;
-    }
-
     pub fn position(&self) -> [f64; N] {
         self.position
     }
