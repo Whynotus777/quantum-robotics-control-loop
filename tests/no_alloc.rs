@@ -173,6 +173,15 @@ fn a_tick_with_telemetry_attached_allocates_nothing() {
     assert_silent(&sensor, 1500, "telemetry hand-off");
 }
 
+/// FAST periods with long tolerances: these tests measure allocations, not detection speed, so a descheduled drive thread must not end the run.
+fn patient() -> Detection {
+    Detection {
+        estimate_tolerance: 3.5,
+        heartbeat_tolerance: 3.5,
+        ..Detection::FAST
+    }
+}
+
 /// Twelve axes on one bus under per-group isolation with fast detection, and an estimate feed that dies mid-run, so the
 /// ticks that detect, contain and e-stop the faulted group are inside what is measured.
 #[test]
@@ -181,7 +190,7 @@ fn a_twelve_axis_tick_through_fault_detection_and_isolation_allocates_nothing() 
         loop_hz: 160.0,
         detection: Detection {
             heartbeat_period: Duration::from_millis(10),
-            ..Detection::FAST
+            ..patient()
         },
         policy: FaultPolicy::AxisGroups([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]),
         ..Default::default()
@@ -233,7 +242,7 @@ fn a_twelve_axis_tick_through_fault_detection_and_isolation_allocates_nothing() 
 fn a_twenty_four_axis_tick_over_four_buses_allocates_nothing() {
     let rig = Rig::<24>::build(RigConfig {
         buses: 4,
-        detection: Detection::FAST,
+        detection: patient(),
         policy: FaultPolicy::AxisGroups(std::array::from_fn(|i| (i / 6) as u8)),
         ..Default::default()
     })
