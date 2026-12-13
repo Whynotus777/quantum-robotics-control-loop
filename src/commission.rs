@@ -573,20 +573,22 @@ impl<S: Site> Jog<'_, S> {
         };
         // A CiA 402 drive holds torque until it is enabled, and a loaded host can take longer than the arming settle to get it there: wait, holding zero, rather than jog a drive that cannot move.
         let mut next = clock.now();
-        let mut ready_for = 0;
+        let (mut ready_for, mut why) = (0, String::new());
         for _ in 0..(READY_WITHIN_S * o.hz) as usize {
-            ready_for = if codec.ready(0) { ready_for + 1 } else { 0 };
+            let state = codec.readiness(0);
+            ready_for = if state.is_ok() { ready_for + 1 } else { 0 };
             if ready_for as f64 >= 0.1 * o.hz {
                 break;
             }
             next += Duration::from_secs_f64(1.0 / o.hz);
             clock.sleep_until(next, Duration::ZERO);
             motor.write(&[0.0]).map_err(io)?;
-            let _ = guard.read();
+            let read = guard.read().err().map_or("feedback", |e| e.kind);
+            why = format!("{}; last read: {read}", state.err().unwrap_or_default());
         }
         if ready_for == 0 {
             return Err(format!(
-                "the drive was not ready to act on commands within {READY_WITHIN_S} s"
+                "the drive was not ready to act on commands within {READY_WITHIN_S} s ({why})"
             ));
         }
         let out = first_motion_timed(

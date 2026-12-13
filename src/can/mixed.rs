@@ -77,10 +77,10 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
         }
     }
 
-    fn ready(&self, joint: usize) -> bool {
+    fn readiness(&self, joint: usize) -> Result<(), String> {
         match joint.checked_sub(self.split) {
-            None => self.first.ready(joint),
-            Some(j) => self.second.ready(j),
+            None => self.first.readiness(joint),
+            Some(j) => self.second.readiness(j),
         }
     }
 

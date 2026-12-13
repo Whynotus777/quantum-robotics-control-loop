@@ -245,9 +245,9 @@ pub trait JointCodec {
         None
     }
 
-    /// Whether the drive will act on a command now; a CiA 402 drive walks its power states first and holds torque until it is enabled, so true by default.
-    fn ready(&self, _joint: usize) -> bool {
-        true
+    /// Whether the drive will act on a command now, or what it reports instead; a CiA 402 drive walks its power states first and holds torque until it is enabled, so ready by default.
+    fn readiness(&self, _joint: usize) -> Result<(), String> {
+        Ok(())
     }
 
     /// A frame that keeps a drive's own command watchdog fed while the host only waits (commissioning's settle time after arming); none by default.

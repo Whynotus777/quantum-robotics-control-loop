@@ -263,8 +263,13 @@ impl<const N: usize> JointCodec for Cia402<N> {
         Some(self.encode_command(joint, &JointCommand::torque(0.0)))
     }
 
-    fn ready(&self, joint: usize) -> bool {
-        self.statusword(joint) & STATE_MASK_HIGH == SW_ENABLED
+    fn readiness(&self, joint: usize) -> Result<(), String> {
+        let sw = self.statusword(joint);
+        if sw & STATE_MASK_HIGH == SW_ENABLED {
+            Ok(())
+        } else {
+            Err(format!("statusword {sw:#06x}, not Operation enabled"))
+        }
     }
 
     fn encode_command(&self, joint: usize, c: &JointCommand) -> Frame {
