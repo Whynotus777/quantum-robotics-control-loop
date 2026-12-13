@@ -159,6 +159,7 @@ mod tests {
             command: Stream {
                 len: 8,
                 hz: 10_000.0,
+                extended: false,
             },
             background: vec![],
         };

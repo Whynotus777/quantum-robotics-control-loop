@@ -262,6 +262,7 @@ fn odrive_frames(node: u32, error: u32) -> [Frame; 2] {
         id: (node << 5) | 0x01,
         len: 8,
         data: [0; 8],
+        extended: false,
     };
     heartbeat.data[..4].copy_from_slice(&error.to_le_bytes());
     heartbeat.data[4] = 8; // CLOSED_LOOP_CONTROL
@@ -271,6 +272,7 @@ fn odrive_frames(node: u32, error: u32) -> [Frame; 2] {
             id: (node << 5) | 0x09,
             len: 8,
             data: [0; 8],
+            extended: false,
         },
     ]
 }

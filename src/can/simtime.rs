@@ -255,7 +255,7 @@ impl World {
         let eligible = |q: &Queued| !self.host_fifo || !q.from_host || Some(q.seq) == oldest_host;
         let Some(winner) = (0..b.pending.len())
             .filter(|&i| eligible(&b.pending[i]))
-            .min_by_key(|&i| (b.pending[i].frame.id, b.pending[i].seq))
+            .min_by_key(|&i| (b.pending[i].frame.arbitration_key(), b.pending[i].seq))
         else {
             return;
         };
@@ -264,7 +264,11 @@ impl World {
         b.frames += 1;
         b.bits += bits;
         let time = if self.worst_case_frames {
-            self.budget.worst_case_time(sent.frame.len)
+            Duration::from_secs_f64(
+                self.budget
+                    .equivalent_bits_for(sent.frame.len, sent.frame.extended)
+                    / f64::from(self.budget.bitrate_bps),
+            )
         } else {
             self.budget.wire_time(&sent.frame)
         };

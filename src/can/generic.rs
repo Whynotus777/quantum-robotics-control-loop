@@ -78,6 +78,7 @@ impl JointCodec for GenericV1 {
             id: id(KIND_COMMAND, joint),
             len: 8,
             data: payload(c.position_rad, c.velocity_rad_s, c.torque_nm, mode),
+            extended: false,
         }
     }
 
@@ -86,6 +87,7 @@ impl JointCodec for GenericV1 {
             id: id(KIND_ESTOP, joint),
             len: 0,
             data: [0; 8],
+            extended: false,
         }
     }
 
@@ -132,6 +134,7 @@ impl GenericV1 {
             id: id(KIND_FEEDBACK, joint),
             len: 8,
             data: payload(fb.position_rad, fb.velocity_rad_s, fb.torque_nm, 0),
+            extended: false,
         }
     }
 
@@ -141,6 +144,7 @@ impl GenericV1 {
             id: id(KIND_FEEDBACK, joint),
             len: 8,
             data: payload(0.0, 0.0, 0.0, STATUS_FAULT),
+            extended: false,
         }
     }
 
@@ -219,7 +223,8 @@ mod tests {
             Frame {
                 id: 0x185,
                 len: 0,
-                data: [0; 8]
+                data: [0; 8],
+                extended: false
             }
         );
         assert_eq!(

@@ -25,6 +25,12 @@ pub const fn worst_case_bits(len: u8) -> u32 {
     47 + bits + (34 + bits - 1) / 4
 }
 
+/// Worst-case bits on the wire for a classic frame with a 29-bit id and `len` data bytes: 20 more header bits than the standard frame, stuffed over the longer region (SOF to CRC, 54 + 8 len bits).
+pub const fn worst_case_bits_extended(len: u8) -> u32 {
+    let bits = 8 * len as u32;
+    67 + bits + (54 + bits - 1) / 4
+}
+
 /// Worst-case bits of a CAN FD frame with bit-rate switch and 11-bit id, as (bits at the nominal bitrate, bits at the data bitrate); `len` is at most 8.
 pub const fn fd_worst_case_bits(len: u8) -> (u32, u32) {
     let payload = 8 * len as u32;
@@ -33,12 +39,20 @@ pub const fn fd_worst_case_bits(len: u8) -> (u32, u32) {
 
 /// Exact bits on the wire for `frame`: its real bit pattern with the CAN CRC-15 and the stuff bits it actually needs.
 pub fn exact_bits(frame: &Frame) -> u32 {
-    let mut bits = [false; 98];
+    let mut bits = [false; 128];
     let mut n = 0;
     let len = frame.len.min(8);
     push(&mut bits, &mut n, 0, 1); // SOF
-    push(&mut bits, &mut n, frame.id & 0x7FF, 11);
-    push(&mut bits, &mut n, 0, 3); // RTR, IDE, r0
+    if frame.extended {
+        // 29-bit id: base id, SRR, IDE, id extension, RTR, r1, r0 (20 bits more than the standard header).
+        push(&mut bits, &mut n, frame.id >> 18, 11);
+        push(&mut bits, &mut n, 0b11, 2); // SRR, IDE
+        push(&mut bits, &mut n, frame.id & 0x3FFFF, 18);
+        push(&mut bits, &mut n, 0, 3); // RTR, r1, r0
+    } else {
+        push(&mut bits, &mut n, frame.id & 0x7FF, 11);
+        push(&mut bits, &mut n, 0, 3); // RTR, IDE, r0
+    }
     push(&mut bits, &mut n, u32::from(len), 4);
     for byte in &frame.data[..len as usize] {
         push(&mut bits, &mut n, u32::from(*byte), 8);
@@ -63,7 +77,7 @@ pub fn exact_bits(frame: &Frame) -> u32 {
 }
 
 /// Appends the low `width` bits of `value`, most significant first.
-fn push(bits: &mut [bool; 98], n: &mut usize, value: u32, width: u32) {
+fn push(bits: &mut [bool; 128], n: &mut usize, value: u32, width: u32) {
     for shift in (0..width).rev() {
         bits[*n] = (value >> shift) & 1 == 1;
         *n += 1;
@@ -97,12 +111,14 @@ impl BusMeter {
 pub struct Stream {
     pub len: u8,
     pub hz: f64,
+    /// 29-bit identifier frames, which are longer on the wire.
+    pub extended: bool,
 }
 
 impl Stream {
     /// Worst-case bits per second, as nominal-bitrate bit times (see `BusBudget::equivalent_bits`).
     fn worst_bps(&self, budget: &BusBudget) -> f64 {
-        self.hz * budget.equivalent_bits(self.len)
+        self.hz * budget.equivalent_bits_for(self.len, self.extended)
     }
 }
 
@@ -149,6 +165,17 @@ impl BusBudget {
         }
     }
 
+    /// [`Self::equivalent_bits`] for a frame that may be extended: classic extended frames add their extra header and stuffing, CAN FD extended frames the 20 extra header bits (stuffing bound unchanged, so slightly optimistic).
+    pub fn equivalent_bits_for(&self, len: u8, extended: bool) -> f64 {
+        if !extended {
+            self.equivalent_bits(len)
+        } else if matches!(self.framing, Framing::Classic) {
+            f64::from(worst_case_bits_extended(len))
+        } else {
+            self.equivalent_bits(len) + 20.0
+        }
+    }
+
     /// Worst-case time of a frame with `len` data bytes, in bit times at the nominal bitrate.
     pub fn equivalent_bits(&self, len: u8) -> f64 {
         match self.framing {
@@ -165,7 +192,7 @@ impl BusBudget {
     pub fn wire_bits(&self, frame: &Frame) -> u64 {
         match self.framing {
             Framing::Classic => u64::from(exact_bits(frame)),
-            Framing::Fd { .. } => self.equivalent_bits(frame.len.min(8)).ceil() as u64,
+            Framing::Fd { .. } => self.equivalent_bits_for(frame.len, frame.extended).ceil() as u64,
         }
     }
 
@@ -175,7 +202,9 @@ impl BusBudget {
             Framing::Classic => Duration::from_nanos(
                 u64::from(exact_bits(frame)) * 1_000_000_000 / u64::from(self.bitrate_bps),
             ),
-            Framing::Fd { .. } => self.worst_case_time(frame.len),
+            Framing::Fd { .. } => Duration::from_secs_f64(
+                self.equivalent_bits_for(frame.len, frame.extended) / f64::from(self.bitrate_bps),
+            ),
         }
     }
 
@@ -374,8 +403,20 @@ mod tests {
             command: Stream {
                 len: 4,
                 hz: loop_hz,
+                extended: false,
             },
-            background: vec![Stream { len: 8, hz: 100.0 }, Stream { len: 8, hz: 10.0 }],
+            background: vec![
+                Stream {
+                    len: 8,
+                    hz: 100.0,
+                    extended: false,
+                },
+                Stream {
+                    len: 8,
+                    hz: 10.0,
+                    extended: false,
+                },
+            ],
         }
     }
 
@@ -417,11 +458,71 @@ mod tests {
     #[test]
     fn the_limit_is_inclusive() {
         let t = AxisTraffic {
-            command: Stream { len: 0, hz: 1000.0 },
+            command: Stream {
+                len: 0,
+                hz: 1000.0,
+                extended: false,
+            },
             background: vec![],
         };
         // 55 bits at 1000 Hz is exactly 55 kbit/s: 11 % of 500 kbit/s.
         assert!(BusBudget::new(500_000, 0.11).check(1, &t).is_ok());
         assert!(BusBudget::new(500_000, 0.10).check(1, &t).is_err());
+    }
+
+    #[test]
+    fn extended_frames_are_longer_than_standard_ones_by_their_extra_header_and_stuffing() {
+        let data = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let std = Frame {
+            id: 0x123,
+            len: 8,
+            data,
+            extended: false,
+        };
+        let ext = Frame {
+            id: 0x123,
+            len: 8,
+            data,
+            extended: true,
+        };
+        let (a, b) = (exact_bits(&std), exact_bits(&ext));
+        println!("exact bits: standard {a}, extended {b}, delta {}", b - a);
+        assert!(b > a && (20..=20 + 10).contains(&(b - a)), "{a} {b}");
+        for len in 0..=8u8 {
+            assert!(worst_case_bits_extended(len) > worst_case_bits(len));
+            assert!(exact_bits(&Frame { len, ..ext }) <= worst_case_bits_extended(len));
+        }
+        let classic = BusBudget::new(1_000_000, 0.7);
+        assert_eq!(
+            classic.equivalent_bits_for(8, false),
+            f64::from(worst_case_bits(8))
+        );
+        assert_eq!(
+            classic.equivalent_bits_for(8, true),
+            f64::from(worst_case_bits_extended(8))
+        );
+        assert_eq!(classic.wire_bits(&ext), u64::from(b));
+        let fd = BusBudget::fd(1_000_000, 5_000_000, 0.7);
+        assert_eq!(fd.wire_bits(&ext), fd.wire_bits(&std) + 20);
+    }
+
+    #[test]
+    fn a_standard_frame_outranks_an_extended_one_with_the_same_leading_id_bits() {
+        let std = |id| Frame {
+            id,
+            len: 0,
+            data: [0; 8],
+            extended: false,
+        };
+        let ext = |id| Frame {
+            id,
+            len: 0,
+            data: [0; 8],
+            extended: true,
+        };
+        assert!(std(0x123).arbitration_key() < ext(0x123 << 18).arbitration_key());
+        assert!(ext((0x122 << 18) | 0x3FFFF).arbitration_key() < std(0x123).arbitration_key());
+        assert!(std(0x122).arbitration_key() < std(0x123).arbitration_key());
+        assert!(ext(0x123 << 18).arbitration_key() < ext((0x123 << 18) | 1).arbitration_key());
     }
 }

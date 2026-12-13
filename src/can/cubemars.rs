@@ -103,6 +103,7 @@ impl<const N: usize> Ak<N> {
             id: u32::from(self.ids[joint]),
             len: 8,
             data,
+            extended: false,
         }
     }
 
@@ -116,6 +117,7 @@ impl<const N: usize> Ak<N> {
         let stream = Stream {
             len: 8,
             hz: loop_hz,
+            extended: false,
         };
         AxisTraffic {
             command: stream,
@@ -163,6 +165,7 @@ impl<const N: usize> JointCodec for Ak<N> {
             id: u32::from(self.ids[joint]),
             len: 8,
             data,
+            extended: false,
         }
     }
 
@@ -174,7 +177,7 @@ impl<const N: usize> JointCodec for Ak<N> {
     fn decode(&self, f: &Frame) -> Option<Rx> {
         let d = &f.data;
         let joint = self.ids.iter().position(|&i| u32::from(i) == f.id)?;
-        if f.len != 8 || d[0] != self.ids[joint] {
+        if f.extended || f.len != 8 || d[0] != self.ids[joint] {
             return None;
         }
         if d[7] != 0 {
@@ -261,6 +264,7 @@ impl<const N: usize> DriveSide for Ak<N> {
                 SIM_TEMPERATURE,
                 0,
             ],
+            extended: false,
         }
     }
 }
@@ -349,6 +353,7 @@ mod tests {
             id: 1,
             len: 8,
             data: [1, 0x80, 0x00, 0x80, 0x08, 0x00, 65, 0],
+            extended: false,
         };
         let fb = feedback(0, &f);
         assert!((fb.position_rad - 12.5 / 65535.0).abs() < 1e-12); // 0x8000 * 25 / 65535 - 12.5
@@ -375,6 +380,7 @@ mod tests {
             id: 2,
             len: 8,
             data: [2, 0x80, 0, 0x80, 0x08, 0, 65, 0],
+            extended: false,
         };
         assert!(matches!(ak.decode(&ok), Some(Rx::Feedback(1, _))));
         assert_eq!(

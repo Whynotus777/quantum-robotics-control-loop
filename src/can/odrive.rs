@@ -69,6 +69,7 @@ fn frame(id: u32, data: &[u8]) -> Frame {
         id,
         len: data.len() as u8,
         data: [0; 8],
+        extended: false,
     };
     f.data[..data.len()].copy_from_slice(data);
     f
@@ -117,11 +118,13 @@ impl<const N: usize> ODrive<N> {
         let stream = |len: u8, period: Duration| Stream {
             len,
             hz: period.as_secs_f64().recip(),
+            extended: false,
         };
         AxisTraffic {
             command: Stream {
                 len: self.encode_command(0, &JointCommand::torque(0.0)).len,
                 hz: loop_hz,
+                extended: false,
             },
             background: vec![
                 stream(encode_estimates(0, 0.0, 0.0).len, detection.estimate_period),

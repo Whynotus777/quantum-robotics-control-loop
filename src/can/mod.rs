@@ -2,8 +2,9 @@
 //!
 //! Layers: [`FrameBus`] moves classic 8-byte frames, a [`JointCodec`] maps joints to frames
 //! ([`generic::GenericV1`] is the vendor-neutral layout), and [`CanSensor`] / [`CanMotor`] implement the
-//! loop's traits on top. A vendor codec (CubeMars AK, MyActuator RMD-X, ODrive, ...); [`Mixed`] combines vendors on one rig is one more module implementing [`JointCodec`].
+//! loop's traits on top. A vendor codec (CubeMars AK, MyActuator RMD-X, ODrive, ...) is one more module implementing [`JointCodec`].
 
+pub mod ak_servo;
 pub mod bus_load;
 pub mod cubemars;
 pub mod detection;
@@ -40,12 +41,25 @@ pub const MAX_JOINTS: usize = 64;
 /// Longest sleep between polls of several buses by the default `recv_many_stamped`.
 const POLL_SLICE: Duration = Duration::from_micros(50);
 
-/// A classic CAN frame (11-bit id, up to 8 data bytes); `Copy` so sending never allocates.
+/// A CAN data frame with an 11-bit or, if `extended`, 29-bit id and up to 8 data bytes; `Copy` so sending never allocates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Frame {
     pub id: u32,
     pub len: u8,
     pub data: [u8; 8],
+    /// 29-bit extended identifier format (the AK servo protocol uses it).
+    pub extended: bool,
+}
+
+impl Frame {
+    /// Arbitration rank: the identifier as it appears on the wire, so a standard frame beats an extended one with the same leading 11 bits (its IDE bit is dominant).
+    pub fn arbitration_key(&self) -> u64 {
+        if self.extended {
+            (u64::from(self.id >> 18) << 21) | (1 << 20) | (1 << 19) | u64::from(self.id & 0x3FFFF)
+        } else {
+            u64::from(self.id & 0x7FF) << 21
+        }
+    }
 }
 
 /// A frame with the instant it reached the host (when the bus delivered it, not when it was read) and which of the buses of a
@@ -74,6 +88,9 @@ pub trait FrameBus {
     fn now(&self) -> Instant {
         Instant::now()
     }
+
+    /// Called by [`CanSensor`] on its buses: a bus that can tell frames this process sent from frames a drive sent stops delivering the former.
+    fn ignore_own_frames(&mut self) {}
 
     /// Next frame from any of `buses` with its arrival time and bus (the first bus with one waiting), within `timeout`. The
     /// default polls every bus in turn with short sleeps; implementations that can wait on all of them at once should override it.

@@ -86,7 +86,7 @@ impl Detection {
             .into_iter()
             .zip(responses.background.iter().zip(&traffic.background))
         {
-            let own = budget.equivalent_bits(s.len) / f64::from(budget.bitrate_bps);
+            let own = budget.equivalent_bits_for(s.len, s.extended) / f64::from(budget.bitrate_bps);
             let late = Duration::from_secs_f64((response.as_secs_f64() - own).max(0.0));
             let tolerated = period.mul_f64(tolerance - 1.0);
             if late > tolerated {
@@ -138,10 +138,15 @@ impl BusBudget {
         let bit = f64::from(self.bitrate_bps).recip();
         let drives: Vec<(f64, f64)> = (0..axes)
             .flat_map(|_| &traffic.background)
-            .map(|s| (self.equivalent_bits(s.len) * bit, s.hz.recip()))
+            .map(|s| {
+                (
+                    self.equivalent_bits_for(s.len, s.extended) * bit,
+                    s.hz.recip(),
+                )
+            })
             .collect();
         let (c, t) = (
-            self.equivalent_bits(traffic.command.len) * bit,
+            self.equivalent_bits_for(traffic.command.len, traffic.command.extended) * bit,
             traffic.command.hz.recip(),
         );
         let n = axes as f64;
@@ -203,7 +208,12 @@ impl BusBudget {
         let bit = f64::from(self.bitrate_bps).recip();
         let set: Vec<(f64, f64)> = (0..axes)
             .flat_map(|_| &streams)
-            .map(|s| (self.equivalent_bits(s.len) * bit, s.hz.recip()))
+            .map(|s| {
+                (
+                    self.equivalent_bits_for(s.len, s.extended) * bit,
+                    s.hz.recip(),
+                )
+            })
             .collect();
         let mut worst = vec![0.0f64; streams.len()];
         for i in 0..set.len() {
@@ -279,8 +289,20 @@ mod tests {
             command: Stream {
                 len: 8,
                 hz: command_hz,
+                extended: false,
             },
-            background: vec![Stream { len: 8, hz: 200.0 }, Stream { len: 1, hz: 166.0 }],
+            background: vec![
+                Stream {
+                    len: 8,
+                    hz: 200.0,
+                    extended: false,
+                },
+                Stream {
+                    len: 1,
+                    hz: 166.0,
+                    extended: false,
+                },
+            ],
         }
     }
 
@@ -288,7 +310,11 @@ mod tests {
     fn a_lone_stream_waits_for_nothing_but_a_frame_in_flight() {
         let budget = BusBudget::new(1_000_000, 0.7);
         let one = AxisTraffic {
-            command: Stream { len: 8, hz: 100.0 },
+            command: Stream {
+                len: 8,
+                hz: 100.0,
+                extended: false,
+            },
             background: vec![],
         };
         let r = budget.responses(1, &one).unwrap();
@@ -330,7 +356,12 @@ mod tests {
         let streams: Vec<_> = t.background.iter().chain([&t.command]).collect();
         let set: Vec<(f64, f64)> = (0..5)
             .flat_map(|_| &streams)
-            .map(|s| (budget.equivalent_bits(s.len) * bit, s.hz.recip()))
+            .map(|s| {
+                (
+                    budget.equivalent_bits_for(s.len, s.extended) * bit,
+                    s.hz.recip(),
+                )
+            })
             .collect();
         let (mut free, mut worst) = (0.0f64, vec![0.0f64; streams.len()]);
         let mut next = vec![0.0f64; set.len()];

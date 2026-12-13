@@ -156,6 +156,7 @@ fn a_frame_carries_the_kernels_arrival_stamp_not_the_read_time() {
         id: 0x7F1,
         len: 0,
         data: [0; 8],
+        extended: false,
     };
     tx.send(&frame).unwrap();
     thread::sleep(Duration::from_millis(40));
@@ -170,4 +171,58 @@ fn a_frame_carries_the_kernels_arrival_stamp_not_the_read_time() {
         age >= Duration::from_millis(30) && age < Duration::from_millis(200),
         "arrival {age:?} before the read, expected about 40 ms"
     );
+}
+
+/// An AK command whose position high byte equals the driver id is byte-compatible with a reply, so a sensor socket that hears the host's own commands would take it for feedback.
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn the_sensor_socket_does_not_take_the_hosts_own_ak_command_for_feedback() {
+    use quantum_control_core::can::cubemars::{Gains, Range};
+    use quantum_control_core::can::{Ak, ControlMode, JointCodec, JointCommand, Rx};
+
+    let codec = Ak::<1>::new([1], Range::AK70_10, Gains::default()).unwrap();
+    let filters = [RxFilter { id: 1, mask: 0x7FF }];
+    let mut sensor = CanSensor::<_, _, 1>::new(bus(&filters), codec, Duration::from_millis(20));
+    let mut host = bus(&[]);
+    let mut drive = bus(&[RxFilter { id: 1, mask: 0x7FF }]);
+
+    // Position -12.402 rad packs to 0x0100: the command starts with 0x01, the driver id.
+    let command = codec.encode_command(
+        0,
+        &JointCommand {
+            position_rad: -12.40234375,
+            mode: ControlMode::Position,
+            ..JointCommand::torque(0.0)
+        },
+    );
+    assert_eq!(command.data[0], 1, "the colliding command");
+    assert!(
+        matches!(codec.decode(&command), Some(Rx::Feedback(0, _))),
+        "the codec alone cannot tell this command from a reply"
+    );
+
+    host.send(&command).unwrap();
+    let seen = drive
+        .recv(Duration::from_millis(100))
+        .unwrap()
+        .expect("the drive hears the command");
+    assert_eq!(seen.id, 1);
+    let read = sensor.read();
+    assert!(
+        read.is_err(),
+        "the sensor read the host's own command as feedback: {read:?}"
+    );
+
+    // A reply that the drive sends still reaches the sensor, even though it is a local frame on vcan.
+    let reply = <Ak<1> as quantum_control_core::can::DriveSide>::encode_feedback(
+        &codec,
+        0,
+        &JointFeedback {
+            position_rad: 0.5,
+            ..JointFeedback::default()
+        },
+    );
+    drive.send(&reply).unwrap();
+    let s = sensor.read().unwrap();
+    assert!((s.values[0] - 0.5).abs() < 1e-3, "{:?}", s.values);
 }

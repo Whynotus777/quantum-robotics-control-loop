@@ -54,6 +54,7 @@ fn frame(id: u32, cmd: u8, low: [u8; 2], high: [u8; 4]) -> Frame {
         id,
         len: 8,
         data: [cmd, 0, low[0], low[1], high[0], high[1], high[2], high[3]],
+        extended: false,
     }
 }
 
@@ -91,6 +92,7 @@ impl<const N: usize> Rmd<N> {
         let stream = Stream {
             len: 8,
             hz: loop_hz,
+            extended: false,
         };
         AxisTraffic {
             command: stream,
@@ -209,6 +211,7 @@ impl<const N: usize> DriveSide for Rmd<N> {
                 deg[0],
                 deg[1],
             ],
+            extended: false,
         }
     }
 }
@@ -285,6 +288,7 @@ mod tests {
             id: 0x241,
             len: 8,
             data,
+            extended: false,
         };
         // 0x241 A1 32 64 00 F4 01 2D 00: 50 C, 1 A, 500 dps, 45 degrees; the second example is -1 A, -500 dps, -45 degrees.
         let Some(Rx::Feedback(0, fb)) =
@@ -327,6 +331,7 @@ mod tests {
             id: 0x242,
             len: 8,
             data: [0xA1, 0x32, 0x64, 0, 0xF4, 1, 0x2D, 0],
+            extended: false,
         };
         assert!(matches!(rmd.decode(&ok), Some(Rx::Feedback(1, _))));
         assert_eq!(
