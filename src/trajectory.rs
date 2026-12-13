@@ -1,4 +1,4 @@
-//! A vendor-general multi-joint trajectory follower: time-parameterized waypoints become rest-to-rest quintic segments that all joints share, so every joint arrives together, are checked against each joint's position, velocity, acceleration and jerk limits before any motion, and are then followed in each joint's own control mode (position, velocity or torque) while the tracking error is logged and a breach trips the coordinated safe stop.
+//! A vendor-general multi-joint trajectory follower: time-parameterized waypoints become quintic segments shared by all joints (stopping at each waypoint, or passing through it at a blended velocity with zero acceleration), so every joint arrives together; each segment's exact position, velocity, acceleration and jerk peaks are checked against the joint's limits before any motion, and the plan is then followed in each joint's own control mode while the tracking error is logged and a breach trips the coordinated safe stop.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,12 +7,7 @@ use crate::can::ControlMode;
 use crate::events_tap::Shared;
 use crate::traits::Sample;
 
-/// Peak of a rest-to-rest quintic over its distance d and duration T: velocity 15/8 d/T, acceleration 10/sqrt(3) d/T^2, jerk 60 d/T^3.
-const VELOCITY_PEAK: f64 = 15.0 / 8.0;
-const ACCELERATION_PEAK: f64 = 5.773_502_691_896_258;
-const JERK_PEAK: f64 = 60.0;
-
-/// Where every joint must be at `t_s` seconds after the start; each waypoint is reached at rest.
+/// Where every joint must be at `t_s` seconds after the start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Waypoint<const N: usize> {
     pub t_s: f64,
@@ -46,7 +41,7 @@ pub enum PlanError {
     NotIncreasing { waypoint: usize },
     /// The joint starts outside its own position range.
     Start { joint: usize },
-    /// `quantity` of `joint` peaks at `peak` on the way to waypoint `waypoint` (its position there, for Position), past `limit`.
+    /// `quantity` of `joint` peaks at `peak` on the way to waypoint `waypoint` (the extreme position, for Position), past `limit`.
     Exceeds {
         joint: usize,
         waypoint: usize,
@@ -56,12 +51,12 @@ pub enum PlanError {
     },
 }
 
+/// One segment: for each joint the position polynomial c[0] + c[1] u + ... + c[5] u^5 in u = (t - t0) / (t1 - t0).
 #[derive(Debug, Clone, Copy)]
 struct Segment<const N: usize> {
     t0: f64,
     t1: f64,
-    from: [f64; N],
-    delta: [f64; N],
+    c: [[f64; 6]; N],
 }
 
 /// A feasible plan: sampling it never allocates.
@@ -78,12 +73,100 @@ pub struct Reference<const N: usize> {
     pub accel: [f64; N],
 }
 
+fn horner(c: &[f64], x: f64) -> f64 {
+    c.iter().rev().fold(0.0, |acc, k| acc * x + k)
+}
+
+fn derivative(c: &[f64]) -> Vec<f64> {
+    c.iter()
+        .enumerate()
+        .skip(1)
+        .map(|(k, v)| k as f64 * v)
+        .collect()
+}
+
+/// Every root of `c` in [0, 1]: between the roots of its derivative the polynomial is monotone, so each interval holds at most one, found by bisection.
+fn roots(c: &[f64]) -> Vec<f64> {
+    match c.len() {
+        0 | 1 => Vec::new(),
+        2 => Some(-c[0] / c[1])
+            .filter(|x| (0.0..=1.0).contains(x))
+            .into_iter()
+            .collect(),
+        _ => {
+            let mut points = vec![0.0];
+            points.extend(roots(&derivative(c)));
+            points.push(1.0);
+            let mut found = Vec::new();
+            for w in points.windows(2) {
+                let (mut lo, mut hi) = (w[0], w[1]);
+                let (flo, fhi) = (horner(c, lo), horner(c, hi));
+                if flo == 0.0 {
+                    found.push(lo);
+                } else if flo * fhi < 0.0 {
+                    for _ in 0..64 {
+                        let mid = 0.5 * (lo + hi);
+                        if horner(c, mid) * flo > 0.0 {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    found.push(0.5 * (lo + hi));
+                }
+            }
+            found
+        }
+    }
+}
+
+/// The smallest and largest value of `c` on [0, 1]: at the ends or where the derivative vanishes.
+fn extremes(c: &[f64]) -> (f64, f64) {
+    let mut at = vec![0.0, 1.0];
+    at.extend(roots(&derivative(c)));
+    at.iter()
+        .map(|&x| horner(c, x))
+        .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
+}
+
+/// The quintic through (p0, v0, 0 acceleration) and (p1, v1, 0 acceleration) over u in [0, 1]; the velocities are per unit of u.
+fn hermite(p0: f64, v0: f64, p1: f64, v1: f64) -> [f64; 6] {
+    let d = p1 - p0;
+    [
+        p0,
+        v0,
+        0.0,
+        10.0 * d - 6.0 * v0 - 4.0 * v1,
+        -15.0 * d + 8.0 * v0 + 7.0 * v1,
+        6.0 * d - 3.0 * v0 - 3.0 * v1,
+    ]
+}
+
 impl<const N: usize> Plan<N> {
-    /// Checks every segment's exact peaks (closed form, no sampling) against `limits` and builds the plan from `start`, where the joints rest at time 0.
+    /// A plan that comes to rest at every waypoint.
     pub fn new(
         limits: &[JointLimits; N],
         start: [f64; N],
         waypoints: &[Waypoint<N>],
+    ) -> Result<Self, PlanError> {
+        Self::build(limits, start, waypoints, false)
+    }
+
+    /// A plan that passes through each interior waypoint without stopping: a joint's velocity there is the mean slope of its two neighbouring legs (zero where it turns round), its acceleration zero, so position, velocity and acceleration are continuous; it starts and ends at rest. Nothing is slowed to fit: a blend that breaks a limit is refused like any other plan.
+    pub fn through(
+        limits: &[JointLimits; N],
+        start: [f64; N],
+        waypoints: &[Waypoint<N>],
+    ) -> Result<Self, PlanError> {
+        Self::build(limits, start, waypoints, true)
+    }
+
+    /// Checks every segment's exact peaks (the roots of its derivative polynomials, no sampling) against `limits` before building the plan from `start`, where the joints rest at time 0.
+    fn build(
+        limits: &[JointLimits; N],
+        start: [f64; N],
+        waypoints: &[Waypoint<N>],
+        through: bool,
     ) -> Result<Self, PlanError> {
         if waypoints.is_empty() {
             return Err(PlanError::Empty);
@@ -93,55 +176,79 @@ impl<const N: usize> Plan<N> {
         {
             return Err(PlanError::Start { joint });
         }
-        let mut segments = Vec::with_capacity(waypoints.len());
-        let (mut t0, mut from) = (0.0, start);
+        let mut times = vec![0.0];
+        let mut points = vec![start];
         for (i, w) in waypoints.iter().enumerate() {
-            let t = w.t_s - t0;
+            let t = w.t_s - times[i];
             if !(t > 0.0 && t.is_finite()) || w.position.iter().any(|p| !p.is_finite()) {
                 return Err(PlanError::NotIncreasing { waypoint: i });
             }
-            for j in 0..N {
+            times.push(w.t_s);
+            points.push(w.position);
+        }
+        // Velocity (rad/s) of every joint at every point; the first and last are at rest.
+        let velocity = |k: usize, j: usize| -> f64 {
+            if !through || k == 0 || k + 1 == points.len() {
+                return 0.0;
+            }
+            let (before, after) = (
+                points[k][j] - points[k - 1][j],
+                points[k + 1][j] - points[k][j],
+            );
+            if before * after > 0.0 {
+                (points[k + 1][j] - points[k - 1][j]) / (times[k + 1] - times[k - 1])
+            } else {
+                0.0
+            }
+        };
+        let mut segments = Vec::with_capacity(waypoints.len());
+        for k in 0..waypoints.len() {
+            let d = times[k + 1] - times[k];
+            let mut c = [[0.0; 6]; N];
+            for (j, cj) in c.iter_mut().enumerate() {
+                *cj = hermite(
+                    points[k][j],
+                    velocity(k, j) * d,
+                    points[k + 1][j],
+                    velocity(k + 1, j) * d,
+                );
                 let l = &limits[j];
-                let d = (w.position[j] - from[j]).abs();
-                let checks = [
-                    (Quantity::Velocity, VELOCITY_PEAK * d / t, l.velocity_rad_s),
-                    (
-                        Quantity::Acceleration,
-                        ACCELERATION_PEAK * d / (t * t),
-                        l.accel_rad_s2,
-                    ),
-                    (Quantity::Jerk, JERK_PEAK * d / (t * t * t), l.jerk_rad_s3),
-                ];
-                if !(l.min_rad..=l.max_rad).contains(&w.position[j]) {
-                    return Err(PlanError::Exceeds {
-                        joint: j,
-                        waypoint: i,
-                        quantity: Quantity::Position,
-                        peak: w.position[j],
-                        limit: if w.position[j] < l.min_rad {
-                            l.min_rad
-                        } else {
-                            l.max_rad
-                        },
-                    });
+                let p1 = derivative(cj);
+                let p2 = derivative(&p1);
+                let p3 = derivative(&p2);
+                let peak = |poly: &[f64], scale: f64| {
+                    let (lo, hi) = extremes(poly);
+                    lo.abs().max(hi.abs()) / scale
+                };
+                let (lo, hi) = extremes(cj);
+                let exceeds = |quantity, peak, limit| PlanError::Exceeds {
+                    joint: j,
+                    waypoint: k,
+                    quantity,
+                    peak,
+                    limit,
+                };
+                if lo < l.min_rad {
+                    return Err(exceeds(Quantity::Position, lo, l.min_rad));
                 }
-                if let Some(&(quantity, peak, limit)) = checks.iter().find(|c| c.1 > c.2) {
-                    return Err(PlanError::Exceeds {
-                        joint: j,
-                        waypoint: i,
-                        quantity,
-                        peak,
-                        limit,
-                    });
+                if hi > l.max_rad {
+                    return Err(exceeds(Quantity::Position, hi, l.max_rad));
+                }
+                for (quantity, got, limit) in [
+                    (Quantity::Velocity, peak(&p1, d), l.velocity_rad_s),
+                    (Quantity::Acceleration, peak(&p2, d * d), l.accel_rad_s2),
+                    (Quantity::Jerk, peak(&p3, d * d * d), l.jerk_rad_s3),
+                ] {
+                    if got > limit {
+                        return Err(exceeds(quantity, got, limit));
+                    }
                 }
             }
             segments.push(Segment {
-                t0,
-                t1: w.t_s,
-                from,
-                delta: std::array::from_fn(|j| w.position[j] - from[j]),
+                t0: times[k],
+                t1: times[k + 1],
+                c,
             });
-            (t0, from) = (w.t_s, w.position);
         }
         Ok(Self { segments })
     }
@@ -150,28 +257,26 @@ impl<const N: usize> Plan<N> {
         self.segments.last().map_or(0.0, |s| s.t1)
     }
 
-    /// The reference at `t` seconds; `cursor` remembers the segment so each call is O(1) and allocation-free.
+    /// The reference at `t` seconds (held at the end after the last waypoint); `cursor` remembers the segment so each call is O(1) and allocation-free.
     pub fn sample(&self, t: f64, cursor: &mut usize) -> Reference<N> {
         while *cursor + 1 < self.segments.len() && t >= self.segments[*cursor].t1 {
             *cursor += 1;
         }
         let s = &self.segments[*cursor];
-        if t >= s.t1 {
-            return Reference {
-                position: std::array::from_fn(|j| s.from[j] + s.delta[j]),
-                velocity: [0.0; N],
-                accel: [0.0; N],
-            };
-        }
         let d = s.t1 - s.t0;
         let u = ((t - s.t0) / d).clamp(0.0, 1.0);
-        let pos = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
-        let vel = u * u * (30.0 + u * (-60.0 + 30.0 * u)) / d;
-        let acc = u * (60.0 + u * (-180.0 + 120.0 * u)) / (d * d);
+        let at = |j: usize| {
+            let c = &s.c[j];
+            // Horner on the polynomial and its first two derivatives, written out so nothing is allocated.
+            let p = c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * (c[4] + u * c[5]))));
+            let v = c[1] + u * (2.0 * c[2] + u * (3.0 * c[3] + u * (4.0 * c[4] + u * 5.0 * c[5])));
+            let a = 2.0 * c[2] + u * (6.0 * c[3] + u * (12.0 * c[4] + u * 20.0 * c[5]));
+            (p, v / d, a / (d * d))
+        };
         Reference {
-            position: std::array::from_fn(|j| s.from[j] + s.delta[j] * pos),
-            velocity: std::array::from_fn(|j| s.delta[j] * vel),
-            accel: std::array::from_fn(|j| s.delta[j] * acc),
+            position: std::array::from_fn(|j| at(j).0),
+            velocity: std::array::from_fn(|j| at(j).1),
+            accel: std::array::from_fn(|j| at(j).2),
         }
     }
 }

@@ -1,4 +1,4 @@
-//! A counting global allocator proves that following a trajectory makes zero heap allocations per cycle, including the cycles that log tracking records and the one that logs a breach, in all three joint modes.
+//! A counting global allocator proves that following a through-waypoint trajectory makes zero heap allocations per cycle, including the cycles that log tracking records and the one that logs a breach, in all three joint modes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -57,7 +57,7 @@ fn following_a_plan_allocates_nothing_per_cycle() {
             position: [0.2 * f64::from(i % 2), 0.1, -0.2 * f64::from(i % 2)],
         })
         .collect();
-    let plan = Plan::new(&[limits; 3], [0.0; 3], &route).unwrap();
+    let plan = Plan::through(&[limits; 3], [0.0; 3], &route).unwrap();
     let (sink, logger) = spawn_logger(std::io::sink(), 1 << 16);
     let shared = Shared::<3>::new(sink, Watch::default());
     let tuning = Tuning {
