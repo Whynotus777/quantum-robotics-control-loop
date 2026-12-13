@@ -93,16 +93,6 @@ fn one_loop_reads_and_commands_across_two_real_sockets() {
     );
     let mut motor =
         CanMotor::<_, _, 2>::sharded(vec![bus(&[]), second_bus(&[])], [0, 1], GenericV1);
-    let mut drive_rx = (
-        bus(&[RxFilter {
-            id: 0x100,
-            mask: 0x700,
-        }]),
-        second_bus(&[RxFilter {
-            id: 0x100,
-            mask: 0x700,
-        }]),
-    );
 
     for (j, drive) in [&mut drive0, &mut drive1].into_iter().enumerate() {
         let fb = JointFeedback {
@@ -117,6 +107,17 @@ fn one_loop_reads_and_commands_across_two_real_sockets() {
         "one frame from each interface"
     );
 
+    // Opened only now: the 0x140 feedback frames above also match the command filter.
+    let mut drive_rx = (
+        bus(&[RxFilter {
+            id: 0x100,
+            mask: 0x700,
+        }]),
+        second_bus(&[RxFilter {
+            id: 0x100,
+            mask: 0x700,
+        }]),
+    );
     motor.write(&[1.5, -0.5]).unwrap();
     let on0 = drive_rx
         .0
