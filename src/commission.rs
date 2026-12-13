@@ -413,21 +413,35 @@ impl<S: SensorInput<1>, B: CommandBus, C: JointCodec> SensorInput<1> for Beat<S,
 /// How long a stage may only read before it feeds the drive's command watchdog: half of the shortest timeout in use, a CiA 402 drive's default 100 ms RPDO deadline (an ODrive's is 200 ms).
 const KEEPALIVE_AFTER: Duration = Duration::from_millis(DEFAULT_GUARD_MS as u64 / 2);
 
-/// When the host last wrote a command, shared by the wrappers of one stage so the sensor side knows how long the motor side has been quiet.
+/// When the host last wrote a command, shared by the wrappers of one stage so the sensor side knows how long the motor side has been quiet. The time is nanoseconds since one monotonic origin both sides share, in an atomic, so neither side locks.
 #[derive(Clone)]
-struct LastWrite(Arc<std::sync::Mutex<std::time::Instant>>);
+struct LastWrite {
+    origin: std::time::Instant,
+    last_ns: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl LastWrite {
     fn new(now: std::time::Instant) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(now)))
+        Self {
+            origin: now,
+            last_ns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn since_origin(&self, now: std::time::Instant) -> u64 {
+        now.saturating_duration_since(self.origin).as_nanos() as u64
     }
 
     fn set(&self, now: std::time::Instant) {
-        *self.0.lock().expect("last write") = now;
+        self.last_ns
+            .store(self.since_origin(now), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn quiet_for(&self, now: std::time::Instant) -> Duration {
-        now.saturating_duration_since(*self.0.lock().expect("last write"))
+        Duration::from_nanos(
+            self.since_origin(now)
+                .saturating_sub(self.last_ns.load(std::sync::atomic::Ordering::Relaxed)),
+        )
     }
 }
 
@@ -1270,4 +1284,29 @@ pub fn run<S: Site>(
     };
     report.stages.push(stage("safe_stop", status, detail));
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sensor side reads the time the motor side wrote, measured from the one origin they share, with no lock between them.
+    #[test]
+    fn the_keepalive_clock_measures_the_quiet_time_since_the_last_write_from_a_shared_origin() {
+        let t0 = std::time::Instant::now();
+        let writer = LastWrite::new(t0);
+        let reader = writer.clone();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(reader.quiet_for(at(30)), Duration::from_millis(30));
+        writer.set(at(30));
+        assert_eq!(reader.quiet_for(at(30)), Duration::ZERO);
+        assert_eq!(reader.quiet_for(at(80)), Duration::from_millis(50));
+        writer.set(at(80));
+        assert_eq!(reader.quiet_for(at(90)), Duration::from_millis(10));
+        // A clock reading older than the origin reads as no time passed rather than panicking.
+        assert_eq!(
+            reader.quiet_for(t0 - Duration::from_millis(1)),
+            Duration::ZERO
+        );
+    }
 }
