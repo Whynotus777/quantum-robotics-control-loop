@@ -16,7 +16,8 @@ for ifc in "$CAN_IF" "$CAN_IF2"; do
 done
 
 cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission
-cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan -- --ignored --test-threads=1 --nocapture
+cases="${TMPDIR:-/tmp}/commission_vcan_cases.txt"; rm -f "$cases"
+cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan -- --ignored --test-threads=1 --nocapture || { [ -f "$cases" ] && grep -A6 'FAIL' "$cases"; exit 1; }
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
 for vendor in generic ak rmd ak-servo cia402; do
@@ -115,7 +116,7 @@ layout="$(mktemp)"; report="$(mktemp)"
 { printf 'layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n'
   for i in 0 1 2; do printf 'joint %s cia402 id=%s mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n' "$i" "$((i + 1))"; done; } >"$layout"
 out="$(mktemp)"
-echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" || { code=$?; echo "commission output:" >&2; cat "$out" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
+echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" || { code=$?; echo "commission output:" >&2; cat "$out" >&2; kill -0 "$drive" 2>/dev/null || echo "the simulated drive had already exited (its 30 s ran out or it died)" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
 kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
 python3 - "$report" <<'PY' || { echo "FAIL: commission report" >&2; exit 1; }
 import json, sys

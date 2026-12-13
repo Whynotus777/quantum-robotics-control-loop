@@ -1,6 +1,7 @@
 //! Ignored end-to-end test of the commission binary over a Linux virtual CAN interface: it brings up simulated ODrive, RMD and CiA 402 drives, reads the JSON report back, and checks the exit status, every stage and the refusal of an unknown node. Run by scripts/run_vcan.sh.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
+use std::io::Write;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -177,14 +178,28 @@ fn judge(
     ))
 }
 
+/// The file each case's result is appended to; run_vcan.sh deletes it before the tests.
+fn cases_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("commission_vcan_cases.txt")
+}
+
 /// Runs one case, prints its PASS or FAIL line (with the failing stages) at once, and records a failure for the final assertion.
 fn case(name: &str, failures: &mut Vec<String>, run: impl FnOnce() -> Result<(), String>) {
-    match run() {
-        Ok(()) => println!("CASE {name}: PASS"),
+    let line = match run() {
+        Ok(()) => format!("CASE {name}: PASS"),
         Err(why) => {
-            println!("CASE {name}: FAIL\n{why}");
             failures.push(format!("{name}\n{why}"));
+            format!("CASE {name}: FAIL\n{why}")
         }
+    };
+    println!("{line}");
+    // Also kept in a file, so run_vcan.sh can print the failing case last, where a log tail sees it.
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cases_file())
+    {
+        let _ = writeln!(f, "{line}");
     }
 }
 

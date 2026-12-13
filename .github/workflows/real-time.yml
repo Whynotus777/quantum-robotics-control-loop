@@ -35,7 +35,7 @@ jobs:
         run: |
           pass=0
           for i in $(seq 20); do
-            if scripts/run_vcan.sh > "$RUNNER_TEMP/vcan-$i.log" 2>&1; then pass=$((pass + 1)); else tail -5 "$RUNNER_TEMP/vcan-$i.log"; fi
+            if scripts/run_vcan.sh > "$RUNNER_TEMP/vcan-$i.log" 2>&1; then pass=$((pass + 1)); else echo "---- run $i failed; last 40 lines:"; tail -40 "$RUNNER_TEMP/vcan-$i.log"; fi
           done
           echo "vcan demo: $pass of 20 consecutive runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$pass" -eq 20 ]
