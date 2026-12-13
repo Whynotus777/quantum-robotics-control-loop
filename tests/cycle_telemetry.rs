@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use quantum_control_core::can::bus_load::{worst_case_bits, worst_case_bits_extended};
+use quantum_control_core::can::bus_load::{
+    exact_fd_bits, worst_case_bits, worst_case_bits_extended, BusBudget,
+};
 use quantum_control_core::can::mem::MemHub;
 use quantum_control_core::can::sim_drive::SimDrive;
-use quantum_control_core::can::{AkServo, CanMotor, CanSensor, GenericV1};
+use quantum_control_core::can::{AkServo, CanMotor, CanSensor, FrameBus, GenericV1};
 use quantum_control_core::telemetry::{spawn_jsonl_collector, SCHEMA};
 use quantum_control_core::traits::MotorOutput;
 use quantum_control_core::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
@@ -42,6 +44,32 @@ fn the_motor_counts_the_worst_case_bits_of_every_frame_it_sends() {
     assert_eq!(
         extended.bus_bits(),
         3 * u64::from(worst_case_bits_extended(4))
+    );
+}
+
+#[test]
+fn a_motor_on_a_can_fd_bus_counts_each_frame_with_its_data_phase_at_the_data_rate() {
+    let budget = BusBudget::fd(1_000_000, 5_000_000, 0.7);
+    let hub = MemHub::new();
+    let mut classic = CanMotor::<_, _, 3>::new(hub.endpoint(), GenericV1);
+    let mut fd = CanMotor::<_, _, 3>::new(hub.endpoint(), GenericV1).with_budgets(vec![budget]);
+    let mut frames = hub.endpoint();
+    let command = [0.5; 3];
+    classic.write(&command).unwrap();
+    fd.write(&command).unwrap();
+    let expect: u64 = std::iter::from_fn(|| frames.recv(Duration::ZERO).unwrap())
+        .take(3)
+        .map(|f| {
+            let (nominal, data) = exact_fd_bits(&f);
+            (f64::from(nominal) + f64::from(data) / 5.0).ceil() as u64
+        })
+        .sum();
+    assert_eq!(fd.bus_bits(), expect);
+    assert!(
+        fd.bus_bits() < classic.bus_bits() / 2,
+        "{} {}",
+        fd.bus_bits(),
+        classic.bus_bits()
     );
 }
 

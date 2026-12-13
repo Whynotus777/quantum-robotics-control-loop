@@ -1,5 +1,5 @@
 # 24 ODrive axes at 1 kHz on 3 CAN FD buses (1 Mbit/s arbitration, 5 Mbit/s data), 8 axes each: the fd-24x3 preset.
-layout 1
+layout 2
 loop_hz 1000
 detection fast1k
 bus 0 fd 1000000 5000000

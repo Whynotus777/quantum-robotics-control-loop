@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use quantum_control_core::can::bus_load::{AxisTraffic, BusBudget};
 use quantum_control_core::can::detection::Detection;
-use quantum_control_core::can::odrive::ODrive;
+use quantum_control_core::can::odrive::{encode_estimates, encode_heartbeat, AxisState, ODrive};
 use quantum_control_core::can::queuing::TxOrder;
 use quantum_control_core::can::scenarios::MAX_BUS_UTILISATION;
+use quantum_control_core::can::{JointCodec, JointCommand};
 
 const LIMIT: Duration = Duration::from_millis(20);
 const MOST: usize = 24;
@@ -111,8 +112,66 @@ fn main() {
         }
     }
     command_responses();
+    fd_exact();
     tx_orders();
     servo();
+}
+
+/// The 1 kHz ODrive traffic on a CAN FD bus as the stuffing worst case (what the limits above use) against the exact length of the codec's own frames (node ids 1 to n, a torque command and typical estimates), and how many axes each lets through the 70 % limit.
+fn fd_exact() {
+    let budget = BusBudget::fd(1_000_000, 5_000_000, MAX_BUS_UTILISATION);
+    let classic = BusBudget::new(1_000_000, MAX_BUS_UTILISATION);
+    let traffic = ODrive::<1>::new([1])
+        .expect("node id")
+        .traffic(1000.0, &Detection::FAST_1KHZ);
+    let hz = [
+        traffic.command.hz,
+        traffic.background[0].hz,
+        traffic.background[1].hz,
+    ];
+    let exact = |axes: u8| -> f64 {
+        (1..=axes)
+            .map(|node| {
+                let codec = ODrive::<1>::new([node]).expect("node id");
+                let frames = [
+                    codec.encode_command(0, &JointCommand::torque(0.5)),
+                    encode_estimates(node, 0.3, 1.0),
+                    encode_heartbeat(node, 0, AxisState::ClosedLoopControl),
+                ];
+                frames
+                    .iter()
+                    .zip(hz)
+                    .map(|(f, hz)| hz * budget.wire_bits(f) as f64)
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / f64::from(budget.bitrate_bps)
+    };
+    println!();
+    println!("| 1 kHz FAST_1KHZ ODrive axes on one bus | Classic worst case | FD worst case | FD exact |");
+    println!("|---|---|---|---|");
+    for axes in [4u8, 6, 8, 10, 12, 14] {
+        let load =
+            |b: &BusBudget| b.load_of(&vec![&traffic; usize::from(axes)]).utilisation * 100.0;
+        println!(
+            "| {axes} | {:.1} % | {:.1} % | {:.1} % |",
+            load(&classic),
+            load(&budget),
+            exact(axes) * 100.0
+        );
+    }
+    let fits = |load: &dyn Fn(u8) -> f64| {
+        (1..=MOST as u8)
+            .take_while(|&n| load(n) <= MAX_BUS_UTILISATION)
+            .count()
+    };
+    println!(
+        "Axes within {:.0} % at 1 kHz: classic worst case {}, FD worst case {}, FD exact {}",
+        MAX_BUS_UTILISATION * 100.0,
+        fits(&|n| classic.load_of(&vec![&traffic; usize::from(n)]).utilisation),
+        fits(&|n| budget.load_of(&vec![&traffic; usize::from(n)]).utilisation),
+        fits(&exact),
+    );
 }
 
 /// Worst command response with the host queue served by id and first in, first out, for the fullest classic and FD buses.

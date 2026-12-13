@@ -9,7 +9,7 @@
 //! axis in torque control and closed loop. `--modes m0,m1,m2` runs each joint in its own mode (torque, velocity or position, default torque); the
 //! setpoint is then a speed (rad/s) or a position (rad) that the drive tracks, within per-mode safety limits. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
-//! `--layout NAME|FILE` only validates a joint and bus layout (presets `mixed-6` and `fd-24x3`, or a file under `layouts/`) and prints its per-bus plan.
+//! `--layout NAME|FILE` only validates a joint and bus layout (presets `mixed-6`, `fd-24x3` and `mixed-rate`, or a file under `layouts/`) and prints its per-bus plan; `--layout-v2` also prints it as a version 2 file, which is how a version 1 file is migrated.
 //! `--telemetry-jsonl PATH` writes one `control.cycle/1` line per cycle (latency, bus load, stale feedback count); the bus load needs `--can` and uses `--bitrate`.
 //!
 //! `--cpu-time` also records thread CPU time per cycle (valid on a loaded host). `--hold-after N` and `--max-overruns M` set the
@@ -59,15 +59,20 @@ type DemoController = ModeController<JOINTS, PdController<JOINTS>>;
 type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
 
 /// Validates a layout preset name or file against the bus budget, queuing tolerances and stop bound, prints its plan, and exits non-zero with the reason if it is refused.
-fn check_layout(name_or_path: &str) {
+fn check_layout(name_or_path: &str, print_v2: bool) {
     use quantum_control_core::can::layout::Layout;
 
     let layout = match Layout::preset(name_or_path) {
         Some(preset) => preset,
         None => Layout::load(name_or_path),
     };
-    match layout.and_then(|l| l.validate()) {
-        Ok(plan) => print!("layout {name_or_path}: ok\n{plan}"),
+    match layout.and_then(|l| l.validate().map(|plan| (l, plan))) {
+        Ok((layout, plan)) => {
+            print!("layout {name_or_path}: ok\n{plan}");
+            if print_v2 {
+                print!("\n{}", layout.to_text());
+            }
+        }
         Err(e) => {
             eprintln!("layout {name_or_path}: refused: {e}");
             std::process::exit(2);
@@ -583,7 +588,7 @@ fn main() {
         return sim_odrive(&mode, &args, rt);
     }
     if let Some(layout) = arg(&args, "--layout") {
-        return check_layout(&layout);
+        return check_layout(&layout, args.iter().any(|a| a == "--layout-v2"));
     }
     let hz: f64 = arg(&args, "--hz")
         .map(|v| v.parse().expect("--hz"))

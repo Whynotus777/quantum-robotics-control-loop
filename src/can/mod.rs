@@ -18,6 +18,7 @@ pub mod myactuator;
 pub mod odrive;
 pub mod queuing;
 pub mod scenarios;
+pub mod schedule;
 pub mod shard;
 pub mod sim_drive;
 pub mod sim_odrive;

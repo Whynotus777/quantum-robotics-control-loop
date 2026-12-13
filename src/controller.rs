@@ -50,6 +50,10 @@ impl<const N: usize> Controller<N> for PdController<N> {
 
 /// Runs each joint in its own control mode: torque joints take the inner controller's torque, speed and position joints pass the
 /// setpoint (rad/s or rad) through for the drive to track, so one loop drives a mix of modes.
+/// Default clamp of a velocity channel (rad/s) and of a position channel (rad, a little over one turn).
+pub const MAX_SPEED_RAD_S: f64 = 20.0;
+pub const MAX_POSITION_RAD: f64 = 6.3;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ModeController<const N: usize, C> {
     inner: C,
@@ -74,11 +78,11 @@ impl<const N: usize, C> ModeController<N, C> {
                 max_delta_per_cycle: safety.max_delta_per_cycle,
             },
             ControlMode::Velocity => Channel {
-                max: 20.0,
+                max: MAX_SPEED_RAD_S,
                 max_delta_per_cycle: 400.0 / hz,
             },
             ControlMode::Position => Channel {
-                max: 6.3,
+                max: MAX_POSITION_RAD,
                 max_delta_per_cycle: 10.0 / hz,
             },
         })

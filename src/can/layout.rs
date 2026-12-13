@@ -1,39 +1,58 @@
-//! A versioned joint and bus layout file (one line per joint: vendor, mode, bus, id, rate), checked at load against the bus budget, the queuing tolerances of each drive stream and the stop bound, so an overloaded or late layout is refused with the number that breaks before any drive is touched.
+//! A versioned joint and bus layout file (one line per joint: vendor, mode, bus, id, rate, slot, gains, limits, drive model), checked at load against the bus budget, the queuing tolerances of every stream in every cycle of its slot schedule and the stop bound, so an overloaded or late layout is refused with the number that breaks before any drive is touched.
 //!
 //! ```text
-//! layout 1                          # format version; other majors are refused
+//! layout 2                          # format version; version 1 files are read and migrated (see below)
 //! loop_hz 1000
 //! detection fast1k                  # odrive | fast | fast1k: how fast ODrive faults must be seen
 //! bus 0 fd 1000000 5000000          # bus I classic BITRATE | fd ARBITRATION DATA
-//! joint 0 odrive id=1 mode=torque bus=0 hz=1000
+//! joint 0 odrive id=1 mode=torque bus=0 hz=1000 kp=40 kd=2 torque=3
+//! joint 4 ak id=2 mode=position bus=1 hz=250 slot=1 model=AK60-6 position=3
 //! ```
 //!
-//! Vendors are `odrive`, `ak` (MIT mode), `ak-servo`, `rmd` and `generic`; modes are `torque`, `velocity` and `position`. Every joint is
-//! commanded once per loop cycle, so a joint's `hz` must equal `loop_hz`.
+//! Vendors are `odrive`, `ak` (MIT mode), `ak-servo`, `rmd` and `generic`; modes are `torque`, `velocity` and `position`.
+//! `hz` is the rate a joint is commanded at, a whole divisor of `loop_hz` (version 2): a joint at `loop_hz / k` is commanded in
+//! every `k`th cycle, in the cycle `slot` of `k` (spread over the cycles when not given). `kp` and `kd` are the host PD gains of a torque joint; `torque`, `speed` or
+//! `position` is the clamp of the joint's command channel, the one that matches its mode (N m, rad/s or rad); `model` names the CubeMars AK
+//! model of an `ak` or `ak-servo` joint (default AK70-10) and `pole_pairs` the servo drive's pole pairs where the model's are not known.
+//!
+//! A version 1 file has no slots, gains or limits and every joint at `loop_hz`: it loads as the same layout in version 2 ([`Layout::source_version`]
+//! says it was migrated) and [`Layout::to_text`] writes it out as version 2.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 
 use super::ak_servo::{AkServo, ServoScale, STATUS_HZ};
-use super::bus_load::{AxisTraffic, BusBudget, BusLoad, Stream};
-use super::cubemars::{Ak, Gains, Range};
+use super::bus_load::{AxisTraffic, BusBudget, BusLoad, Framing, Stream};
+use super::cubemars::{Ak, Gains, Model, Range};
 use super::detection::Detection;
 use super::myactuator::{Rmd, RMD_X8_NM_PER_A};
 use super::odrive::ODrive;
-use super::queuing::QueuingError;
+use super::queuing::{QueuingError, Responses};
 use super::scenarios::MAX_BUS_UTILISATION;
+use super::schedule::{hyperperiod, spread, Schedule, MAX_HYPERPERIOD};
 use super::ControlMode;
-use crate::safety::SafetyConfig;
+use crate::controller::{ModeController, PdController, MAX_POSITION_RAD, MAX_SPEED_RAD_S};
+use crate::safety::{Channel, SafetyConfig};
 
-/// The layout format major this build reads.
-pub const VERSION: u32 = 1;
+/// The layout format this build writes, and reads together with every version down to [`OLDEST`].
+pub const VERSION: u32 = 2;
+pub const OLDEST: u32 = 1;
 /// Every fault class must be seen and the drives stopped within this (the repo's 20 ms bound).
 pub const STOP_BOUND: Duration = Duration::from_millis(20);
+/// Host PD gains of a torque joint that gives none (the arm scenarios' gains).
+const DEFAULT_KP: f64 = 4.0;
+const DEFAULT_KD: f64 = 0.4;
+/// Replies a command-driven drive's silence limit must span before silence is called a fault: one lost reply must not stop the rig.
+const MIN_REPLIES_IN_SILENCE: f64 = 2.0;
 
 /// The shipped presets, also readable as files under `layouts/`.
-pub const PRESETS: [(&str, &str); 2] = [
+pub const PRESETS: [(&str, &str); 3] = [
     ("mixed-6", include_str!("../../layouts/mixed-6.layout")),
     ("fd-24x3", include_str!("../../layouts/fd-24x3.layout")),
+    (
+        "mixed-rate",
+        include_str!("../../layouts/mixed-rate.layout"),
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +64,49 @@ pub enum Vendor {
     Generic,
 }
 
+/// How fast ODrive faults must be seen (`detection` in the file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectionPreset {
+    Odrive,
+    Fast,
+    Fast1k,
+}
+
+impl DetectionPreset {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "odrive" => Self::Odrive,
+            "fast" => Self::Fast,
+            "fast1k" => Self::Fast1k,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Odrive => "odrive",
+            Self::Fast => "fast",
+            Self::Fast1k => "fast1k",
+        }
+    }
+
+    pub fn detection(self) -> Detection {
+        match self {
+            Self::Odrive => Detection::ODRIVE_DEFAULT,
+            Self::Fast => Detection::FAST,
+            Self::Fast1k => Detection::FAST_1KHZ,
+        }
+    }
+}
+
+/// Clamps of a joint's command channel; only the one matching the joint's mode applies.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Limits {
+    pub torque_nm: Option<f64>,
+    pub speed_rad_s: Option<f64>,
+    pub position_rad: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Joint {
     pub vendor: Vendor,
@@ -52,12 +114,23 @@ pub struct Joint {
     pub mode: ControlMode,
     pub bus: usize,
     pub hz: f64,
+    /// The cycle within its period this joint is commanded in.
+    pub slot: u32,
+    /// AK model (of an `ak` or `ak-servo` joint).
+    pub model: Option<Model>,
+    pub pole_pairs: Option<f64>,
+    /// Host PD gains of a torque joint.
+    pub kp: Option<f64>,
+    pub kd: Option<f64>,
+    pub limits: Limits,
 }
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    /// The version the file was written in; below [`VERSION`] it was migrated.
+    pub source_version: u32,
     pub loop_hz: f64,
-    pub detection: Detection,
+    pub detection: DetectionPreset,
     /// Nominal-rate budget of each bus, indexed by bus number.
     pub buses: Vec<BusBudget>,
     pub joints: Vec<Joint>,
@@ -99,7 +172,7 @@ impl fmt::Display for LayoutError {
             Self::Syntax { line, what } => write!(f, "line {line}: {what}"),
             Self::Version { found } => write!(
                 f,
-                "layout version {found}, but this build reads version {VERSION}"
+                "layout version {found}, but this build reads versions {OLDEST} to {VERSION}"
             ),
             Self::Invalid(what) => f.write_str(what),
             Self::Overloaded {
@@ -110,7 +183,7 @@ impl fmt::Display for LayoutError {
                 joints,
             } => write!(
                 f,
-                "bus {bus} is overloaded: {joints} joints need {:.1} % of the bus worst case, over the {:.0} % allowed; the first {fits} of them would fit. Move joints to another bus, lower loop_hz or use CAN FD",
+                "bus {bus} is overloaded: {joints} joints need {:.1} % of the bus worst case, over the {:.0} % allowed; the first {fits} of them would fit. Move joints to another bus, lower loop_hz or hz, or use CAN FD",
                 load * 100.0,
                 limit * 100.0
             ),
@@ -148,6 +221,16 @@ impl Vendor {
         })
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::Odrive => "odrive",
+            Self::Ak => "ak",
+            Self::AkServo => "ak-servo",
+            Self::Rmd => "rmd",
+            Self::Generic => "generic",
+        }
+    }
+
     /// Whether the vendor's codec accepts `id` (its own range check).
     fn check_id(self, id: u8) -> Result<(), &'static str> {
         match self {
@@ -159,29 +242,31 @@ impl Vendor {
         }
     }
 
-    /// What one joint puts on the bus at `loop_hz`, and the detector that watches its drive.
-    fn traffic(self, loop_hz: f64, preset: &Detection) -> (AxisTraffic, Detection) {
+    /// Whether the drive answers each command (its silence is then judged by the sensor timeout) rather than streaming on its own clock.
+    fn command_driven(self) -> bool {
+        matches!(self, Self::Ak | Self::Rmd | Self::Generic)
+    }
+
+    /// What one joint commanded at `hz` puts on the bus, and the detector that watches its drive.
+    fn traffic(self, hz: f64, preset: &Detection) -> (AxisTraffic, Detection) {
         match self {
             Self::Odrive => (
-                ODrive::<1>::new([1])
-                    .expect("node 1")
-                    .traffic(loop_hz, preset),
+                ODrive::<1>::new([1]).expect("node 1").traffic(hz, preset),
                 *preset,
             ),
             Self::AkServo => (
                 AkServo::<1>::new([1], ServoScale::default())
                     .expect("node 1")
-                    .traffic(loop_hz, STATUS_HZ),
+                    .traffic(hz, STATUS_HZ),
                 Detection::AK_SERVO,
             ),
-            // Command-driven drives answer each command: silence is judged by the sensor timeout of the safety config.
             Self::Ak | Self::Rmd | Self::Generic => {
                 let stream = Stream {
                     len: 8,
-                    hz: loop_hz,
+                    hz,
                     extended: false,
                 };
-                let period = loop_hz.recip();
+                let period = hz.recip();
                 let tolerance = SafetyConfig::default().sensor_timeout.as_secs_f64() / period;
                 let period = Duration::from_secs_f64(period);
                 (
@@ -201,6 +286,97 @@ impl Vendor {
     }
 }
 
+impl Joint {
+    /// The clamp of this joint's command channel: its limit if given, else the channel's default for its mode.
+    fn limit(&self, safety: &SafetyConfig) -> f64 {
+        match self.mode {
+            ControlMode::Torque => self.limits.torque_nm.unwrap_or(safety.max_command),
+            ControlMode::Velocity => self.limits.speed_rad_s.unwrap_or(MAX_SPEED_RAD_S),
+            ControlMode::Position => self.limits.position_rad.unwrap_or(MAX_POSITION_RAD),
+        }
+    }
+
+    /// The AK MIT-mode range of this joint's model.
+    fn range(&self) -> Range {
+        self.model.unwrap_or(Model::Ak70_10).range()
+    }
+
+    /// The servo scale of an `ak-servo` joint: its model's gear ratio and pole pairs.
+    fn servo_scale(&self) -> Result<ServoScale, String> {
+        let model = self.model.unwrap_or(Model::Ak70_10);
+        let pairs = self.pole_pairs.or(model.pole_pairs()).ok_or_else(|| {
+            format!(
+                "the {}'s pole pairs are not in this build's table: give pole_pairs=N",
+                model.name()
+            )
+        })?;
+        Ok(ServoScale::of(model, pairs))
+    }
+
+    /// What is wrong with the joint's own fields, whatever the rest of the layout is.
+    fn check(&self, safety: &SafetyConfig) -> Result<(), String> {
+        let key = match self.mode {
+            ControlMode::Torque => "torque",
+            ControlMode::Velocity => "speed",
+            ControlMode::Position => "position",
+        };
+        for (other, value) in [
+            ("torque", self.limits.torque_nm),
+            ("speed", self.limits.speed_rad_s),
+            ("position", self.limits.position_rad),
+        ] {
+            if value.is_some() && other != key {
+                return Err(format!(
+                    "{other}= does not apply to a {} joint: only {key}= clamps its command",
+                    mode_name(self.mode)
+                ));
+            }
+            if value.is_some_and(|v| v <= 0.0) {
+                return Err(format!("{other}= must be above zero"));
+            }
+        }
+        if self.mode != ControlMode::Torque && (self.kp.is_some() || self.kd.is_some()) {
+            return Err(
+                "kp= and kd= are host PD gains of a torque joint; a velocity or position joint is tracked by its drive"
+                    .into(),
+            );
+        }
+        if self.kp.is_some_and(|v| v < 0.0) || self.kd.is_some_and(|v| v < 0.0) {
+            return Err("kp= and kd= must not be negative".into());
+        }
+        if self.model.is_some() && !matches!(self.vendor, Vendor::Ak | Vendor::AkServo) {
+            return Err(
+                "model= names a CubeMars AK model: only ak and ak-servo joints take it".into(),
+            );
+        }
+        if self.pole_pairs.is_some() && self.vendor != Vendor::AkServo {
+            return Err("pole_pairs= only applies to an ak-servo joint".into());
+        }
+        match self.vendor {
+            Vendor::Ak => {
+                let (range, limit) = (self.range(), self.limit(safety));
+                let (what, max) = match self.mode {
+                    ControlMode::Torque => ("torque", range.torque_nm),
+                    ControlMode::Velocity => ("speed", range.speed_rad_s),
+                    ControlMode::Position => ("position", range.position_rad),
+                };
+                if limit > max {
+                    return Err(format!(
+                        "the {} limit of {limit} is over the {}'s +-{max} range (set {what}= within it)",
+                        what,
+                        self.model.unwrap_or(Model::Ak70_10).name()
+                    ));
+                }
+            }
+            Vendor::AkServo => {
+                self.servo_scale()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// What a valid layout costs on each bus it uses.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -212,7 +388,10 @@ pub struct BusPlan {
     pub bus: usize,
     pub joints: usize,
     pub load: BusLoad,
-    /// Longest a command waits behind other traffic. Reported, not enforced: a command later than its period is allowed (see the one-period deadline rule in the README).
+    /// Cycles in one repeat of the bus's slot schedule, and the most commands any of them carries.
+    pub cycles: u32,
+    pub peak_commands: usize,
+    /// Longest a command waits behind other traffic in its cycle. Reported, not enforced: a command later than its period is allowed (see the one-period deadline rule in the README).
     pub command_response: Duration,
     /// Whether that is within one loop period.
     pub within_period: bool,
@@ -224,16 +403,17 @@ impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "| Bus | Joints | Worst-case load | Worst command response | Within one period | Fault to e-stop |"
+            "| Bus | Joints | Worst-case load | Peak commands per cycle | Worst command response | Within one period | Fault to e-stop |"
         )?;
-        writeln!(f, "|---|---|---|---|---|---|")?;
+        writeln!(f, "|---|---|---|---|---|---|---|")?;
         for b in &self.buses {
             writeln!(
                 f,
-                "| {} | {} | {:.1} % | {:.2} ms | {} | {:.2} ms |",
+                "| {} | {} | {:.1} % | {} | {:.2} ms | {} | {:.2} ms |",
                 b.bus,
                 b.joints,
                 b.load.utilisation * 100.0,
+                b.peak_commands,
                 b.command_response.as_secs_f64() * 1e3,
                 if b.within_period { "yes" } else { "no" },
                 b.stop_bound.as_secs_f64() * 1e3
@@ -243,8 +423,22 @@ impl fmt::Display for Plan {
     }
 }
 
+/// Everything a run needs from a validated layout of `N` joints, in the types the loop takes.
+#[derive(Debug, Clone, Copy)]
+pub struct Runtime<const N: usize> {
+    pub modes: [ControlMode; N],
+    /// PD on the torque joints, the setpoint passed through on the others.
+    pub controller: ModeController<N, PdController<N>>,
+    /// Clamp and slew of every command channel, for the watchdog.
+    pub channels: [Channel; N],
+    pub schedule: Schedule<N>,
+    /// The model range of each `ak` joint and the scale of each `ak-servo` joint (the AK70-10's where a joint is another vendor).
+    pub ak_ranges: [Range; N],
+    pub servo_scales: [ServoScale; N],
+}
+
 impl Layout {
-    /// A shipped preset by name (`mixed-6`, `fd-24x3`), parsed and validated.
+    /// A shipped preset by name (`mixed-6`, `fd-24x3`, `mixed-rate`), parsed and validated.
     pub fn preset(name: &str) -> Option<Result<Self, LayoutError>> {
         PRESETS
             .iter()
@@ -259,12 +453,59 @@ impl Layout {
         Self::parse(&text)
     }
 
+    /// The layout as a version 2 file with every default written out: a version 1 file migrates by loading it and calling this.
+    pub fn to_text(&self) -> String {
+        let mut out = format!(
+            "layout {VERSION}\nloop_hz {}\ndetection {}\n",
+            self.loop_hz,
+            self.detection.name()
+        );
+        for (i, b) in self.buses.iter().enumerate() {
+            let _ = match b.framing {
+                Framing::Classic => writeln!(out, "bus {i} classic {}", b.bitrate_bps),
+                Framing::Fd { data_bitrate_bps } => {
+                    writeln!(out, "bus {i} fd {} {data_bitrate_bps}", b.bitrate_bps)
+                }
+            };
+        }
+        for (i, j) in self.joints.iter().enumerate() {
+            let _ = write!(
+                out,
+                "joint {i} {} id={} mode={} bus={} hz={} slot={}",
+                j.vendor.name(),
+                j.id,
+                mode_name(j.mode),
+                j.bus,
+                j.hz,
+                j.slot
+            );
+            if let Some(m) = j.model {
+                let _ = write!(out, " model={}", m.name());
+            }
+            for (key, value) in [
+                ("pole_pairs", j.pole_pairs),
+                ("kp", j.kp),
+                ("kd", j.kd),
+                ("torque", j.limits.torque_nm),
+                ("speed", j.limits.speed_rad_s),
+                ("position", j.limits.position_rad),
+            ] {
+                if let Some(v) = value {
+                    let _ = write!(out, " {key}={v}");
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     /// Parses `text` and validates it ([`Self::validate`]).
     pub fn parse(text: &str) -> Result<Self, LayoutError> {
         let mut version = None;
         let (mut loop_hz, mut detection) = (None, None);
         let mut buses: Vec<BusBudget> = Vec::new();
         let mut joints: Vec<Joint> = Vec::new();
+        let mut explicit: Vec<Option<u32>> = Vec::new();
         for (n, raw) in text.lines().enumerate() {
             let line = n + 1;
             let words: Vec<&str> = raw
@@ -293,17 +534,12 @@ impl Layout {
                     )
                 }
                 ["detection", d] => {
-                    detection = Some(match *d {
-                        "odrive" => Detection::ODRIVE_DEFAULT,
-                        "fast" => Detection::FAST,
-                        "fast1k" => Detection::FAST_1KHZ,
-                        other => {
-                            return Err(syntax(
-                                line,
-                                format!("detection {other:?}: expected odrive, fast or fast1k"),
-                            ))
-                        }
-                    })
+                    detection = Some(DetectionPreset::parse(d).ok_or_else(|| {
+                        syntax(
+                            line,
+                            format!("detection {d:?}: expected odrive, fast or fast1k"),
+                        )
+                    })?)
                 }
                 ["bus", i, kind, rates @ ..] => {
                     if number(i, "the bus number")? as usize != buses.len() {
@@ -350,63 +586,64 @@ impl Layout {
                             ),
                         )
                     })?;
-                    let field = |key: &str| {
-                        fields
-                            .iter()
-                            .find_map(|f| f.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
-                            .ok_or_else(|| syntax(line, format!("the joint needs {key}=...")))
-                    };
-                    let mode = match field("mode")? {
-                        "torque" => ControlMode::Torque,
-                        "velocity" => ControlMode::Velocity,
-                        "position" => ControlMode::Position,
-                        other => {
-                            return Err(syntax(
-                                line,
-                                format!("mode {other:?}: expected torque, velocity or position"),
-                            ))
-                        }
-                    };
-                    joints.push(Joint {
-                        vendor,
-                        id: field("id")?
-                            .parse()
-                            .map_err(|_| syntax(line, "id must be a number from 0 to 255"))?,
-                        mode,
-                        bus: number(field("bus")?, "the bus")? as usize,
-                        hz: field("hz")?
-                            .parse()
-                            .map_err(|_| syntax(line, "hz must be a number"))?,
-                    });
+                    let (joint, slot) =
+                        parse_joint(vendor, fields, version.unwrap_or(VERSION), line)?;
+                    joints.push(joint);
+                    explicit.push(slot);
                 }
                 [word, ..] => {
                     return Err(syntax(line, format!("unknown line starting with {word:?}")))
                 }
             }
         }
-        match version {
-            Some(VERSION) => {}
+        let source_version = match version {
+            Some(v @ OLDEST..=VERSION) => v,
             Some(found) => return Err(LayoutError::Version { found }),
             None => {
                 return Err(LayoutError::Invalid(
                     "the file is empty: it needs a `layout <version>` line".into(),
                 ))
             }
-        }
-        let layout = Self {
+        };
+        let mut layout = Self {
+            source_version,
             loop_hz: loop_hz.ok_or_else(|| LayoutError::Invalid("loop_hz is missing".into()))?,
-            detection: detection.unwrap_or(Detection::FAST),
+            detection: detection.unwrap_or(DetectionPreset::Fast),
             buses,
             joints,
         };
+        layout.assign_slots(&explicit);
         layout.validate()?;
         Ok(layout)
     }
 
-    /// Checks the joints (ids, buses, rates), then every bus against the budget (worst-case load), the queuing tolerance of every drive
-    /// stream (late by no more than its detector allows) and the stop bound ([`STOP_BOUND`]).
+    /// Cycles between commands of `joint`, if its rate is a whole divisor of the loop rate.
+    pub fn period(&self, joint: &Joint) -> Option<u32> {
+        let ratio = self.loop_hz / joint.hz;
+        let rounded = ratio.round();
+        (rounded >= 1.0 && (ratio - rounded).abs() < 1e-6).then_some(rounded as u32)
+    }
+
+    /// Gives every joint without an explicit slot one that spreads its bus's commands over the cycles ([`spread`]).
+    fn assign_slots(&mut self, explicit: &[Option<u32>]) {
+        for bus in 0..self.buses.len() {
+            let on: Vec<(usize, u32)> = (0..self.joints.len())
+                .filter(|&j| self.joints[j].bus == bus)
+                .filter_map(|j| Some((j, self.period(&self.joints[j])?)))
+                .collect();
+            let periods: Vec<u32> = on.iter().map(|p| p.1).collect();
+            let given: Vec<Option<u32>> = on.iter().map(|&(j, _)| explicit[j]).collect();
+            for (&(j, _), slot) in on.iter().zip(spread(&periods, &given)) {
+                self.joints[j].slot = slot;
+            }
+        }
+    }
+
+    /// Checks the joints (ids, buses, rates, slots, gains, limits, models), then every bus against the budget (worst-case load), the queuing
+    /// tolerance of every drive stream in every cycle of the bus's slot schedule (late by no more than its detector allows) and the stop bound ([`STOP_BOUND`]).
     pub fn validate(&self) -> Result<Plan, LayoutError> {
         let invalid = |what: String| Err(LayoutError::Invalid(what));
+        let safety = SafetyConfig::default();
         if self.joints.is_empty() || self.joints.len() > super::MAX_JOINTS {
             return invalid(format!(
                 "a layout needs 1 to {} joints, found {}",
@@ -422,16 +659,44 @@ impl Layout {
                     self.buses.len()
                 ));
             }
-            if (joint.hz - self.loop_hz).abs() > f64::EPSILON {
+            if self.source_version < 2 && (joint.hz - self.loop_hz).abs() > f64::EPSILON {
                 return invalid(format!(
-                    "joint {j} runs at {} Hz, but the loop commands every joint every cycle at {} Hz",
+                    "joint {j} runs at {} Hz, but a version 1 layout commands every joint every cycle at {} Hz (version 2 allows a divisor of it)",
                     joint.hz, self.loop_hz
+                ));
+            }
+            let Some(period) = self.period(joint) else {
+                return invalid(format!(
+                    "joint {j} runs at {} Hz, which is not a whole divisor of the {} Hz loop (a joint is commanded every kth cycle)",
+                    joint.hz, self.loop_hz
+                ));
+            };
+            if joint.slot >= period {
+                return invalid(format!(
+                    "joint {j}: slot {} is outside its {period} cycles (0 to {})",
+                    joint.slot,
+                    period - 1
                 ));
             }
             joint
                 .vendor
                 .check_id(joint.id)
                 .map_err(|e| LayoutError::Invalid(format!("joint {j}: id {}: {e}", joint.id)))?;
+            joint
+                .check(&safety)
+                .map_err(|e| LayoutError::Invalid(format!("joint {j}: {e}")))?;
+            if joint.vendor.command_driven() {
+                let replies = safety.sensor_timeout.as_secs_f64() * joint.hz;
+                if replies < MIN_REPLIES_IN_SILENCE {
+                    return invalid(format!(
+                        "joint {j}: at {} Hz its replies come every {:.1} ms, but silence is judged at {:.0} ms: fewer than {MIN_REPLIES_IN_SILENCE} replies fit, so one lost reply would stop the rig. Use at least {:.0} Hz",
+                        joint.hz,
+                        1e3 / joint.hz,
+                        safety.sensor_timeout.as_secs_f64() * 1e3,
+                        MIN_REPLIES_IN_SILENCE / safety.sensor_timeout.as_secs_f64()
+                    ));
+                }
+            }
             if let Some(other) = self.joints[..j]
                 .iter()
                 .position(|o| o.bus == joint.bus && o.vendor == joint.vendor && o.id == joint.id)
@@ -442,6 +707,7 @@ impl Layout {
                 ));
             }
         }
+        let preset = self.detection.detection();
         let mut buses = Vec::new();
         for (bus, budget) in self.buses.iter().enumerate() {
             let on_bus: Vec<usize> = (0..self.joints.len())
@@ -452,7 +718,7 @@ impl Layout {
             }
             let each: Vec<(AxisTraffic, Detection)> = on_bus
                 .iter()
-                .map(|&j| self.joints[j].vendor.traffic(self.loop_hz, &self.detection))
+                .map(|&j| self.joints[j].vendor.traffic(self.joints[j].hz, &preset))
                 .collect();
             let traffic: Vec<&AxisTraffic> = each.iter().map(|e| &e.0).collect();
             let load = budget.load_of(&traffic);
@@ -470,14 +736,48 @@ impl Layout {
                     joints: traffic.len(),
                 });
             }
-            let responses = budget
-                .responses_mixed(&traffic)
-                .map_err(|o| LayoutError::Queuing {
-                    bus,
-                    joint: on_bus[0],
-                    source: QueuingError::Overloaded(o),
-                })?;
-            let delay = budget.stop_delay_of(&traffic);
+            // Queuing over one repeat of the slot schedule: each cycle has its own set of due commands, and a stream's worst response is its worst over the cycles it is sent in.
+            let periods: Vec<u32> = on_bus
+                .iter()
+                .map(|&j| self.period(&self.joints[j]).unwrap_or(1))
+                .collect();
+            let cycles = hyperperiod(&periods).ok_or_else(|| {
+                LayoutError::Invalid(format!(
+                    "bus {bus}: the joints' periods {periods:?} do not repeat within {MAX_HYPERPERIOD} cycles"
+                ))
+            })?;
+            let mut responses: Vec<Responses> = traffic
+                .iter()
+                .map(|t| Responses {
+                    command: Duration::ZERO,
+                    background: vec![Duration::ZERO; t.background.len()],
+                })
+                .collect();
+            let (mut delay, mut peak_commands) = (Duration::ZERO, 0);
+            for cycle in 0..cycles {
+                let due: Vec<bool> = on_bus
+                    .iter()
+                    .map(|&j| {
+                        self.joints[j].slot == cycle % self.period(&self.joints[j]).unwrap_or(1)
+                    })
+                    .collect();
+                peak_commands = peak_commands.max(due.iter().filter(|&&d| d).count());
+                let now =
+                    budget
+                        .responses_slot(&traffic, &due)
+                        .map_err(|o| LayoutError::Queuing {
+                            bus,
+                            joint: on_bus[0],
+                            source: QueuingError::Overloaded(o),
+                        })?;
+                for (worst, r) in responses.iter_mut().zip(now) {
+                    worst.command = worst.command.max(r.command);
+                    for (w, b) in worst.background.iter_mut().zip(r.background) {
+                        *w = (*w).max(b);
+                    }
+                }
+                delay = delay.max(budget.stop_delay_slot(&traffic, &due));
+            }
             let mut stop_bound = Duration::ZERO;
             for ((&joint, (t, det)), r) in on_bus.iter().zip(&each).zip(&responses) {
                 det.check_responses(budget, r, t)
@@ -503,6 +803,8 @@ impl Layout {
                 bus,
                 joints: on_bus.len(),
                 load,
+                cycles,
+                peak_commands,
                 command_response,
                 within_period: command_response.as_secs_f64() <= self.loop_hz.recip(),
                 stop_bound,
@@ -510,4 +812,153 @@ impl Layout {
         }
         Ok(Plan { buses })
     }
+
+    /// The loop's types for this layout, which must have exactly `N` joints: modes, the PD and pass-through controller with the joints' gains, the clamp and slew of every channel, the slot schedule and the per-joint AK ranges and servo scales.
+    pub fn runtime<const N: usize>(
+        &self,
+        safety: &SafetyConfig,
+    ) -> Result<Runtime<N>, LayoutError> {
+        let joints: &[Joint; N] = self.joints.as_slice().try_into().map_err(|_| {
+            LayoutError::Invalid(format!(
+                "the layout has {} joints, but this build was asked for {N}",
+                self.joints.len()
+            ))
+        })?;
+        let modes = joints.each_ref().map(|j| j.mode);
+        let pd = PdController {
+            kp: joints.each_ref().map(|j| j.kp.unwrap_or(DEFAULT_KP)),
+            kd: joints.each_ref().map(|j| j.kd.unwrap_or(DEFAULT_KD)),
+        };
+        let controller = ModeController::new(pd, modes);
+        let mut channels = controller.channels(safety, self.loop_hz);
+        for (channel, joint) in channels.iter_mut().zip(joints) {
+            channel.max = joint.limit(safety);
+        }
+        let mut schedule = Schedule::<N>::EVERY_CYCLE;
+        for (i, joint) in joints.iter().enumerate() {
+            schedule.period[i] = self.period(joint).unwrap_or(1);
+            schedule.slot[i] = joint.slot;
+        }
+        let mut servo_scales = [ServoScale::AK70_10; N];
+        for (scale, joint) in servo_scales.iter_mut().zip(joints) {
+            if joint.vendor == Vendor::AkServo {
+                *scale = joint.servo_scale().map_err(LayoutError::Invalid)?;
+            }
+        }
+        Ok(Runtime {
+            modes,
+            controller,
+            channels,
+            schedule,
+            ak_ranges: joints.each_ref().map(Joint::range),
+            servo_scales,
+        })
+    }
+}
+
+fn mode_name(mode: ControlMode) -> &'static str {
+    match mode {
+        ControlMode::Torque => "torque",
+        ControlMode::Velocity => "velocity",
+        ControlMode::Position => "position",
+    }
+}
+
+/// One joint line's fields; version 1 knows only `id`, `mode`, `bus` and `hz`. Also returns the slot if the line gave one.
+fn parse_joint(
+    vendor: Vendor,
+    fields: &[&str],
+    version: u32,
+    line: usize,
+) -> Result<(Joint, Option<u32>), LayoutError> {
+    let mut joint = Joint {
+        vendor,
+        id: 0,
+        mode: ControlMode::Torque,
+        bus: 0,
+        hz: 0.0,
+        slot: 0,
+        model: None,
+        pole_pairs: None,
+        kp: None,
+        kd: None,
+        limits: Limits::default(),
+    };
+    let (mut required, mut slot, mut seen) =
+        (["id", "mode", "bus", "hz"].to_vec(), None, Vec::new());
+    for field in fields {
+        let (key, v) = field
+            .split_once('=')
+            .ok_or_else(|| syntax(line, format!("{field:?}: expected key=value")))?;
+        if seen.contains(&key) {
+            return Err(syntax(line, format!("{key}= is given twice")));
+        }
+        seen.push(key);
+        required.retain(|r| *r != key);
+        let float = || {
+            v.parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| syntax(line, format!("{key} must be a number, found {v:?}")))
+        };
+        let whole = |max: u64| {
+            v.parse::<u64>().ok().filter(|&x| x <= max).ok_or_else(|| {
+                syntax(
+                    line,
+                    format!("{key} must be a whole number up to {max}, found {v:?}"),
+                )
+            })
+        };
+        match key {
+            "id" => joint.id = whole(255)? as u8,
+            "mode" => {
+                joint.mode = match v {
+                    "torque" => ControlMode::Torque,
+                    "velocity" => ControlMode::Velocity,
+                    "position" => ControlMode::Position,
+                    other => {
+                        return Err(syntax(
+                            line,
+                            format!("mode {other:?}: expected torque, velocity or position"),
+                        ))
+                    }
+                }
+            }
+            "bus" => joint.bus = whole(u32::MAX.into())? as usize,
+            "hz" => {
+                joint.hz = float()?;
+                if joint.hz <= 0.0 {
+                    return Err(syntax(line, "hz must be above zero"));
+                }
+            }
+            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs"
+                if version < 2 =>
+            {
+                return Err(syntax(line, format!("{key}= needs layout version 2")))
+            }
+            "slot" => slot = Some(whole(u32::MAX.into())? as u32),
+            "kp" => joint.kp = Some(float()?),
+            "kd" => joint.kd = Some(float()?),
+            "torque" => joint.limits.torque_nm = Some(float()?),
+            "speed" => joint.limits.speed_rad_s = Some(float()?),
+            "position" => joint.limits.position_rad = Some(float()?),
+            "pole_pairs" => joint.pole_pairs = Some(float()?),
+            "model" => {
+                joint.model = Some(Model::parse(v).ok_or_else(|| {
+                    let known: Vec<&str> = Model::ALL.iter().map(|m| m.name()).collect();
+                    syntax(line, format!("model {v:?}: expected one of {}", known.join(", ")))
+                })?)
+            }
+            other => {
+                return Err(syntax(
+                    line,
+                    format!("unknown joint field {other:?}: expected id, mode, bus, hz, slot, kp, kd, torque, speed, position, model or pole_pairs"),
+                ))
+            }
+        }
+    }
+    if let Some(missing) = required.first() {
+        return Err(syntax(line, format!("the joint needs {missing}=...")));
+    }
+    Ok((joint, slot))
 }

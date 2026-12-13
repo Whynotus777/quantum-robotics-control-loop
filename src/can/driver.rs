@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::bus_load::frame_bits;
+use super::bus_load::{frame_bits, BusBudget};
+use super::schedule::Schedule;
 use super::{Arrival, ControlMode, Frame, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
@@ -40,6 +41,13 @@ impl JointFaults {
     }
 }
 
+/// Bits `frame` occupies on bus `bus`, in nominal-rate bit times: under its budget if one was given, else the worst case of a classic frame.
+fn bits_on(budgets: &[BusBudget], bus: usize, frame: &Frame) -> u64 {
+    budgets
+        .get(bus)
+        .map_or_else(|| u64::from(frame_bits(frame)), |b| b.wire_bits(frame))
+}
+
 /// Joint feedback from CAN. A read returns a new sample once every joint has reported; otherwise it
 /// waits at most `timeout` and returns the previous sample unchanged (same sequence, old timestamp),
 /// which the loop's watchdog turns into a `StaleSensor` e-stop.
@@ -67,7 +75,11 @@ pub struct CanSensor<B, C, const N: usize> {
     last_grace: Option<Instant>,
     policy: FaultPolicy<N>,
     faults: JointFaults,
-    /// Worst-case bits of the frames read so far.
+    /// Each bus's budget, if given: frames are then counted as the bus carries them (CAN FD at its two rates).
+    budgets: Vec<BusBudget>,
+    /// The joints a new sample waits for; the others report slower and their latest feedback is carried.
+    required: u64,
+    /// Bits of the frames read so far, in nominal-rate bit times.
     bits: u64,
 }
 
@@ -107,8 +119,22 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             last_grace: None,
             policy: FaultPolicy::AllAxes,
             faults: JointFaults::default(),
+            budgets: Vec::new(),
+            required: Self::ALL,
             bits: 0,
         }
+    }
+
+    /// Joints commanded less often than every cycle (see [`Schedule`]) answer less often too: a new sample waits only for the every-cycle joints, so slow joints neither stall the read nor leave the loop on stale samples. Their silence is still judged by the health and feedback timeouts.
+    pub fn with_schedule(mut self, schedule: &Schedule<N>) -> Self {
+        self.required = schedule.every_cycle();
+        self
+    }
+
+    /// Counts the bits of every frame read as bus `i` carries them under `budgets[i]` (exact stuffed length, the data phase of a CAN FD frame at the data rate), not as worst-case classic frames.
+    pub fn with_budgets(mut self, budgets: Vec<BusBudget>) -> Self {
+        self.budgets = budgets;
+        self
     }
 
     /// Also require a healthy heartbeat ([`Rx::Health`]) from every joint at least this often, counted from
@@ -219,7 +245,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
         self.last_read = started;
         let mut drained = false;
         for _ in 0..FRAMES_PER_JOINT * N {
-            let wait = if self.fresh & self.live() == self.live() {
+            let needed = self.live() & self.required;
+            let needed = if needed == 0 { self.live() } else { needed };
+            let wait = if self.fresh & needed == needed {
                 Duration::ZERO
             } else {
                 deadline.saturating_duration_since(self.now())
@@ -230,7 +258,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 break;
             };
             self.horizon[bus] = self.horizon[bus].max(at);
-            self.bits += u64::from(frame_bits(&frame));
+            self.bits += bits_on(&self.budgets, bus, &frame);
             match self.codec.decode(&frame) {
                 Some(Rx::Fault(joint)) if joint < N && at >= self.since => {
                     self.contain(joint, "drive fault")?
@@ -281,7 +309,12 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 kind: "all axes faulted",
             });
         }
-        if self.fresh & live == live {
+        let needed = if live & self.required == 0 {
+            live
+        } else {
+            live & self.required
+        };
+        if self.fresh & needed == needed {
             self.fresh = 0;
             self.sequence += 1;
             let sample = Sample {
@@ -315,7 +348,12 @@ pub struct CanMotor<B, C, const N: usize> {
     faults: JointFaults,
     /// Isolated joints that already got their e-stop frame.
     stopped: u64,
-    /// Worst-case bits of the frames sent so far.
+    /// Each bus's budget, if given (see [`CanSensor::with_budgets`]).
+    budgets: Vec<BusBudget>,
+    schedule: Schedule<N>,
+    /// Calls of `write` so far: the cycle the schedule is read at.
+    cycle: u64,
+    /// Bits of the frames sent so far, in nominal-rate bit times.
     bits: u64,
 }
 
@@ -339,14 +377,30 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
             estopped: false,
             faults: JointFaults::default(),
             stopped: 0,
+            budgets: Vec::new(),
+            schedule: Schedule::EVERY_CYCLE,
+            cycle: 0,
             bits: 0,
         }
     }
 
+    /// Commands each joint only in its scheduled cycles (see [`Schedule`]): the drive holds the last setpoint in between. A joint's e-stop frame is always sent at once.
+    pub fn with_schedule(mut self, schedule: Schedule<N>) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    /// Counts the bits of every frame sent as its bus carries it (see [`CanSensor::with_budgets`]).
+    pub fn with_budgets(mut self, budgets: Vec<BusBudget>) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
     /// Sends `frame` for `joint` on its bus and counts its bits.
     fn send(&mut self, joint: usize, frame: &Frame) -> Result<(), IoError> {
-        self.bits += u64::from(frame_bits(frame));
-        self.buses[usize::from(self.bus_of[joint])].send(frame)
+        let bus = usize::from(self.bus_of[joint]);
+        self.bits += bits_on(&self.budgets, bus, frame);
+        self.buses[bus].send(frame)
     }
 
     /// Runs each joint in its own mode: the value `write` gets for joint `j` is a torque (N m), a speed (rad/s) or a position (rad) as `modes[j]` says, sent to a drive that tracks it itself.
@@ -383,9 +437,12 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
                 }
                 continue;
             }
-            let command = JointCommand::setpoint(self.modes[joint], value);
-            self.send(joint, &self.codec.encode_command(joint, &command))?;
+            if self.schedule.due(self.cycle, joint) {
+                let command = JointCommand::setpoint(self.modes[joint], value);
+                self.send(joint, &self.codec.encode_command(joint, &command))?;
+            }
         }
+        self.cycle += 1;
         Ok(())
     }
 

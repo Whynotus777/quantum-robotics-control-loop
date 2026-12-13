@@ -20,6 +20,7 @@ use super::generic::DriveMsg;
 use std::time::Duration;
 
 use super::bus_load::{AxisTraffic, Stream};
+use super::cubemars::Model;
 use super::detection::Detection;
 use super::{
     ControlMode, DriveSide, Frame, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS,
@@ -64,6 +65,17 @@ impl ServoScale {
     };
 }
 
+impl ServoScale {
+    /// The scale of `model` with `pole_pairs` pole pairs: the reduction ratio comes from the model's name; the torque constant stays at 1 N*m/A until set.
+    pub fn of(model: Model, pole_pairs: f64) -> Self {
+        Self {
+            pole_pairs,
+            gear_ratio: model.gear_ratio(),
+            nm_per_amp: 1.0,
+        }
+    }
+}
+
 impl Default for ServoScale {
     /// Unscaled: one pole pair, no gearing, 1 N*m per A. Set the real values before trusting velocity or torque.
     fn default() -> Self {
@@ -79,7 +91,7 @@ impl Default for ServoScale {
 #[derive(Debug, Clone, Copy)]
 pub struct AkServo<const N: usize> {
     ids: [u8; N],
-    scale: ServoScale,
+    scales: [ServoScale; N],
 }
 
 fn be32(v: i32) -> [u8; 8] {
@@ -98,7 +110,16 @@ impl<const N: usize> AkServo<N> {
         if ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
             return Err("duplicate node id");
         }
-        Ok(Self { ids, scale })
+        Ok(Self {
+            ids,
+            scales: [scale; N],
+        })
+    }
+
+    /// Each joint's own scale instead of one scale for all.
+    pub fn with_scales(mut self, scales: [ServoScale; N]) -> Self {
+        self.scales = scales;
+        self
     }
 
     /// One extended command frame per joint at the loop rate, and the extended status frame the drive uploads at `status_hz` (at most
@@ -148,20 +169,20 @@ impl<const N: usize> AkServo<N> {
     }
 
     /// Electrical rpm of the motor for a joint speed.
-    fn erpm(&self, rad_s: f64) -> f64 {
-        rad_s * 60.0 / (2.0 * PI) * self.scale.pole_pairs * self.scale.gear_ratio
+    fn erpm(&self, joint: usize, rad_s: f64) -> f64 {
+        rad_s * 60.0 / (2.0 * PI) * self.scales[joint].pole_pairs * self.scales[joint].gear_ratio
     }
 
-    fn rad_s(&self, erpm: f64) -> f64 {
-        erpm * 2.0 * PI / 60.0 / (self.scale.pole_pairs * self.scale.gear_ratio)
+    fn rad_s(&self, joint: usize, erpm: f64) -> f64 {
+        erpm * 2.0 * PI / 60.0 / (self.scales[joint].pole_pairs * self.scales[joint].gear_ratio)
     }
 }
 
 impl<const N: usize> JointCodec for AkServo<N> {
     fn encode_command(&self, joint: usize, c: &JointCommand) -> Frame {
         match c.mode {
-            ControlMode::Torque => self.current(joint, c.torque_nm / self.scale.nm_per_amp),
-            ControlMode::Velocity => self.rpm(joint, self.erpm(c.velocity_rad_s)),
+            ControlMode::Torque => self.current(joint, c.torque_nm / self.scales[joint].nm_per_amp),
+            ControlMode::Velocity => self.rpm(joint, self.erpm(joint, c.velocity_rad_s)),
             ControlMode::Position => self.position(joint, c.position_rad * DEG_PER_RAD),
         }
     }
@@ -185,8 +206,8 @@ impl<const N: usize> JointCodec for AkServo<N> {
             joint,
             JointFeedback {
                 position_rad: i16_at(0) * 0.1 / DEG_PER_RAD,
-                velocity_rad_s: self.rad_s(i16_at(2) * 10.0),
-                torque_nm: i16_at(4) * 0.01 * self.scale.nm_per_amp,
+                velocity_rad_s: self.rad_s(joint, i16_at(2) * 10.0),
+                torque_nm: i16_at(4) * 0.01 * self.scales[joint].nm_per_amp,
             },
         ))
     }
@@ -212,12 +233,12 @@ impl<const N: usize> DriveSide for AkServo<N> {
         match f.id >> 8 {
             CURRENT => command(
                 ControlMode::Torque,
-                JointCommand::torque(v / 1000.0 * self.scale.nm_per_amp),
+                JointCommand::torque(v / 1000.0 * self.scales[joint].nm_per_amp),
             ),
             RPM => command(
                 ControlMode::Velocity,
                 JointCommand {
-                    velocity_rad_s: self.rad_s(v),
+                    velocity_rad_s: self.rad_s(joint, v),
                     ..JointCommand::default()
                 },
             ),
@@ -235,8 +256,8 @@ impl<const N: usize> DriveSide for AkServo<N> {
     fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
         let put = |v: f64| (int(v) as i16).to_be_bytes();
         let p = put(fb.position_rad * DEG_PER_RAD * 10.0);
-        let s = put(self.erpm(fb.velocity_rad_s) / 10.0);
-        let c = put(fb.torque_nm / self.scale.nm_per_amp * 100.0);
+        let s = put(self.erpm(joint, fb.velocity_rad_s) / 10.0);
+        let c = put(fb.torque_nm / self.scales[joint].nm_per_amp * 100.0);
         self.frame(
             joint,
             STATUS,
@@ -261,6 +282,45 @@ mod tests {
             f.len,
             [f.data[0], f.data[1], f.data[2], f.data[3]],
         )
+    }
+
+    #[test]
+    fn a_models_scale_takes_its_gear_ratio_from_the_name_and_its_pole_pairs_from_the_spec() {
+        use super::super::cubemars::Model;
+        let ak60 = ServoScale::of(Model::Ak60_6, 14.0);
+        assert_eq!((ak60.pole_pairs, ak60.gear_ratio), (14.0, 6.0));
+        assert_eq!(Model::Ak70_10.pole_pairs(), Some(21.0));
+        assert_eq!(Model::Ak60_6.pole_pairs(), None);
+        let pairs = Model::Ak70_10.pole_pairs().unwrap();
+        assert_eq!(
+            ServoScale::of(Model::Ak70_10, pairs).gear_ratio,
+            ServoScale::AK70_10.gear_ratio
+        );
+        assert_eq!(
+            ServoScale::of(Model::Ak70_10, pairs).pole_pairs,
+            ServoScale::AK70_10.pole_pairs
+        );
+        // Joint 1 is geared 6:1 and joint 0 10:1: one joint speed is a different motor speed on each.
+        let servo = AkServo::new([1, 2], ServoScale::AK70_10)
+            .unwrap()
+            .with_scales([ServoScale::AK70_10, ServoScale::of(Model::Ak60_6, 21.0)]);
+        let erpm = |joint| {
+            let d = servo
+                .encode_command(
+                    joint,
+                    &JointCommand {
+                        mode: ControlMode::Velocity,
+                        velocity_rad_s: 1.0,
+                        ..JointCommand::default()
+                    },
+                )
+                .data;
+            i32::from_be_bytes([d[0], d[1], d[2], d[3]])
+        };
+        assert!(
+            erpm(0) > erpm(1)
+                && (f64::from(erpm(0)) / f64::from(erpm(1)) - 10.0 / 6.0).abs() < 0.01
+        );
     }
 
     #[test]

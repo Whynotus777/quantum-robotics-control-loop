@@ -1,0 +1,13 @@
+# A 7-joint arm at a 1 kHz loop: three ODrive arm joints on a CAN FD bus and an AK arm joint at 1 kHz, then two AK wrist joints and an RMD gripper at 250 Hz on a classic bus; the slow joints are spread over the four cycles.
+layout 2
+loop_hz 1000
+detection fast1k
+bus 0 fd 1000000 5000000
+bus 1 classic 1000000
+joint 0 odrive id=1 mode=torque bus=0 hz=1000 kp=60 kd=3 torque=4
+joint 1 odrive id=2 mode=torque bus=0 hz=1000 kp=60 kd=3 torque=4
+joint 2 odrive id=3 mode=torque bus=0 hz=1000 kp=40 kd=2 torque=3
+joint 3 ak id=1 mode=position bus=1 hz=1000 model=AK70-10 position=3
+joint 4 ak id=2 mode=position bus=1 hz=250 model=AK60-6 position=3
+joint 5 ak id=3 mode=position bus=1 hz=250 model=AK60-6 position=3
+joint 6 rmd id=1 mode=velocity bus=1 hz=250 speed=5

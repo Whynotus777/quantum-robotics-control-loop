@@ -42,8 +42,53 @@ pub const fn frame_bits(frame: &Frame) -> u32 {
 
 /// Worst-case bits of a CAN FD frame with bit-rate switch and 11-bit id, as (bits at the nominal bitrate, bits at the data bitrate); `len` is at most 8.
 pub const fn fd_worst_case_bits(len: u8) -> (u32, u32) {
+    fd_worst_case_bits_for(len, false)
+}
+
+/// [`fd_worst_case_bits`] for a frame that may have a 29-bit id: 19 more header bits at the nominal rate (SRR, IDE and the 18 id bits, less the RRS bit), stuffed over the longer region.
+pub const fn fd_worst_case_bits_for(len: u8, extended: bool) -> (u32, u32) {
+    let head = if extended { 36 } else { 17 };
     let payload = 8 * len as u32;
-    (17 + 4 + 13, 32 + payload + (5 + payload) / 4)
+    (head + (head - 1) / 4 + 13, 32 + payload + (5 + payload) / 4)
+}
+
+/// Exact bits of `frame` as a CAN FD frame with bit-rate switch, as (nominal-rate bits, data-rate bits): its real header and payload with the dynamic stuff bits they need (one after the BRS bit is already sent at the data rate), the 4-bit stuff count, the 17-bit CRC with its 6 fixed stuff bits, and the tail. The CRC and stuff-count values do not change the length, so they are not computed.
+pub fn exact_fd_bits(frame: &Frame) -> (u32, u32) {
+    let mut bits = [false; 128];
+    let mut n = 0;
+    let len = frame.len.min(8);
+    push(&mut bits, &mut n, 0, 1); // SOF
+    if frame.extended {
+        push(&mut bits, &mut n, frame.id >> 18, 11);
+        push(&mut bits, &mut n, 0b11, 2); // SRR, IDE
+        push(&mut bits, &mut n, frame.id & 0x3FFFF, 18);
+        push(&mut bits, &mut n, 0b010, 3); // r1, FDF, res
+    } else {
+        push(&mut bits, &mut n, frame.id & 0x7FF, 11);
+        push(&mut bits, &mut n, 0b0010, 4); // RRS, IDE, FDF, res
+    }
+    push(&mut bits, &mut n, 1, 1); // BRS
+    let head = n;
+    push(&mut bits, &mut n, 0, 1); // ESI
+    push(&mut bits, &mut n, u32::from(len), 4);
+    for byte in &frame.data[..len as usize] {
+        push(&mut bits, &mut n, u32::from(*byte), 8);
+    }
+    let (mut nominal, mut data, mut last, mut run) = (0, 0, bits[0], 0);
+    for (i, &bit) in bits[..n].iter().enumerate() {
+        run = if bit == last { run + 1 } else { 1 };
+        last = bit;
+        if run == 5 {
+            if i + 1 < head {
+                nominal += 1;
+            } else {
+                data += 1;
+            }
+            last = !bit;
+            run = 1;
+        }
+    }
+    (head as u32 + nominal + 13, 32 + 8 * u32::from(len) + data)
 }
 
 /// Exact bits on the wire for `frame`: its real bit pattern with the CAN CRC-15 and the stuff bits it actually needs.
@@ -174,14 +219,14 @@ impl BusBudget {
         }
     }
 
-    /// [`Self::equivalent_bits`] for a frame that may be extended: classic extended frames add their extra header and stuffing, CAN FD extended frames the 20 extra header bits (stuffing bound unchanged, so slightly optimistic).
+    /// [`Self::equivalent_bits`] for a frame that may be extended: classic extended frames add their extra header and stuffing, CAN FD extended frames their 19 extra header bits and the stuffing of the longer region.
     pub fn equivalent_bits_for(&self, len: u8, extended: bool) -> f64 {
         if !extended {
             self.equivalent_bits(len)
         } else if matches!(self.framing, Framing::Classic) {
             f64::from(worst_case_bits_extended(len))
         } else {
-            self.equivalent_bits(len) + 20.0
+            self.fd_equivalent(fd_worst_case_bits_for(len, true))
         }
     }
 
@@ -189,30 +234,35 @@ impl BusBudget {
     pub fn equivalent_bits(&self, len: u8) -> f64 {
         match self.framing {
             Framing::Classic => f64::from(worst_case_bits(len)),
-            Framing::Fd { data_bitrate_bps } => {
-                let (nominal, data) = fd_worst_case_bits(len);
-                f64::from(nominal)
-                    + f64::from(data) * f64::from(self.bitrate_bps) / f64::from(data_bitrate_bps)
-            }
+            Framing::Fd { .. } => self.fd_equivalent(fd_worst_case_bits(len)),
         }
     }
 
-    /// Bits `frame` occupies on this bus, in nominal-rate bit times: its exact stuffed length on classic CAN, the stuffed worst case on CAN FD (whose exact CRC and stuff bits are not modelled).
+    /// A CAN FD frame of (nominal, data) bits in nominal-rate bit times: data-phase bits are shorter by the rate ratio.
+    fn fd_equivalent(&self, (nominal, data): (u32, u32)) -> f64 {
+        let Framing::Fd { data_bitrate_bps } = self.framing else {
+            return f64::from(nominal + data);
+        };
+        f64::from(nominal)
+            + f64::from(data) * f64::from(self.bitrate_bps) / f64::from(data_bitrate_bps)
+    }
+
+    /// Bits `frame` occupies on this bus, in nominal-rate bit times: its exact stuffed length, with the data phase of a CAN FD frame counted at the data rate.
     pub fn wire_bits(&self, frame: &Frame) -> u64 {
         match self.framing {
             Framing::Classic => u64::from(exact_bits(frame)),
-            Framing::Fd { .. } => self.equivalent_bits_for(frame.len, frame.extended).ceil() as u64,
+            Framing::Fd { .. } => self.fd_equivalent(exact_fd_bits(frame)).ceil() as u64,
         }
     }
 
-    /// Bus time of `frame`: exact on classic CAN, the stuffed worst case on CAN FD.
+    /// Bus time of `frame`, exact on both.
     pub fn wire_time(&self, frame: &Frame) -> Duration {
         match self.framing {
             Framing::Classic => Duration::from_nanos(
                 u64::from(exact_bits(frame)) * 1_000_000_000 / u64::from(self.bitrate_bps),
             ),
             Framing::Fd { .. } => Duration::from_secs_f64(
-                self.equivalent_bits_for(frame.len, frame.extended) / f64::from(self.bitrate_bps),
+                self.fd_equivalent(exact_fd_bits(frame)) / f64::from(self.bitrate_bps),
             ),
         }
     }
@@ -231,16 +281,26 @@ impl BusBudget {
 
     /// [`Self::stop_delay`] for axes with different traffic, such as drives of several vendors on one bus.
     pub fn stop_delay_of(&self, axes: &[&AxisTraffic]) -> Duration {
+        self.stop_delay_slot(axes, &vec![true; axes.len()])
+    }
+
+    /// [`Self::stop_delay_of`] for one cycle of a slot schedule: only the axes with `due[i]` have a command pending (every axis still gets its Estop frame).
+    pub fn stop_delay_slot(&self, axes: &[&AxisTraffic], due: &[bool]) -> Duration {
         let extended = axes.iter().any(|t| t.command.extended);
-        let per_axis = |t: &AxisTraffic| {
-            self.equivalent_bits_for(t.command.len, t.command.extended)
+        let per_axis = |(t, &d): (&&AxisTraffic, &bool)| {
+            let command = if d {
+                self.equivalent_bits_for(t.command.len, t.command.extended)
+            } else {
+                0.0
+            };
+            command
                 + t.background
                     .iter()
                     .map(|s| self.equivalent_bits_for(s.len, s.extended))
                     .sum::<f64>()
         };
         let flush =
-            self.equivalent_bits_for(8, extended) + axes.iter().map(|t| per_axis(t)).sum::<f64>();
+            self.equivalent_bits_for(8, extended) + axes.iter().zip(due).map(per_axis).sum::<f64>();
         let estops: f64 = axes
             .iter()
             .map(|t| self.equivalent_bits_for(0, t.command.extended))
@@ -538,7 +598,45 @@ mod tests {
         );
         assert_eq!(classic.wire_bits(&ext), u64::from(b));
         let fd = BusBudget::fd(1_000_000, 5_000_000, 0.7);
-        assert_eq!(fd.wire_bits(&ext), fd.wire_bits(&std) + 20);
+        let (nominal_std, nominal_ext) = (exact_fd_bits(&std).0, exact_fd_bits(&ext).0);
+        assert!(
+            (19..=19 + 5).contains(&(nominal_ext - nominal_std)),
+            "{nominal_std} {nominal_ext}"
+        );
+        assert!(fd.wire_bits(&ext) > fd.wire_bits(&std));
+    }
+
+    #[test]
+    fn exact_fd_length_matches_a_hand_counted_frame() {
+        // Id 0x555, no data: 17 header bits with no run of five, then ESI and DLC are five zeros, which need one data-phase stuff bit.
+        assert_eq!(exact_fd_bits(&frame(0x555, &[])), (17 + 13, 32 + 1));
+        // Id 0x000: SOF and the id are 12 zeros, two stuff bits at the nominal rate before the dominant RRS and IDE.
+        let zeros = exact_fd_bits(&frame(0, &[0; 8]));
+        assert!(zeros.0 >= 17 + 13 + 2 && zeros.1 > 32 + 64, "{zeros:?}");
+    }
+
+    #[test]
+    fn exact_fd_length_sits_between_unstuffed_and_worst_case_in_both_phases() {
+        for extended in [false, true] {
+            for id in [0x000, 0x001, 0x2AA, 0x7FF, 0x123, 0x1555_5555] {
+                for len in 0..=8u8 {
+                    for fill in [0x00, 0xFF, 0xA5, 0x0F] {
+                        let f = Frame {
+                            extended,
+                            ..frame(id, &vec![fill; len as usize])
+                        };
+                        let (nominal, data) = exact_fd_bits(&f);
+                        let (worst_nominal, worst_data) = fd_worst_case_bits_for(len, extended);
+                        let head = if extended { 36 } else { 17 };
+                        assert!(
+                            (head + 13..=worst_nominal).contains(&nominal)
+                                && (32 + 8 * u32::from(len)..=worst_data).contains(&data),
+                            "ext {extended} id {id:#x} len {len} fill {fill:#x}: {nominal} {data}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

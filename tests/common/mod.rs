@@ -1,10 +1,14 @@
 //! Shared end-to-end harness for per-joint modes: a host loop over any three buses against a simulated drive on a thread, so the in-memory and vcan tests assert the same tracking.
 
+// Each test file uses only part of this harness.
+#![allow(dead_code)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use quantum_control_core::can::schedule::Schedule;
 use quantum_control_core::can::sim_drive::SimDrive;
 use quantum_control_core::can::{
     CanMotor, CanSensor, CommandBus, ControlMode, DriveSide, FrameBus, JointCodec,
@@ -30,7 +34,30 @@ pub struct Tracked {
 }
 
 /// Runs the loop for 2.5 s at 500 Hz with each joint in its mode in [`MODES`], against a drive of `codec`'s vendor ticking every millisecond on `drive_bus`.
-pub fn track<S, M, D, C>(sensor_bus: S, motor_bus: M, mut drive_bus: D, codec: C) -> Tracked
+pub fn track<S, M, D, C>(sensor_bus: S, motor_bus: M, drive_bus: D, codec: C) -> Tracked
+where
+    S: FrameBus,
+    M: CommandBus,
+    D: FrameBus + Send + 'static,
+    C: JointCodec + DriveSide + Copy + Send + 'static,
+{
+    track_scheduled(
+        sensor_bus,
+        motor_bus,
+        drive_bus,
+        codec,
+        Schedule::EVERY_CYCLE,
+    )
+}
+
+/// [`track`] with the joints commanded in the cycles of `schedule` instead of every cycle.
+pub fn track_scheduled<S, M, D, C>(
+    sensor_bus: S,
+    motor_bus: M,
+    mut drive_bus: D,
+    codec: C,
+    schedule: Schedule<3>,
+) -> Tracked
 where
     S: FrameBus,
     M: CommandBus,
@@ -51,8 +78,11 @@ where
         })
     };
     let hz = 500.0;
-    let mut sensor = CanSensor::<_, _, 3>::new(sensor_bus, codec, Duration::from_millis(2));
-    let mut motor = CanMotor::<_, _, 3>::new(motor_bus, codec).with_modes(MODES);
+    let mut sensor = CanSensor::<_, _, 3>::new(sensor_bus, codec, Duration::from_millis(2))
+        .with_schedule(&schedule);
+    let mut motor = CanMotor::<_, _, 3>::new(motor_bus, codec)
+        .with_modes(MODES)
+        .with_schedule(schedule);
     sensor
         .wait_for_feedback(Duration::from_secs(2))
         .expect("first feedback");

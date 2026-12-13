@@ -226,10 +226,20 @@ impl BusBudget {
 
     /// Worst-case responses of axes with different traffic sharing this bus, one entry per axis in the order given (which is also their priority: the first wins arbitration), or [`Overloaded`].
     pub fn responses_mixed(&self, axes: &[&AxisTraffic]) -> Result<Vec<Responses>, Overloaded> {
+        self.responses_slot(axes, &vec![true; axes.len()])
+    }
+
+    /// [`Self::responses_mixed`] for one cycle of a slot schedule: only the axes with `due[i]` send their command (the rest keep their background streams and answer `Duration::ZERO` for the command), so commands scheduled in other slots add no queuing.
+    pub fn responses_slot(
+        &self,
+        axes: &[&AxisTraffic],
+        due: &[bool],
+    ) -> Result<Vec<Responses>, Overloaded> {
         let bit = f64::from(self.bitrate_bps).recip();
         let set: Vec<(f64, f64)> = axes
             .iter()
-            .flat_map(|t| t.background.iter().chain([&t.command]))
+            .zip(due)
+            .flat_map(|(t, &d)| t.background.iter().chain(d.then_some(&t.command)))
             .map(|s| {
                 (
                     self.equivalent_bits_for(s.len, s.extended) * bit,
@@ -240,12 +250,17 @@ impl BusBudget {
         let secs = Duration::from_secs_f64;
         let mut next = 0;
         axes.iter()
-            .map(|t| {
+            .zip(due)
+            .map(|(t, &d)| {
                 let background = (0..t.background.len())
                     .map(|k| response(&set, next + k, bit).map(secs))
                     .collect::<Result<Vec<_>, _>>()?;
-                let command = secs(response(&set, next + background.len(), bit)?);
-                next += background.len() + 1;
+                let command = if d {
+                    secs(response(&set, next + background.len(), bit)?)
+                } else {
+                    Duration::ZERO
+                };
+                next += background.len() + usize::from(d);
                 Ok(Responses {
                     command,
                     background,
