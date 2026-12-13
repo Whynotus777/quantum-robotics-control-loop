@@ -83,8 +83,6 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     pub fn sharded(buses: Vec<B>, codec: C, timeout: Duration) -> Self {
         const { assert!(N > 0 && N <= MAX_JOINTS) };
         assert!(!buses.is_empty(), "a sensor needs a bus");
-        let mut buses = buses;
-        buses.iter_mut().for_each(FrameBus::ignore_own_frames);
         let now = buses[0].now();
         Self {
             since: now,

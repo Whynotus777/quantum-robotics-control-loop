@@ -173,19 +173,16 @@ fn a_frame_carries_the_kernels_arrival_stamp_not_the_read_time() {
     );
 }
 
-/// An AK command whose position high byte equals the driver id is byte-compatible with a reply, so a sensor socket that hears the host's own commands would take it for feedback.
+/// An AK command whose position high byte equals the driver id is byte-compatible with a reply, so a sensor on its own socket, which is
+/// looped the host's commands, takes it for feedback; a sensor whose socket the host transmits through does not receive its own sends.
 #[test]
 #[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
 fn the_sensor_socket_does_not_take_the_hosts_own_ak_command_for_feedback() {
     use quantum_control_core::can::cubemars::{Gains, Range};
-    use quantum_control_core::can::{Ak, ControlMode, JointCodec, JointCommand, Rx};
+    use quantum_control_core::can::{Ak, ControlMode, DriveSide, JointCodec, JointCommand, Rx};
 
     let codec = Ak::<1>::new([1], Range::AK70_10, Gains::default()).unwrap();
     let filters = [RxFilter { id: 1, mask: 0x7FF }];
-    let mut sensor = CanSensor::<_, _, 1>::new(bus(&filters), codec, Duration::from_millis(20));
-    let mut host = bus(&[]);
-    let mut drive = bus(&[RxFilter { id: 1, mask: 0x7FF }]);
-
     // Position -12.402 rad packs to 0x0100: the command starts with 0x01, the driver id.
     let command = codec.encode_command(
         0,
@@ -201,21 +198,41 @@ fn the_sensor_socket_does_not_take_the_hosts_own_ak_command_for_feedback() {
         "the codec alone cannot tell this command from a reply"
     );
 
+    // Old wiring: the host sends from a socket of its own, and the sensor socket is looped the command.
+    let mut old_sensor = CanSensor::<_, _, 1>::new(bus(&filters), codec, Duration::from_millis(20));
+    let mut separate_host = bus(&[]);
+    separate_host.send(&command).unwrap();
+    let old = old_sensor.read();
+    assert!(
+        old.is_ok(),
+        "expected the old wiring to mistake the command for feedback: {old:?}"
+    );
+    println!(
+        "separate sockets: the sensor read the host's own command as feedback: {:?}",
+        old.unwrap().values
+    );
+    drop((old_sensor, separate_host));
+
+    // New wiring: the host transmits through a handle of the sensor's socket.
+    let sensor_bus = bus(&filters);
+    let mut host = sensor_bus.try_clone().unwrap();
+    let mut sensor = CanSensor::<_, _, 1>::new(sensor_bus, codec, Duration::from_millis(20));
+    let mut drive = bus(&filters);
     host.send(&command).unwrap();
     let seen = drive
         .recv(Duration::from_millis(100))
         .unwrap()
-        .expect("the drive hears the command");
-    assert_eq!(seen.id, 1);
-    let read = sensor.read();
+        .expect("the drive still hears the command");
+    assert_eq!(seen, command);
+    let new = sensor.read();
     assert!(
-        read.is_err(),
-        "the sensor read the host's own command as feedback: {read:?}"
+        new.is_err(),
+        "the sensor read the host's own command as feedback: {new:?}"
     );
+    println!("shared socket: the sensor did not receive the host's command");
 
-    // A reply that the drive sends still reaches the sensor, even though it is a local frame on vcan.
-    let reply = <Ak<1> as quantum_control_core::can::DriveSide>::encode_feedback(
-        &codec,
+    // A reply that the drive sends still reaches the sensor.
+    let reply = codec.encode_feedback(
         0,
         &JointFeedback {
             position_rad: 0.5,

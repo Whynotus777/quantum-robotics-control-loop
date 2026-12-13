@@ -89,9 +89,6 @@ pub trait FrameBus {
         Instant::now()
     }
 
-    /// Called by [`CanSensor`] on its buses: a bus that can tell frames this process sent from frames a drive sent stops delivering the former.
-    fn ignore_own_frames(&mut self) {}
-
     /// Next frame from any of `buses` with its arrival time and bus (the first bus with one waiting), within `timeout`. The
     /// default polls every bus in turn with short sleeps; implementations that can wait on all of them at once should override it.
     fn recv_many_stamped(buses: &mut [Self], timeout: Duration) -> Result<Option<Arrival>, IoError>

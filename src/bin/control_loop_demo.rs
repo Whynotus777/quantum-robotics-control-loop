@@ -158,13 +158,18 @@ fn run_over<C: quantum_control_core::can::JointCodec + Copy>(
         .map(|(id, mask)| RxFilter { id, mask })
         .collect();
     // The motor socket only transmits.
-    let mut sensor = CanSensor::<_, _, JOINTS>::new(open(&filters), codec, cfg.period() / 4);
+    let sensor_bus = open(&filters);
+    let motor_bus = sensor_bus
+        .try_clone()
+        .unwrap_or_else(|e| panic!("clone {ifname}: {e}"));
+    let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec, cfg.period() / 4);
     if let Some(d) = detection {
         sensor = sensor
             .with_health_timeout(d.heartbeat_timeout())
             .with_feedback_timeout(d.estimate_timeout());
     }
-    let mut motor = CanMotor::<_, _, JOINTS>::new(open(&[]), codec);
+    // The motor transmits through the sensor's own socket, so the sensor never hears the host's commands (AK commands share the reply id).
+    let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec);
     // Startup: the drives may not have streamed yet, and a read waits only a quarter period, so wait (bounded) for the first feedback.
     if let Err(e) = sensor.wait_for_feedback(STARTUP_TIMEOUT) {
         eprintln!("CAN startup on {ifname}: {}", e.kind);

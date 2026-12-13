@@ -1,35 +1,14 @@
 //! Linux SocketCAN raw-socket [`FrameBus`] with nonblocking send and a `ppoll` receive timeout, so real CAN hardware is driven with no allocation and bounded waits on the hot path.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{poll_many, Arrival, Frame, FrameBus};
 use crate::traits::IoError;
-
-/// Frames this process sent and no sensor socket has matched yet, oldest first.
-static SENT: Mutex<VecDeque<(u32, Frame)>> = Mutex::new(VecDeque::new());
-const SENT_CAPACITY: usize = 256;
-
-/// Removes one recorded send of `frame` on interface `ifindex`, if there is one: the frame is then an echo of it.
-fn take_sent(ifindex: u32, frame: &Frame) -> bool {
-    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-    match sent.iter().position(|&(i, f)| i == ifindex && f == *frame) {
-        Some(at) => {
-            sent.remove(at);
-            true
-        }
-        None => false,
-    }
-}
-
-/// MSG_DONTROUTE in the flags of a received CAN frame: it was sent by a local socket, not received from the bus.
-const LOCAL_FRAME: i32 = libc::MSG_DONTROUTE;
 
 /// Kernel receive filter: a frame is delivered when `frame.id & mask == id & mask`.
 #[derive(Debug, Clone, Copy)]
@@ -40,12 +19,6 @@ pub struct RxFilter {
 
 pub struct SocketBus {
     fd: OwnedFd,
-    /// Interface index, to tell frames of different interfaces apart in the record of sent frames.
-    ifindex: u32,
-    /// Opened transmit-only (no filters), as the host's command socket is: its sends are recorded so sensor sockets can recognise their echoes.
-    records_sends: bool,
-    /// Set on a sensor socket: drop frames that this process sent on the same interface (see [`SocketBus::ignore_own_frames`]).
-    ignore_own: bool,
     /// When this bus last had a frame taken by `recv_many` (a counter shared by the buses read together): the least recently served ready bus goes first.
     served: u64,
     /// Frames that arrived without a kernel timestamp and were stamped with the read time instead.
@@ -78,7 +51,7 @@ impl SocketBus {
         let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         stamp_arrivals(&a)?;
         stamp_arrivals(&b)?;
-        Ok((Self::new(a, 0), Self::new(b, 0)))
+        Ok((Self::new(a), Self::new(b)))
     }
 
     /// Opens a nonblocking raw CAN socket on `ifname` (e.g. `can0`, `vcan0`) that receives only frames
@@ -133,15 +106,7 @@ impl SocketBus {
             )
         })?;
         stamp_arrivals(&fd)?;
-        let mut bus = Self::new(fd, ifindex);
-        bus.records_sends = filters.is_empty();
-        Ok(bus)
-    }
-
-    /// Stops this socket from delivering frames that sockets of this process sent on the same interface. SocketCAN loops every sent frame back to the other local sockets, so a sensor socket would otherwise hear the host's own commands, which for the AK drives share the id and can share the bytes of a reply. Frames sent by other processes on this host still arrive, as does everything a drive sends over a real bus.
-    pub fn ignore_own_frames(mut self) -> Self {
-        self.ignore_own = true;
-        self
+        Ok(Self::new(fd))
     }
 }
 
@@ -169,15 +134,17 @@ const EFF_MASK: u32 = 0x1FFF_FFFF;
 const MAX_POLLED: usize = 8;
 
 impl SocketBus {
-    fn new(fd: OwnedFd, ifindex: u32) -> Self {
+    fn new(fd: OwnedFd) -> Self {
         Self {
             fd,
-            ifindex,
-            ignore_own: false,
-            records_sends: false,
             served: 0,
             unstamped: Cell::new(0),
         }
+    }
+
+    /// A second handle on the same socket, sharing its receive queue and its identity. SocketCAN does not loop a socket's own sends back to itself (CAN_RAW_RECV_OWN_MSGS is off by default), so a motor that transmits through a handle of the sensor's socket cannot have its commands delivered to the sensor, which separate sockets on one interface would allow.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self::new(self.fd.try_clone()?))
     }
 
     /// How many frames so far carried no kernel arrival stamp (zero on a socket whose `SO_TIMESTAMPNS` works).
@@ -185,20 +152,8 @@ impl SocketBus {
         self.unstamped.get()
     }
 
-    /// The next frame that is not an echo of one this process sent, or None if none is waiting.
-    fn read_kept(&self) -> Result<Option<(Frame, Instant)>, IoError> {
-        loop {
-            let Some((frame, at, local)) = self.read_frame()? else {
-                return Ok(None);
-            };
-            if !(self.ignore_own && local && take_sent(self.ifindex, &frame)) {
-                return Ok(Some((frame, at)));
-            }
-        }
-    }
-
     /// Reads one waiting frame without blocking, with the instant the kernel received it (the read time if it did not say).
-    fn read_frame(&self) -> Result<Option<(Frame, Instant, bool)>, IoError> {
+    fn read_frame(&self) -> Result<Option<(Frame, Instant)>, IoError> {
         // SAFETY: all-zero is a valid `can_frame` and `msghdr`.
         let (mut raw, mut msg): (libc::can_frame, libc::msghdr) = unsafe { std::mem::zeroed() };
         let size = size_of::<libc::can_frame>();
@@ -226,7 +181,6 @@ impl SocketBus {
                     self.unstamped.set(self.unstamped.get() + 1);
                     Instant::now()
                 }),
-                msg.msg_flags & LOCAL_FRAME != 0,
             ))),
             _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Ok(None),
             _ => Err(IoError {
@@ -267,18 +221,7 @@ fn arrival_time(msg: &libc::msghdr) -> Option<Instant> {
 }
 
 impl FrameBus for SocketBus {
-    fn ignore_own_frames(&mut self) {
-        self.ignore_own = self.ifindex != 0;
-    }
-
     fn send(&mut self, frame: &Frame) -> Result<(), IoError> {
-        if self.ifindex != 0 && self.records_sends {
-            let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-            if sent.len() == SENT_CAPACITY {
-                sent.pop_front();
-            }
-            sent.push_back((self.ifindex, *frame));
-        }
         // SAFETY: all-zero is a valid `can_frame`.
         let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
         raw.can_id = if frame.extended {
@@ -352,7 +295,7 @@ impl FrameBus for SocketBus {
             .min_by_key(|&i| buses[i].served)
         {
             pfds[i].revents = 0;
-            if let Some((frame, at)) = buses[i].read_kept()? {
+            if let Some((frame, at)) = buses[i].read_frame()? {
                 buses[i].served = buses.iter().map(|b| b.served).max().unwrap_or(0) + 1;
                 return Ok(Some(Arrival { frame, at, bus: i }));
             }
