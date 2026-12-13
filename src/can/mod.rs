@@ -278,6 +278,10 @@ pub trait DriveSide {
     fn feedback_due(&self) -> bool {
         true
     }
+    /// A host frame that sets the drive's communication-interruption protection time: the joint and the time in ms (0 disables); none by default.
+    fn watchdog(&self, _f: &Frame) -> Option<(usize, u32)> {
+        None
+    }
     /// Time-driven behaviour at bus time 'now', asked once per tick: frames to send (heartbeats) and commands the drive gives itself (a safety stop after the host went silent).
     fn on_tick(&self, _now: Instant) -> (Vec<Frame>, Vec<DriveMsg>) {
         (Vec::new(), Vec::new())

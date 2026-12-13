@@ -28,6 +28,8 @@ const COMMAND_BASE: u32 = 0x140;
 const REPLY_BASE: u32 = 0x240;
 const CMD_STATUS_2: u8 = 0x9C;
 const CMD_SHUTDOWN: u8 = 0x80;
+/// Communication interruption protection time setting (protocol V4.3 section 2.31): data[4..8] is the time in ms, little-endian; 0 disables it; the drive replies with the same frame.
+const CMD_WATCHDOG: u8 = 0xB3;
 const CMD_TORQUE: u8 = 0xA1;
 const CMD_SPEED: u8 = 0xA2;
 const CMD_POSITION: u8 = 0xA4;
@@ -98,6 +100,17 @@ impl<const N: usize> Rmd<N> {
             command: stream,
             background: vec![stream],
         }
+    }
+
+    /// The frame that makes joint 'joint' cut its output when no CAN frame has reached it for 'ms' ms (0 disables), and the reply to expect: the same data under the reply id.
+    pub fn encode_watchdog(&self, joint: usize, ms: u32) -> (Frame, Frame) {
+        let data = ms.to_le_bytes();
+        let sent = frame(self.command_id(joint), CMD_WATCHDOG, [0, 0], data);
+        let reply = Frame {
+            id: self.reply_id(joint),
+            ..sent
+        };
+        (sent, reply)
     }
 
     fn centi_amps(&self, torque_nm: f64) -> [u8; 2] {
@@ -193,9 +206,25 @@ impl<const N: usize> DriveSide for Rmd<N> {
         }
     }
 
+    fn watchdog(&self, f: &Frame) -> Option<(usize, u32)> {
+        let joint = (0..N).find(|&j| self.command_id(j) == f.id)?;
+        (f.len == 8 && f.data[0] == CMD_WATCHDOG).then(|| {
+            (
+                joint,
+                u32::from_le_bytes([f.data[4], f.data[5], f.data[6], f.data[7]]),
+            )
+        })
+    }
+
     /// The read-status-1 reply (0x9A) a bus scan asks for: temperature, no error flags.
     fn respond(&self, f: &Frame) -> Option<Frame> {
         let joint = (0..N).find(|&j| self.command_id(j) == f.id)?;
+        if f.len == 8 && f.data[0] == CMD_WATCHDOG {
+            return Some(Frame {
+                id: self.reply_id(joint),
+                ..*f
+            });
+        }
         (f.len == 8 && f.data[0] == 0x9A).then(|| Frame {
             id: self.reply_id(joint),
             len: 8,

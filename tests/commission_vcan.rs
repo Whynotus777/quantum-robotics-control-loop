@@ -151,9 +151,9 @@ fn the_binary_commissions_each_simulated_vendor_on_vcan() {
     {
         let _drives = start("rmd", [1, 2, 3]);
         let (code, doc) = commission("rmd", "rmd", 3, &[]);
-        // An RMD drive offers no host-silence reaction this crate can configure or observe, so commissioning cannot pass.
-        assert_eq!((code, doc["verdict"].as_str()), (1, Some("fail")), "{doc}");
-        expect(&doc, &all("skipped", "unsupported"));
+        // The RMD drive takes the protection time (0xB3) and cuts its output when the host goes silent.
+        assert_eq!((code, doc["verdict"].as_str()), (0, Some("pass")), "{doc}");
+        expect(&doc, &all("pass", "pass"));
     }
     {
         let _drives = start("odrive", [1, 2, 3]);

@@ -12,4 +12,6 @@ One JSON object written by `commission --json`, in the event log's conventions: 
 | confirmed | `typed` (operator typed y), `assumed_yes` (`--yes`, CI only) or `none` |
 | stages | in order: scan, firmware, configure, confirm, jog, host_silence, safe_stop; each has `stage`, `status` (`pass`, `fail`, `skipped`, `unsupported`), `detail` and per-joint `joints` (`joint`, `id`, `status`, `detail`) |
 
-A drive that offers no host-silence reaction this crate can configure or observe (RMD today) reports `unsupported` for `host_silence` and the verdict is `fail`: commissioning does not pass what it could not prove. A jog that moves a joint less than 0.02 rad fails, so a joint that never moved cannot pass. Nothing here was run on real hardware.
+Host silence is proven per vendor: CiA 402 drives quick-stop by themselves after the consumer time; RMD drives are given a 200 ms communication-interruption protection time (command 0xB3, protocol V4.3 section 2.31) and must echo it and then slow to under half their speed after 700 ms of silence. A drive that offers no such reaction reports `unsupported` and the verdict is `fail`: commissioning does not pass what it could not prove. The RMD protection time stays set in the drive, so the host must then keep commanding it faster than every 200 ms.
+
+A jog that moves a joint less than 0.02 rad fails, so a joint that never moved cannot pass. Nothing here was run on real hardware.

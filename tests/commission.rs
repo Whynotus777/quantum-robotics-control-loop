@@ -1,14 +1,12 @@
 //! Commissioning on simulated buses in virtual time: a CiA 402 bus passes every stage, an RMD bus fails only the host-silence proof it cannot offer, and refusals (an unknown node, a declined confirm) stop before anything moves.
 
-use std::time::Duration;
-
 use quantum_control_core::can::cia402::Units;
 use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
 use quantum_control_core::can::sim_cia402::SimCia402;
 use quantum_control_core::can::sim_drive::SimDrive;
 use quantum_control_core::can::stepped::{StepBus, StepWorld};
-use quantum_control_core::can::{DriveSide, Rmd};
+use quantum_control_core::can::{DriveMsg, DriveSide, Frame, JointFeedback, Rmd};
 use quantum_control_core::commission::{run, Options, Report, Site, Verdict};
 
 struct Sim(StepWorld<3>);
@@ -165,7 +163,7 @@ fn an_unknown_node_on_the_bus_is_refused() {
 }
 
 #[test]
-fn an_rmd_bus_fails_only_the_host_silence_proof_it_cannot_offer() {
+fn an_rmd_bus_sets_the_protection_time_and_proves_the_drive_cuts_its_output() {
     let layout = layout("rmd", "");
     let r = commission(
         Box::new(Rmd::new([1, 2, 3], RMD_X8_NM_PER_A, 0).unwrap()),
@@ -173,21 +171,57 @@ fn an_rmd_bus_fails_only_the_host_silence_proof_it_cannot_offer() {
         true,
         false,
     );
-    let status = |n| stage(&r, n).status;
-    use quantum_control_core::commission::Status::{Pass, Skipped, Unsupported};
     assert_eq!(
-        [
-            status("scan"),
-            status("firmware"),
-            status("configure"),
-            status("jog"),
-            status("host_silence"),
-            status("safe_stop")
-        ],
-        [Pass, Pass, Skipped, Pass, Unsupported, Pass],
+        (r.verdict(), r.exit_code()),
+        (Verdict::Pass, 0),
         "{}",
         r.to_json()
     );
-    assert_eq!((r.verdict(), r.exit_code()), (Verdict::Fail, 1));
-    let _ = Duration::ZERO;
+    assert!(stage(&r, "configure").joints[0].detail.contains("200 ms"));
+    assert!(stage(&r, "host_silence").joints[0]
+        .detail
+        .contains("output cut by itself"));
+}
+
+/// An RMD drive that echoes the protection-time command but never acts on it.
+struct Deaf(Rmd<3>);
+
+impl DriveSide for Deaf {
+    fn decode_host(&self, f: &Frame) -> Option<DriveMsg> {
+        self.0.decode_host(f)
+    }
+    fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
+        self.0.encode_feedback(joint, fb)
+    }
+    fn respond(&self, f: &Frame) -> Option<Frame> {
+        self.0.respond(f)
+    }
+}
+
+#[test]
+fn an_rmd_drive_that_ignores_the_protection_time_fails_the_host_silence_proof() {
+    let layout = layout("rmd", "");
+    let r = commission(
+        Box::new(Deaf(Rmd::new([1, 2, 3], RMD_X8_NM_PER_A, 0).unwrap())),
+        &layout,
+        true,
+        false,
+    );
+    let (silence, drill) = (stage(&r, "host_silence"), stage(&r, "safe_stop"));
+    assert_eq!(
+        (r.verdict(), r.exit_code()),
+        (Verdict::Fail, 1),
+        "{}",
+        r.to_json()
+    );
+    assert_eq!(
+        silence.status,
+        quantum_control_core::commission::Status::Fail
+    );
+    assert!(
+        silence.joints[0].detail.contains("still turning"),
+        "{}",
+        silence.joints[0].detail
+    );
+    assert_eq!(drill.status, quantum_control_core::commission::Status::Pass);
 }

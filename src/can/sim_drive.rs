@@ -31,6 +31,10 @@ pub struct SimDrive<const N: usize> {
     target: [JointCommand; N],
     /// Per joint, the torque (N m) a jammed mechanism makes the drive draw while the joint is pinned against a stop; 0 for none.
     jam_nm: [f64; N],
+    /// Per joint, the communication-interruption protection time the host configured (0: none), the time since the drive last heard that joint's command, and when the last tick ran.
+    watchdog: [Duration; N],
+    quiet: [Duration; N],
+    last_tick: Option<Instant>,
     /// The plant's time is set by the caller through set_time, not read from the bus.
     manual_time: bool,
 }
@@ -44,6 +48,9 @@ impl<const N: usize> SimDrive<N> {
             sensor: SimSensor::new(plant),
             target: [JointCommand::default(); N],
             jam_nm: [0.0; N],
+            watchdog: [Duration::ZERO; N],
+            quiet: [Duration::ZERO; N],
+            last_tick: None,
             manual_time: false,
         }
     }
@@ -94,18 +101,29 @@ impl<const N: usize> SimDrive<N> {
         for f in &frames {
             bus.send(f)?;
         }
+        let now = bus.now();
+        let elapsed = self
+            .last_tick
+            .replace(now)
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let mut heard = [false; N];
         for msg in commands {
             if let DriveMsg::Command(j, c) = msg {
                 self.target[j] = c;
             }
         }
         while let Some(frame) = bus.recv(Duration::ZERO)? {
+            if let Some((j, ms)) = self.side.watchdog(&frame).filter(|w| w.0 < N) {
+                self.watchdog[j] = Duration::from_millis(u64::from(ms));
+                heard[j] = true;
+            }
             if let Some(reply) = self.side.respond(&frame) {
                 bus.send(&reply)?;
             }
             match self.side.decode_host(&frame) {
                 Some(DriveMsg::Command(j, c)) if j < N => {
                     self.target[j] = c;
+                    heard[j] = true;
                     // Like a real drive, a command after a shutdown runs the motor again.
                     if let Ok(mut plant) = self.motor.0.lock() {
                         plant.estopped = false;
@@ -113,6 +131,17 @@ impl<const N: usize> SimDrive<N> {
                 }
                 Some(DriveMsg::Estop(_)) => self.motor.emergency_stop()?,
                 _ => {}
+            }
+        }
+        for (j, heard) in heard.into_iter().enumerate() {
+            self.quiet[j] = if heard {
+                Duration::ZERO
+            } else {
+                self.quiet[j] + elapsed
+            };
+            // A drive whose protection time has run out cuts its output until the host commands it again.
+            if !self.watchdog[j].is_zero() && self.quiet[j] >= self.watchdog[j] {
+                self.target[j] = JointCommand::torque(0.0);
             }
         }
         let s = self.sensor.read()?;
