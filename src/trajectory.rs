@@ -236,7 +236,7 @@ impl<const N: usize> Follower<N> {
         let t0 = *self.started.get_or_insert(s.captured_at);
         let t = s.captured_at.saturating_duration_since(t0).as_secs_f64();
         let r = self.plan.sample(t, &mut self.cursor);
-        let log = self.tick % self.log_every == 0;
+        let log = matches!(self.tick % self.log_every, 0);
         // Once any trigger has stopped the loop the reference runs on without the joints, which is no new breach.
         let stopped = self.shared.tripped().is_some();
         self.tick += 1;
