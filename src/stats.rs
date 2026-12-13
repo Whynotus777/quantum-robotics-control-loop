@@ -8,6 +8,12 @@ pub struct LoopStats {
     pub jitter_ns: Vec<u64>,
     /// Time spent doing sensor->control->motor work (ns).
     pub exec_ns: Vec<u64>,
+    /// Thread CPU time per cycle (ns); empty unless the loop ran with `cpu_time`.
+    pub compute_ns: Vec<u64>,
+    /// Cycles whose output was held at the last safe command by the overrun policy.
+    pub held_cycles: u64,
+    /// Longest run of consecutive overruns.
+    pub longest_overrun_streak: u64,
     /// Cycles whose work finished after the next release time (deadline miss).
     pub overruns: u64,
     /// Cycles that started more than one period late (skipped releases).
@@ -26,6 +32,13 @@ pub struct StatsSummary {
     pub exec_p50_us: f64,
     pub exec_p99_us: f64,
     pub exec_max_us: f64,
+    /// False unless thread CPU time was recorded; the `compute_*` fields are then zero.
+    pub compute_measured: bool,
+    pub compute_p50_us: f64,
+    pub compute_p99_us: f64,
+    pub compute_max_us: f64,
+    pub held_cycles: u64,
+    pub longest_overrun_streak: u64,
     pub overruns: u64,
     pub late_starts: u64,
 }
@@ -56,6 +69,16 @@ impl LoopStats {
         }
     }
 
+    /// Also record thread CPU time per cycle, in a buffer sized for `n` cycles.
+    pub fn with_compute(mut self, n: usize) -> Self {
+        self.compute_ns = prefaulted(n);
+        self
+    }
+
+    pub fn record_compute(&mut self, cpu: Duration) {
+        self.compute_ns.push(cpu.as_nanos() as u64);
+    }
+
     pub fn record(&mut self, jitter: Duration, exec: Duration, period: Duration) {
         self.cycles += 1;
         self.jitter_ns.push(jitter.as_nanos() as u64);
@@ -73,8 +96,10 @@ impl LoopStats {
         let w = warmup.min(self.jitter_ns.len());
         let mut j = self.jitter_ns[w..].to_vec();
         let mut e = self.exec_ns[w..].to_vec();
+        let mut c = self.compute_ns[w.min(self.compute_ns.len())..].to_vec();
         j.sort_unstable();
         e.sort_unstable();
+        c.sort_unstable();
         StatsSummary {
             cycles: self.cycles,
             jitter_min_us: j.first().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
@@ -85,6 +110,12 @@ impl LoopStats {
             exec_p50_us: pct(&e, 0.50),
             exec_p99_us: pct(&e, 0.99),
             exec_max_us: e.last().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
+            compute_measured: !c.is_empty(),
+            compute_p50_us: pct(&c, 0.50),
+            compute_p99_us: pct(&c, 0.99),
+            compute_max_us: c.last().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
+            held_cycles: self.held_cycles,
+            longest_overrun_streak: self.longest_overrun_streak,
             overruns: self.overruns,
             late_starts: self.late_starts,
         }
@@ -108,6 +139,20 @@ impl std::fmt::Display for StatsSummary {
             "cycle exec   (us) : p50 {:.1}  p99 {:.1}  max {:.1}",
             self.exec_p50_us, self.exec_p99_us, self.exec_max_us
         )?;
+        if self.compute_measured {
+            writeln!(
+                f,
+                "cycle cpu    (us) : p50 {:.1}  p99 {:.1}  max {:.1}   (thread CPU time)",
+                self.compute_p50_us, self.compute_p99_us, self.compute_max_us
+            )?;
+        }
+        if self.longest_overrun_streak > 0 {
+            writeln!(
+                f,
+                "overrun policy    : {} cycles held, longest streak {}",
+                self.held_cycles, self.longest_overrun_streak
+            )?;
+        }
         write!(
             f,
             "overruns          : {}   late starts (>= 1 period): {}",

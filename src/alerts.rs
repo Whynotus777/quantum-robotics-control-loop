@@ -55,6 +55,7 @@ pub fn evaluate(summary: &StatsSummary, rules: &AlertRules) -> Vec<Alert> {
             rules.jitter_p99_us_max,
         ),
         ("exec_p99_us", summary.exec_p99_us, rules.exec_p99_us_max),
+        ("overrun_hold", summary.held_cycles as f64, 0.0),
         (
             "deadline_miss_rate",
             miss_rate,
@@ -114,6 +115,22 @@ mod tests {
             ..quiet()
         };
         assert_eq!(rules_fired(&s), ["exec_p99_us"]);
+    }
+
+    #[test]
+    fn any_held_cycle_raises_the_overrun_hold_alert() {
+        let s = StatsSummary {
+            held_cycles: 3,
+            ..quiet()
+        };
+        let alerts = evaluate(&s, &rules());
+        assert_eq!(
+            alerts
+                .iter()
+                .map(|a| (a.rule, a.value, a.limit))
+                .collect::<Vec<_>>(),
+            [("overrun_hold", 3.0, 0.0)]
+        );
     }
 
     #[test]

@@ -59,3 +59,4 @@ jobs:
           cargo run --release --bin control_loop_demo -- --sim-odrive soak --sim-seconds 20 --k 4 --jsonl "$RUNNER_TEMP/r.jsonl"
           jq -e '.schema == "control.loop_report/1" and .cores' "$RUNNER_TEMP/r.jsonl"
           jq -e 'select(.event == "demo" and .estop_reason == "SensorError")' "$RUNNER_TEMP/r.jsonl"
+          jq -e 'select(.event == "soak") | .compute_p99_us != null and .held_cycles != null and .longest_overrun_streak != null' "$RUNNER_TEMP/r.jsonl"

@@ -9,7 +9,7 @@ robotics OS. All I/O in this repo is **simulated**; no hardware has been touched
 ## Quickstart
 
 ```bash
-cargo test --all-targets -- --test-threads=1      # 110 tests (serial: some measure wall-clock timing)
+cargo test --all-targets -- --test-threads=1      # 124 tests (serial: some measure wall-clock timing)
 cargo run --release --bin control_loop_demo        # 3-joint demo, 500 Hz
 cargo run --release --example step_response        # closed-loop step response + metrics
 cargo run --release --example jitter_soak -- --seconds 60 --jsonl run.jsonl   # --jsonl works on all three runners
@@ -110,15 +110,17 @@ The watchdog latches until `Watchdog::reset()`. It trips on:
 |---|---|
 | `StaleSensor` | Time since the last *fresh* sample exceeds `sensor_timeout` (**10 ms**). A sample is fresh only if its sequence number changed, so a frozen sensor goes stale. |
 | `SensorError` / `MotorError` | `read()` / `write()` returned `Err`. |
-| `DeadlineMisses` | More than `max_consecutive_overruns` (**5**) cycles in a row finished after the next release. |
+| `DeadlineMisses` | More than `max_consecutive_overruns` M (**5**) cycles in a row finished after the next release. |
 | `NonFiniteCommand` | The controller produced NaN or infinity. |
 | `External` | `Watchdog::trip(EstopReason::External)`. |
+
+**Overrun policy.** From `hold_after_overruns` N (**2**) consecutive overruns until the next on-time cycle, the loop outputs the last safe command (the last one that passed the filter) instead of the fresh one, because a late cycle acts on stale timing; the run then raises an `overrun_hold` alert and the JSONL report carries `held_cycles` and `longest_overrun_streak`. Past M it e-stops, and the e-stop is sent to the motor even when the loop ends on that cycle. `u64::MAX` disables holding; `--hold-after N` and `--max-overruns M` set both on the demo.
 
 On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_stop()` is called **once**; no further writes are made. With `run_after_estop: true` (default) the loop keeps cycling to the end of its duration; with `false` it exits at the e-stop. In normal operation commands are clamped to `±max_command` (5.0) and `max_delta_per_cycle` (1.0).
 
 ## Verification
 
-110 tests (plus 1 ignored vcan test), all passing locally and in CI:
+124 tests (plus 1 ignored vcan test), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -129,7 +131,9 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/scenarios.rs` | 10 | 6-joint arm with disturbance and fault injection (below). |
 | `src/report.rs`, `src/alerts.rs`, `src/can/generic.rs` | 17 | JSONL report round trip (every field, nulls, escaping), host-file parsing, fsync append, one test per alert rule, and the CAN frame codec: documented bytes, round trips within half a count, saturation, rejected foreign frames. |
 | `src/can/odrive.rs` | 16 | ODrive golden frames: Set_Axis_State and Set_Input_Vel bytes from the ODrive docs, Set_Input_Torque, Set_Input_Pos, Estop and Set_Controller_Mode from the documented field tables, the docs' candump heartbeats, error-bit heartbeats, non-finite estimates, ignored foreign frames, node-id validation, Clear_Errors and arm frames, and the drive-side decode and encode used by the simulator. |
-| `src/rt.rs` | 5 | Real-time mode: denied steps are reported and never fatal, pinning skipped without SCHED_FIFO, pinning restricts the CPU mask, the absolute sleep wakes at the deadline and not before, a past deadline returns at once. |
+| `tests/no_alloc.rs` | 3 | A counting global allocator over whole ticks in steady state (wake-up, sense, control, safety, actuate, accounting): zero allocations on the simulated plant, through the ODrive codec and in-memory bus, and with telemetry attached. |
+| `tests/overrun_policy.rs` | 8 | The N-hold / M-e-stop policy on the watchdog (thresholds, recovery, disabled, latched) and in the loop with injected slow ticks, on the sim plant and against the simulated ODrive: held commands equal the last safe one, the alert and JSONL fields appear, the e-stop reaches the motor and the drive. |
+| `src/rt.rs` | 6 | Real-time mode: denied steps are reported and never fatal, pinning skipped without SCHED_FIFO, pinning restricts the CPU mask, the absolute sleep wakes at the deadline and not before, a past deadline returns at once, thread CPU time counts work but not sleep. |
 | `src/step.rs` | 2 | Rise, overshoot and settling metrics of a known trace, and no rise time for a response that never rises. |
 | `tests/can_bus.rs` | 10 | CAN sensor and motor over the in-memory bus: fresh samples, read timeout returning a stale sample, drive fault, ignored foreign frames, one torque frame per joint, idempotent e-stop, the loop running clean, and feedback that stops tripping `StaleSensor` with one e-stop frame per joint, and an ODrive axis error in a heartbeat tripping the same e-stop. |
 | `tests/sim_odrive.rs` | 8 | The simulated drive (idle until armed, axis error and Clear_Errors, latched Estop, rates and drops), then the loop through the ODrive codec: step response against the direct-sim path, a compressed soak with jitter and lost frames, heartbeat-loss e-stop with latency, axis-error e-stop with latency. |
@@ -149,13 +153,25 @@ The loop tests use a config that never e-stops on late cycles, so they stay vali
 
 ## Reports and alerts
 
-`control_loop_demo`, `step_response` and `jitter_soak` take `--jsonl <path>` and append one fsync'd line of schema `control.loop_report/1`: timestamp, event, git sha (`GIT_SHA` at build time), CPU, cores, 1-minute load average, achieved rate, jitter p50/p99/max, execution p99, deadline misses and e-stop reason. Stdout stays human-readable. After each run, `alerts::evaluate` warns on stderr (JSON lines) when jitter p99, execution p99 or the deadline-miss rate pass `AlertRules`; this is separate from the fatal consecutive-overrun e-stop. `TelemetrySample` fields carry units (`position_rad`, `command_nm`).
+`control_loop_demo`, `step_response` and `jitter_soak` take `--jsonl <path>` and append one fsync'd line of schema `control.loop_report/1`: timestamp, event, git sha (`GIT_SHA` at build time), CPU, cores, 1-minute load average, achieved rate, jitter p50/p99/max, execution p99, deadline misses, e-stop reason, held cycles, longest overrun streak and (with `--cpu-time`, else null) thread-CPU compute p50/p99/max per tick. Fields are only added within a schema major. Stdout stays human-readable. After each run, `alerts::evaluate` warns on stderr (JSON lines) when jitter p99, execution p99 or the deadline-miss rate pass `AlertRules`; this is separate from the fatal consecutive-overrun e-stop. `TelemetrySample` fields carry units (`position_rad`, `command_nm`).
 
 ## Results
 
 `docs/*_output.txt` and `docs/loop_reports.jsonl` are the latest `OUT=docs scripts/run_5090.sh` run, each headed by its host, load and git sha; the blocks below are from an earlier run.
 
 Measured on a shared 8-vCPU cloud VM (Intel Xeon, Linux 6.12, normal scheduler, rustc 1.85.1) that other jobs were using heavily, so wake-up jitter here reflects contention, not the loop. Re-run on your hardware; no real-time guarantee is claimed.
+
+### Compute per tick (thread CPU time, `--cpu-time`)
+
+`CLOCK_THREAD_CPUTIME_ID` read at wake-up and at the end of each tick counts only the time the loop thread computed, so it stays valid on a loaded host where wall-clock "exec" includes blocking and preemption. Measured on the shared 8-vCPU dev box (host load average 5 to 20), 10 s runs; the two clock reads cost about 0.4 µs per tick (plain-sim wall exec p50 0.3 µs without the flag, 1.2 µs with it).
+
+| Path (period) | Wall-clock exec p50 / p99 / max | Thread CPU p50 / p99 / max | CPU p99 / period |
+|---|---|---|---|
+| Plain sim, 3 joints (2000 µs) | 1.3 / 2.9 / 8.5 µs | 1.2 / 2.7 / 7.3 µs | 0.1 % |
+| ODrive codec + simulated drive, x1 (2000 µs) | 561 / 1624 / 5166 µs | 7.7 / 17.0 / 140 µs | 0.9 % |
+| ODrive codec + simulated drive, x4 (500 µs) | 185 / 713 / 5849 µs | 6.2 / 14.0 / 70 µs | 2.8 % |
+
+The wall-clock figure over the CAN path is mostly the sensor waiting up to a quarter period for the next 100 Hz estimate, not computing. Compute is far inside the period even at its maximum (140 µs of 2000 µs; 70 µs of 500 µs at x4), so the deadline misses in these runs come from scheduling delay, not from the tick's work. The tick is allocation-free, so there was nothing to optimize in it.
 
 ### Step response (`examples/step_response.rs`)
 

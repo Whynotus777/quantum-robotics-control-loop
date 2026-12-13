@@ -8,6 +8,9 @@
 //! with `--odrive` against three ODrive axes with those node ids (see ODRIVE.md). `--odrive-arm` first puts each
 //! axis in torque control and closed loop. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
+//! `--cpu-time` also records thread CPU time per cycle (valid on a loaded host). `--hold-after N` and `--max-overruns M` set the
+//! overrun policy: N consecutive overruns hold the last safe command, more than M e-stop (defaults 2 and 5).
+//!
 //! `--rt` runs the loop thread real-time (see RT.md): SCHED_FIFO, mlockall, CPU pinning, absolute-deadline sleeps; steps the
 //! OS denies are logged as warnings and the run continues. It applies to the plain demo and to `--sim-odrive soak`.
 //!
@@ -210,14 +213,17 @@ fn main() {
     let can_if = arg(&args, "--can");
     let odrive = arg(&args, "--odrive").map(|v| parse_nodes(&v));
     let odrive_arm = args.iter().any(|a| a == "--odrive-arm");
-    let safety = arg(&args, "--max-torque").map_or_else(SafetyConfig::default, |v| {
-        let max_command = v.parse().expect("--max-torque");
-        SafetyConfig {
-            max_command,
-            max_delta_per_cycle: max_command / 5.0,
-            ..Default::default()
-        }
-    });
+    let mut safety = SafetyConfig::default();
+    if let Some(v) = arg(&args, "--max-torque") {
+        safety.max_command = v.parse().expect("--max-torque");
+        safety.max_delta_per_cycle = safety.max_command / 5.0;
+    }
+    if let Some(v) = arg(&args, "--hold-after") {
+        safety.hold_after_overruns = v.parse().expect("--hold-after");
+    }
+    if let Some(v) = arg(&args, "--max-overruns") {
+        safety.max_consecutive_overruns = v.parse().expect("--max-overruns");
+    }
 
     let plant = shared_plant::<JOINTS>(0.02, 0.05);
     let mut motor = SharedMotor(plant.clone());
@@ -248,6 +254,7 @@ fn main() {
         duration: Duration::from_secs_f64(seconds),
         spin_tail: Duration::from_micros(spin_us),
         absolute_sleep: rt.is_some(),
+        cpu_time: args.iter().any(|a| a == "--cpu-time"),
         run_after_estop: true,
         telemetry: collector.as_ref().map(|(tx, _)| tx.clone()),
     };

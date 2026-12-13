@@ -94,6 +94,13 @@ fn prefault_stack() {
     std::hint::black_box(&mut stack);
 }
 
+/// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`): time spent blocked or preempted does not
+/// count, so differences of it measure compute and stay valid on a loaded host. Zero where unsupported.
+#[inline]
+pub fn thread_cpu_time() -> Duration {
+    sys::thread_cpu_time()
+}
+
 /// The highest-numbered CPU this process may run on, a good default for a dedicated loop CPU.
 pub fn default_cpu() -> Option<usize> {
     sys::allowed_cpus().into_iter().max()
@@ -159,6 +166,15 @@ mod sys {
             .collect()
     }
 
+    pub fn thread_cpu_time() -> Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     /// Sleeps `ahead` from now on the monotonic clock, which is the clock behind `std::time::Instant`.
     pub fn sleep_abs(ahead: Duration) {
         let mut now = libc::timespec {
@@ -210,6 +226,10 @@ mod sys {
 
     pub fn sleep_abs(ahead: Duration) {
         std::thread::sleep(ahead);
+    }
+
+    pub fn thread_cpu_time() -> Duration {
+        Duration::ZERO
     }
 }
 
@@ -278,6 +298,25 @@ mod tests {
                 "{late:?}"
             );
         }
+    }
+
+    #[test]
+    fn thread_cpu_time_counts_work_but_not_sleep() {
+        let (t0, w0) = (thread_cpu_time(), Instant::now());
+        thread::sleep(Duration::from_millis(50));
+        let slept = thread_cpu_time() - t0;
+        assert!(
+            slept < Duration::from_millis(10),
+            "sleeping used {slept:?} of cpu"
+        );
+        while w0.elapsed() < Duration::from_millis(80) {
+            std::hint::spin_loop();
+        }
+        let worked = thread_cpu_time() - t0;
+        assert!(
+            worked > Duration::from_millis(5),
+            "spinning used only {worked:?} of cpu"
+        );
     }
 
     #[test]

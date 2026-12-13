@@ -10,8 +10,11 @@ pub struct SafetyConfig {
     pub max_delta_per_cycle: f64,
     /// Sensor data older than this triggers an e-stop.
     pub sensor_timeout: Duration,
-    /// Consecutive deadline misses allowed before an e-stop.
+    /// M: more than this many consecutive deadline overruns latch an e-stop.
     pub max_consecutive_overruns: u64,
+    /// N: from this many consecutive overruns on, the loop outputs the last safe command instead of a fresh one
+    /// until a cycle is on time again, and the run raises an `overrun_hold` alert. `u64::MAX` disables holding.
+    pub hold_after_overruns: u64,
 }
 
 impl Default for SafetyConfig {
@@ -21,6 +24,7 @@ impl Default for SafetyConfig {
             max_delta_per_cycle: 1.0,
             sensor_timeout: Duration::from_millis(10),
             max_consecutive_overruns: 5,
+            hold_after_overruns: 2,
         }
     }
 }
@@ -60,6 +64,10 @@ pub struct Watchdog<const N: usize> {
     consecutive_overruns: u64,
     pub deadline_misses: u64,
     pub clamps: u64,
+    /// Cycles whose output was held at the last safe command.
+    pub held_cycles: u64,
+    /// Longest run of consecutive overruns seen.
+    pub longest_overrun_streak: u64,
 }
 
 impl<const N: usize> Watchdog<N> {
@@ -72,6 +80,8 @@ impl<const N: usize> Watchdog<N> {
             consecutive_overruns: 0,
             deadline_misses: 0,
             clamps: 0,
+            held_cycles: 0,
+            longest_overrun_streak: 0,
         }
     }
 
@@ -114,12 +124,28 @@ impl<const N: usize> Watchdog<N> {
         if missed_deadline {
             self.deadline_misses += 1;
             self.consecutive_overruns += 1;
+            self.longest_overrun_streak =
+                self.longest_overrun_streak.max(self.consecutive_overruns);
             if self.consecutive_overruns > self.cfg.max_consecutive_overruns {
                 self.trip(EstopReason::DeadlineMisses);
             }
         } else {
             self.consecutive_overruns = 0;
         }
+    }
+
+    /// While the overrun streak has reached `hold_after_overruns`, replaces `command` with the last safe command (the
+    /// last one that went through [`Watchdog::filter`]) and returns true; late cycles act on stale timing, so their fresh
+    /// output is not trusted. The next on-time cycle ends the hold.
+    pub fn hold(&mut self, command: &mut [f64; N]) -> bool {
+        let holding = self.state == SafetyState::Running
+            && self.consecutive_overruns > 0
+            && self.consecutive_overruns >= self.cfg.hold_after_overruns;
+        if holding {
+            *command = self.last_command;
+            self.held_cycles += 1;
+        }
+        holding
     }
 
     /// Clamp command magnitude and slew rate; reject non-finite values.

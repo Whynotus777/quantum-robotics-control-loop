@@ -51,6 +51,7 @@ Each denied step prints one JSON line to stderr (`"event":"rt_degraded","step":"
 
 - [ ] `cyclictest -m -p95 -a3 -t1 -i200 -D10m` (from `rt-tests`) on the idle, isolated CPU: the maximum should be well under the loop period (2 ms at 500 Hz); tens of microseconds is typical on a tuned RT kernel.
 - [ ] `control_loop_demo --rt --rt-cpu 3 --hz 500 --seconds 60 --jsonl rt.jsonl` prints all three steps granted, and `jitter_p99_us` and `deadline_misses` in the report stay inside the alert limits (p99 jitter under 10 % of the period, misses under 0.1 %).
+- [ ] Add `--cpu-time` to see the tick's real compute (thread CPU time) next to wall-clock exec: on this repo's paths it is a few microseconds, so any miss above that is scheduling, not work.
 - [ ] `scripts/rt_compare.sh 80 4` repeats the with/without comparison on your host under load (`RUN_PREFIX` can grant capabilities, `RT_CPU`, `LOAD_CPUS` and `REPS` tune it).
 
 ## Measured on the development box

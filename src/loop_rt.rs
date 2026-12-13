@@ -51,6 +51,8 @@ pub struct LoopConfig {
     pub run_after_estop: bool,
     /// Sleep to each release with `clock_nanosleep(TIMER_ABSTIME)` ([`crate::rt::sleep_until_abs`]) instead of a relative sleep.
     pub absolute_sleep: bool,
+    /// Record thread CPU time per cycle (two extra clock reads per cycle) into `StatsSummary::compute_*`.
+    pub cpu_time: bool,
     /// Optional telemetry sender (non-real-time side); drops samples if full.
     pub telemetry: Option<tokio::sync::mpsc::Sender<crate::telemetry::TelemetrySample>>,
 }
@@ -63,6 +65,7 @@ impl Default for LoopConfig {
             spin_tail: Duration::from_micros(100),
             run_after_estop: true,
             absolute_sleep: false,
+            cpu_time: false,
             telemetry: None,
         }
     }
@@ -123,6 +126,9 @@ where
     let dt = period.as_secs_f64();
     let total_cycles = (cfg.duration.as_secs_f64() * cfg.hz).round() as u64;
     let mut stats = LoopStats::with_capacity(total_cycles as usize + 1);
+    if cfg.cpu_time {
+        stats = stats.with_compute(total_cycles as usize + 1);
+    }
     let start = Instant::now();
     let mut last_command = [0.0; N];
     let mut last_measured: Option<[f64; N]> = None;
@@ -143,6 +149,7 @@ where
         }
         let wake = Instant::now();
         let jitter = wake.saturating_duration_since(release);
+        let cpu_start = cfg.cpu_time.then(crate::rt::thread_cpu_time);
 
         // 1. Sense
         let sample = match sensor.read() {
@@ -171,8 +178,10 @@ where
                 [0.0; N]
             };
 
-            // 3. Safety filter
-            watchdog.filter(&mut command);
+            // 3. Safety filter, or the last safe command while overruns persist
+            if !watchdog.hold(&mut command) {
+                watchdog.filter(&mut command);
+            }
 
             // 4. Actuate
             if watchdog.state() == SafetyState::Estopped {
@@ -208,11 +217,20 @@ where
         let done = Instant::now();
         let exec = done.saturating_duration_since(wake);
         stats.record(jitter, exec, period);
+        if let Some(start) = cpu_start {
+            stats.record_compute(crate::rt::thread_cpu_time().saturating_sub(start));
+        }
         watchdog.record_cycle(jitter + exec > period);
 
         if watchdog.state() == SafetyState::Estopped && !cfg.run_after_estop {
             break;
         }
+    }
+
+    // An e-stop latched by the last cycle's accounting (deadline misses) has not reached the motor yet.
+    if watchdog.state() == SafetyState::Estopped && !estop_sent {
+        let _ = motor.emergency_stop();
+        estop_cycle = Some(stats.cycles.saturating_sub(1));
     }
 
     let elapsed = start.elapsed();
@@ -221,6 +239,8 @@ where
     } else {
         0.0
     };
+    stats.held_cycles = watchdog.held_cycles;
+    stats.longest_overrun_streak = watchdog.longest_overrun_streak;
     let summary = stats.summary(50);
     let report = LoopReport {
         stats,

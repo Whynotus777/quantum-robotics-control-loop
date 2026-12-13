@@ -79,6 +79,7 @@ impl Rig {
             hz: LOOP_HZ * self.k,
             duration: Duration::from_secs_f64(sim_seconds / self.k),
             run_after_estop: false,
+            cpu_time: true,
             ..Default::default()
         }
     }

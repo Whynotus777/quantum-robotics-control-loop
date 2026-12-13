@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::alerts::{self, AlertRules};
 use crate::loop_rt::LoopReport;
 
-/// Schema id of [`LoopReport::to_jsonl`]; readers must reject other majors.
+/// Schema id of [`LoopReport::to_jsonl`]; readers must reject other majors. Fields are only ever added within a major.
 pub const SCHEMA: &str = "control.loop_report/1";
 
 /// The machine and load a run happened on.
@@ -74,11 +74,20 @@ impl LoopReport {
     /// One `control.loop_report/1` line (no trailing newline). `event` is `soak`, `demo` or `step_response`.
     pub fn to_jsonl(&self, event: &str, host: &HostInfo) -> String {
         let s = &self.summary;
+        let compute = |us: f64| {
+            if s.compute_measured {
+                format!("{us:.3}")
+            } else {
+                "null".into()
+            }
+        };
         format!(
             concat!(
                 r#"{{"schema":"{}","ts":{:.3},"component":"control_loop","event":{},"git_sha":{},"cpu":{},"cores":{},"#,
                 r#""loadavg_1m":{},"hz":{:.3},"jitter_p50_us":{:.3},"jitter_p99_us":{:.3},"jitter_max_us":{:.3},"#,
-                r#""exec_p99_us":{:.3},"deadline_misses":{},"estop_reason":{}}}"#
+                r#""exec_p99_us":{:.3},"deadline_misses":{},"estop_reason":{},"#,
+                r#""held_cycles":{},"longest_overrun_streak":{},"#,
+                r#""compute_p50_us":{},"compute_p99_us":{},"compute_max_us":{}}}"#
             ),
             SCHEMA,
             epoch_s(),
@@ -95,6 +104,11 @@ impl LoopReport {
             self.deadline_misses,
             self.estop_reason
                 .map_or("null".into(), |r| json_str(&format!("{r:?}"))),
+            s.held_cycles,
+            s.longest_overrun_streak,
+            compute(s.compute_p50_us),
+            compute(s.compute_p99_us),
+            compute(s.compute_max_us),
         )
     }
 
@@ -200,6 +214,50 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&report(None).to_jsonl("demo", &host)).unwrap();
         assert!(v["estop_reason"].is_null() && v["loadavg_1m"].is_null());
+    }
+
+    #[test]
+    fn policy_and_compute_fields_are_numbers_when_measured_and_null_when_not() {
+        let mut r = report(None);
+        let v: serde_json::Value = serde_json::from_str(&r.to_jsonl("demo", &host())).unwrap();
+        assert_eq!(
+            (
+                v["held_cycles"].as_u64(),
+                v["longest_overrun_streak"].as_u64()
+            ),
+            (Some(0), Some(0))
+        );
+        assert!(
+            v["compute_p50_us"].is_null()
+                && v["compute_p99_us"].is_null()
+                && v["compute_max_us"].is_null()
+        );
+
+        r.summary = StatsSummary {
+            compute_measured: true,
+            compute_p50_us: 6.5,
+            compute_p99_us: 14.25,
+            compute_max_us: 120.0,
+            held_cycles: 4,
+            longest_overrun_streak: 6,
+            ..r.summary
+        };
+        let v: serde_json::Value = serde_json::from_str(&r.to_jsonl("demo", &host())).unwrap();
+        assert_eq!(
+            (
+                v["held_cycles"].as_u64(),
+                v["longest_overrun_streak"].as_u64()
+            ),
+            (Some(4), Some(6))
+        );
+        assert_eq!(
+            (
+                v["compute_p50_us"].as_f64(),
+                v["compute_p99_us"].as_f64(),
+                v["compute_max_us"].as_f64()
+            ),
+            (Some(6.5), Some(14.25), Some(120.0))
+        );
     }
 
     #[test]

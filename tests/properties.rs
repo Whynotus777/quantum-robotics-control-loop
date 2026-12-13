@@ -22,6 +22,7 @@ fn safety_cfg() -> impl Strategy<Value = SafetyConfig> {
             max_delta_per_cycle: max_delta,
             sensor_timeout: Duration::from_millis(timeout_ms),
             max_consecutive_overruns: overruns,
+            hold_after_overruns: u64::MAX,
         },
     )
 }
