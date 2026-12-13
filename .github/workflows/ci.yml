@@ -52,6 +52,7 @@ jobs:
         run: |
           cargo run --release --example step_response -- --seconds 1 --jsonl "$RUNNER_TEMP/r.jsonl"
           cargo run --release --bin control_loop_demo -- --seconds 1 --jsonl "$RUNNER_TEMP/r.jsonl"
+          cargo run --release --bin control_loop_demo -- --seconds 1 --rt
           cargo run --release --bin control_loop_demo -- --sim-odrive step
           cargo run --release --bin control_loop_demo -- --sim-odrive heartbeat --jsonl "$RUNNER_TEMP/r.jsonl"
           cargo run --release --bin control_loop_demo -- --sim-odrive axis-error --jsonl "$RUNNER_TEMP/r.jsonl"
