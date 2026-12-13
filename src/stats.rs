@@ -14,6 +14,8 @@ pub struct LoopStats {
     pub held_cycles: u64,
     /// Longest run of consecutive overruns.
     pub longest_overrun_streak: u64,
+    /// Catch-up cycles after a stall whose command was dropped because the cycle before it had just written one.
+    pub coalesced_writes: u64,
     /// Cycles whose work finished after the next release time (deadline miss).
     pub overruns: u64,
     /// Cycles that started more than one period late (skipped releases).
@@ -39,6 +41,7 @@ pub struct StatsSummary {
     pub compute_max_us: f64,
     pub held_cycles: u64,
     pub longest_overrun_streak: u64,
+    pub coalesced_writes: u64,
     pub overruns: u64,
     pub late_starts: u64,
 }
@@ -116,6 +119,7 @@ impl LoopStats {
             compute_max_us: c.last().map(|v| *v as f64 / 1000.0).unwrap_or(0.0),
             held_cycles: self.held_cycles,
             longest_overrun_streak: self.longest_overrun_streak,
+            coalesced_writes: self.coalesced_writes,
             overruns: self.overruns,
             late_starts: self.late_starts,
         }
@@ -149,8 +153,8 @@ impl std::fmt::Display for StatsSummary {
         if self.longest_overrun_streak > 0 {
             writeln!(
                 f,
-                "overrun policy    : {} cycles held, longest streak {}",
-                self.held_cycles, self.longest_overrun_streak
+                "overrun policy    : {} cycles held, longest streak {}, {} catch-up commands coalesced",
+                self.held_cycles, self.longest_overrun_streak, self.coalesced_writes
             )?;
         }
         write!(

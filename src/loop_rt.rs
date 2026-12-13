@@ -164,6 +164,7 @@ where
     let mut estop_sent = false;
     let mut last_sequence: Option<u64> = None;
     let mut last_fresh_at = start;
+    let mut last_write: Option<Instant> = None;
 
     for k in 0..total_cycles {
         if stop.is_stopped() {
@@ -214,11 +215,20 @@ where
                     estop_sent = true;
                     estop_cycle = Some(k);
                 }
-            } else if motor.write(&command).is_err() {
-                watchdog.trip(EstopReason::MotorError);
-                let _ = motor.emergency_stop();
-                estop_sent = true;
-                estop_cycle = Some(k);
+            } else if wake >= release + 2 * period
+                && last_write.is_some_and(|at| wake.saturating_duration_since(at) < period / 2)
+            {
+                // A catch-up cycle after a stall: the cycle before it wrote a command a moment ago and this one is two
+                // periods late, so a burst of them would queue on the bus ahead of the drives' own frames and starve them.
+                stats.coalesced_writes += 1;
+            } else {
+                last_write = Some(wake);
+                if motor.write(&command).is_err() {
+                    watchdog.trip(EstopReason::MotorError);
+                    let _ = motor.emergency_stop();
+                    estop_sent = true;
+                    estop_cycle = Some(k);
+                }
             }
             last_command = command;
 

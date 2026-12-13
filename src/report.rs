@@ -86,7 +86,7 @@ impl LoopReport {
                 r#"{{"schema":"{}","ts":{:.3},"component":"control_loop","event":{},"git_sha":{},"cpu":{},"cores":{},"#,
                 r#""loadavg_1m":{},"hz":{:.3},"jitter_p50_us":{:.3},"jitter_p99_us":{:.3},"jitter_max_us":{:.3},"#,
                 r#""exec_p99_us":{:.3},"deadline_misses":{},"estop_reason":{},"#,
-                r#""held_cycles":{},"longest_overrun_streak":{},"#,
+                r#""held_cycles":{},"longest_overrun_streak":{},"coalesced_writes":{},"#,
                 r#""compute_p50_us":{},"compute_p99_us":{},"compute_max_us":{}}}"#
             ),
             SCHEMA,
@@ -106,6 +106,7 @@ impl LoopReport {
                 .map_or("null".into(), |r| json_str(&format!("{r:?}"))),
             s.held_cycles,
             s.longest_overrun_streak,
+            s.coalesced_writes,
             compute(s.compute_p50_us),
             compute(s.compute_p99_us),
             compute(s.compute_max_us),
@@ -240,15 +241,17 @@ mod tests {
             compute_max_us: 120.0,
             held_cycles: 4,
             longest_overrun_streak: 6,
+            coalesced_writes: 2,
             ..r.summary
         };
         let v: serde_json::Value = serde_json::from_str(&r.to_jsonl("demo", &host())).unwrap();
         assert_eq!(
             (
                 v["held_cycles"].as_u64(),
-                v["longest_overrun_streak"].as_u64()
+                v["longest_overrun_streak"].as_u64(),
+                v["coalesced_writes"].as_u64()
             ),
-            (Some(4), Some(6))
+            (Some(4), Some(6), Some(2))
         );
         assert_eq!(
             (

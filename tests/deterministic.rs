@@ -1,6 +1,7 @@
 //! CI gate on simulated time: every fault class is detected and stopped in under 20 ms at 12 axes on 2 buses and at 12 and 24 axes on 4 buses at 500 Hz under both fault policies, healthy runs never trip, and the figures repeat exactly for a seed, independent of how loaded the host is.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use quantum_control_core::can::bus_load::BusBudget;
 use quantum_control_core::can::detection::Detection;
@@ -10,7 +11,7 @@ use quantum_control_core::can::odrive::ODrive;
 use quantum_control_core::can::scenarios::{RigConfig, MAX_BUS_UTILISATION};
 use quantum_control_core::can::shard::assign;
 use quantum_control_core::can::simrun::{isolation, run, SimRig};
-use quantum_control_core::can::simtime::Injection;
+use quantum_control_core::can::simtime::{Injection, SimWorld};
 use quantum_control_core::clock::Clock;
 use quantum_control_core::traits::SensorInput;
 use quantum_control_core::{run_loop_with, StopFlag};
@@ -194,4 +195,63 @@ fn a_dead_drive_behind_a_start_up_backlog_is_isolated_within_budget() {
     let latency = stops[0].expect("the dead drive's bus was stopped") - injected_at;
     assert!(latency < Duration::from_millis(20), "{latency:?}");
     assert_eq!(stops.iter().flatten().count(), 6, "only its own bus");
+}
+
+/// A host that freezes for `stall` at its `at`th wait while the world, drives and bus carry on.
+struct Frozen<'a> {
+    world: &'a SimWorld,
+    waits: Cell<usize>,
+    at: usize,
+    stall: Duration,
+}
+
+impl Clock for Frozen<'_> {
+    fn now(&self) -> Instant {
+        self.world.now()
+    }
+
+    fn sleep_until(&self, deadline: Instant, spin_tail: Duration) {
+        self.world.sleep_until(deadline, spin_tail);
+        self.waits.set(self.waits.get() + 1);
+        if self.waits.get() == self.at {
+            self.world.run_until(self.world.now() + self.stall);
+        }
+    }
+}
+
+#[test]
+fn a_host_stall_does_not_starve_the_drives_with_a_burst_of_catch_up_commands() {
+    for stall_ms in [40, 60] {
+        let mut rig = SimRig::<24>::build(config::<24>(4, true), 1).expect("fits");
+        let clock = Frozen {
+            world: &rig.world,
+            waits: Cell::new(0),
+            at: 50,
+            stall: Duration::from_millis(stall_ms),
+        };
+        let loop_cfg = rig.loop_config(0.4);
+        let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+        let (report, ..) = run_loop_with(
+            &clock,
+            &loop_cfg,
+            &mut rig.sensor,
+            &mut rig.motor,
+            &mut controller,
+            &mut guard,
+            &mut |_| [1.0; 24],
+            &StopFlag::new(),
+        );
+        let stopped = rig.world.estop_times().iter().flatten().count();
+        let who = format!("{stall_ms} ms stall: {:?}", report.estop_reason);
+        assert!(report.estop_reason.is_none(), "{who}");
+        assert_eq!(
+            (rig.faults.mask(), stopped),
+            (0, 0),
+            "{who}: drives isolated"
+        );
+        assert!(
+            report.stats.coalesced_writes > 0,
+            "{who}: nothing was coalesced"
+        );
+    }
 }

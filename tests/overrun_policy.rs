@@ -214,10 +214,11 @@ fn assert_held_and_alerted(o: &Outcome) {
         r.summary
     );
     assert!(r.stats.held_cycles >= 1, "{}", r.summary);
-    assert_eq!(
-        o.repeated(),
-        r.stats.held_cycles,
-        "each held cycle re-sent the previous command and nothing else did"
+    let (repeated, held) = (o.repeated(), r.stats.held_cycles);
+    assert!(
+        repeated <= held && repeated + r.stats.coalesced_writes >= held,
+        "each held cycle re-sent the previous command or was coalesced, and nothing else re-sent: {repeated} repeats, {held} held, {} coalesced",
+        r.stats.coalesced_writes
     );
     let alerts = evaluate(&r.summary, &AlertRules::for_period(PERIOD));
     assert!(
