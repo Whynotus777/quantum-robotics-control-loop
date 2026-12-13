@@ -12,6 +12,7 @@ pub mod detection;
 pub mod driver;
 pub mod fleet;
 pub mod generic;
+pub mod home_bus;
 pub mod layout;
 pub mod mem;
 pub mod mixed;
@@ -27,6 +28,7 @@ pub mod simrun;
 pub mod simtime;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socket;
+pub mod stepped;
 
 use std::time::{Duration, Instant};
 
@@ -211,6 +213,8 @@ pub enum Rx {
     Feedback(usize, JointFeedback),
     /// A heartbeat from a healthy drive: proof that its fault channel is alive (see `CanSensor::with_health_timeout`).
     Health(usize),
+    /// A drive reported its measured torque (N m), apart from its position feedback.
+    Torque(usize, f64),
     /// The drive reports a fault (error flags, or not in its closed-loop state); the host treats it as a sensor error.
     Fault(usize),
 }

@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 
 use quantum_control_core::can::schedule::Schedule;
 use quantum_control_core::can::sim_drive::SimDrive;
+use quantum_control_core::can::stepped::StepWorld;
 use quantum_control_core::can::{
     CanMotor, CanSensor, CommandBus, ControlMode, DriveSide, FrameBus, JointCodec,
 };
 use quantum_control_core::safety::SafetyState;
 use quantum_control_core::traits::SensorInput;
 use quantum_control_core::{
-    run_loop, LoopConfig, ModeController, PdController, SafetyConfig, StopFlag, Watchdog,
+    run_loop, run_loop_with, LoopConfig, ModeController, PdController, SafetyConfig, StopFlag,
+    Watchdog,
 };
 
 pub const MODES: [ControlMode; 3] = [
@@ -118,6 +120,60 @@ where
     let end = sensor.read().expect("final sample");
     alive.store(false, Ordering::SeqCst);
     drive.join().expect("drive thread");
+    Tracked {
+        position: end.values,
+        velocity: end.velocities,
+        safety: report.final_safety,
+    }
+}
+
+/// `track_scheduled` on virtual time: the drive steps inside the loop's own waits, so the result does not depend on host load.
+pub fn track_stepped<C>(codec: C, schedule: Schedule<3>) -> Tracked
+where
+    C: JointCodec + DriveSide + Copy + Send + 'static,
+{
+    let world = StepWorld::<3>::new(Box::new(codec));
+    let hz = 500.0;
+    let mut sensor =
+        CanSensor::<_, _, 3>::new(world.endpoint(true), codec, Duration::from_millis(2))
+            .with_schedule(&schedule);
+    let mut motor = CanMotor::<_, _, 3>::new(world.endpoint(false), codec)
+        .with_modes(MODES)
+        .with_schedule(schedule);
+    sensor
+        .wait_for_feedback(Duration::from_secs(2))
+        .expect("first feedback");
+    let mut controller = ModeController::new(PdController::<3>::uniform(4.0, 0.4), MODES);
+    let safety = SafetyConfig {
+        max_consecutive_overruns: 50,
+        ..SafetyConfig::default()
+    };
+    let mut watchdog = Watchdog::<3>::new(safety);
+    watchdog.set_channels(controller.channels(&safety, hz));
+    watchdog.seed(controller.start(&sensor.read().expect("first sample")));
+    let mut setpoints = |t: Duration| {
+        if t.as_secs_f64() < 0.2 {
+            [0.0; 3]
+        } else {
+            TARGET
+        }
+    };
+    let cfg = LoopConfig {
+        hz,
+        duration: Duration::from_millis(2500),
+        ..LoopConfig::default()
+    };
+    let (report, _, _) = run_loop_with(
+        &world,
+        &cfg,
+        &mut sensor,
+        &mut motor,
+        &mut controller,
+        &mut watchdog,
+        &mut setpoints,
+        &StopFlag::new(),
+    );
+    let end = sensor.read().expect("final sample");
     Tracked {
         position: end.values,
         velocity: end.velocities,

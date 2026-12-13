@@ -1,6 +1,6 @@
 //! A simulated joint drive on a CAN bus: it reads one vendor's host frames, tracks the commanded mode on a plant with its own control law, and answers with that vendor's feedback, so the example drive and the end-to-end tests share one drive.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{ControlMode, DriveMsg, DriveSide, FrameBus, JointCommand, JointFeedback};
 use crate::sim::{shared_plant, SharedMotor, SimSensor};
@@ -42,9 +42,25 @@ impl<const N: usize> SimDrive<N> {
         }
     }
 
+    /// Puts a mechanical hard stop under joint `joint` at `at_rad`, for homing tests.
+    pub fn with_hard_stop(self, joint: usize, at_rad: f64) -> Self {
+        self.motor.0.lock().expect("plant poisoned").hard_stop[joint] = Some(at_rad);
+        self
+    }
+
+    /// Makes the plant integrate on a virtual clock whose time `tick` reads from the bus (see `set_clock` on the plant).
+    pub fn on_bus_clock(&mut self, now: Instant) {
+        self.motor.0.lock().expect("plant poisoned").set_clock(now);
+    }
+
     /// One tick, meant to run every millisecond: takes the host frames waiting on `bus`, applies each joint's tracking torque to the
     /// plant and sends every joint's feedback. An e-stop frame cuts the plant's torque for good.
     pub fn tick<B: FrameBus>(&mut self, bus: &mut B) -> Result<(), IoError> {
+        if let Ok(mut p) = self.motor.0.lock() {
+            if p.clock.is_some() {
+                p.set_clock(bus.now());
+            }
+        }
         while let Some(frame) = bus.recv(Duration::ZERO)? {
             match self.side.decode_host(&frame) {
                 Some(DriveMsg::Command(j, c)) if j < N => self.target[j] = c,

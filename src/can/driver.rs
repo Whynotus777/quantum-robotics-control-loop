@@ -57,6 +57,8 @@ pub struct CanSensor<B, C, const N: usize> {
     timeout: Duration,
     position: [f64; N],
     velocity: [f64; N],
+    /// Measured torque per joint, NaN until a frame reports it and for drives that never do.
+    torque: [f64; N],
     fresh: u64,
     sequence: u64,
     last: Option<Sample<N>>,
@@ -108,6 +110,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             timeout,
             position: [0.0; N],
             velocity: [0.0; N],
+            torque: [f64::NAN; N],
             fresh: 0,
             sequence: 0,
             last: None,
@@ -266,10 +269,12 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 Some(Rx::Feedback(joint, fb)) if joint < N => {
                     self.position[joint] = fb.position_rad;
                     self.velocity[joint] = fb.velocity_rad_s;
+                    self.torque[joint] = fb.torque_nm;
                     self.fresh |= 1 << joint;
                     self.last_feedback[joint] = self.last_feedback[joint].max(at);
                     self.bus_seen[joint] = Some(bus as u8);
                 }
+                Some(Rx::Torque(joint, nm)) if joint < N => self.torque[joint] = nm,
                 Some(Rx::Health(joint)) if joint < N => {
                     self.last_health[joint] = self.last_health[joint].max(at);
                     self.bus_seen[joint] = Some(bus as u8);
@@ -322,6 +327,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 velocities: self.velocity,
                 captured_at: self.now(),
                 sequence: self.sequence,
+                torques: self.torque,
             };
             self.last = Some(sample);
         }
@@ -343,7 +349,7 @@ pub struct CanMotor<B, C, const N: usize> {
     bus_of: [u8; N],
     codec: C,
     /// What each joint's value in `write` is: a torque, a speed or a position.
-    modes: [ControlMode; N],
+    pub(crate) modes: [ControlMode; N],
     estopped: bool,
     faults: JointFaults,
     /// Isolated joints that already got their e-stop frame.

@@ -80,6 +80,7 @@ impl SensorInput<1> for ScriptSensor {
             velocities: [0.0],
             captured_at: Instant::now() - self.latency,
             sequence: self.reads,
+            torques: [f64::NAN; 1],
         };
         self.frozen = Some(s);
         Ok(s)

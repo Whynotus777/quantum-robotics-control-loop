@@ -12,6 +12,8 @@ pub struct SimMotor<const N: usize> {
     velocity: [f64; N],
     last_command: [f64; N],
     last_update: Instant,
+    /// Virtual time set from outside; the wall clock when None.
+    pub(crate) clock: Option<Instant>,
     inertia: f64,
     damping: f64,
     sequence: u64,
@@ -21,6 +23,8 @@ pub struct SimMotor<const N: usize> {
     pub fail_writes: bool,
     /// External torque per joint (e.g. gravity or a push), applied even after an e-stop.
     pub disturbance: [f64; N],
+    /// A mechanical hard stop per joint: the position cannot go below it.
+    pub hard_stop: [Option<f64>; N],
 }
 
 impl<const N: usize> SimMotor<N> {
@@ -30,6 +34,7 @@ impl<const N: usize> SimMotor<N> {
             velocity: [0.0; N],
             last_command: [0.0; N],
             last_update: Instant::now(),
+            clock: None,
             inertia,
             damping,
             sequence: 0,
@@ -37,7 +42,20 @@ impl<const N: usize> SimMotor<N> {
             estopped: false,
             fail_writes: false,
             disturbance: [0.0; N],
+            hard_stop: [None; N],
         }
+    }
+
+    /// Makes the plant integrate on `now` (virtual time) from here on; call before the first step.
+    pub fn set_clock(&mut self, now: Instant) {
+        if self.clock.is_none() {
+            self.last_update = now;
+        }
+        self.clock = Some(now);
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
     }
 
     fn integrate(&mut self, now: Instant) {
@@ -58,6 +76,12 @@ impl<const N: usize> SimMotor<N> {
                 let a = (u + self.disturbance[i] - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
+                if let Some(stop) = self.hard_stop[i] {
+                    if self.position[i] < stop {
+                        self.position[i] = stop;
+                        self.velocity[i] = self.velocity[i].max(0.0);
+                    }
+                }
             }
         }
     }
@@ -74,7 +98,7 @@ impl<const N: usize> MotorOutput<N> for SimMotor<N> {
                 kind: "simulated write failure",
             });
         }
-        self.integrate(Instant::now());
+        self.integrate(self.now());
         self.last_command = *command;
         self.writes += 1;
         Ok(())
@@ -119,7 +143,10 @@ impl<const N: usize> SensorInput<N> for SimSensor<N> {
                 kind: "simulated read failure",
             });
         }
-        let now = Instant::now();
+        let now = self
+            .plant
+            .lock()
+            .map_or_else(|_| Instant::now(), |p| p.now());
         if let (Some(t), Some(s)) = (self.freeze_after, self.frozen) {
             if now >= t {
                 return Ok(s); // same sequence + old timestamp => stale
@@ -137,6 +164,7 @@ impl<const N: usize> SensorInput<N> for SimSensor<N> {
             velocities: p.velocity,
             captured_at: now,
             sequence: p.sequence,
+            torques: [f64::NAN; N],
         };
         self.frozen = Some(s);
         Ok(s)

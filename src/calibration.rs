@@ -48,6 +48,7 @@ impl<S: SensorInput<N>, const N: usize> SensorInput<N> for CalibratedSensor<S, N
         for (j, c) in self.cal.iter().enumerate() {
             sample.values[j] = c.joint_position(sample.values[j]);
             sample.velocities[j] *= c.sign;
+            sample.torques[j] *= c.sign;
             if !(c.min_rad..=c.max_rad).contains(&sample.values[j]) {
                 return Err(IoError { kind: "soft limit" });
             }
@@ -107,6 +108,7 @@ mod tests {
                 velocities: [1.0, 1.0],
                 captured_at: Instant::now(),
                 sequence: 1,
+                torques: [f64::NAN; 2],
             })
         }
     }

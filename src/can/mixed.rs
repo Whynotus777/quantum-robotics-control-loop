@@ -53,6 +53,7 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
             Rx::Feedback(j, fb) => Rx::Feedback(j + self.split, fb),
             Rx::Health(j) => Rx::Health(j + self.split),
             Rx::Fault(j) => Rx::Fault(j + self.split),
+            Rx::Torque(j, nm) => Rx::Torque(j + self.split, nm),
         })
     }
 

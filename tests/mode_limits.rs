@@ -13,6 +13,7 @@ fn sample(position: [f64; 3], velocity: [f64; 3]) -> Sample<3> {
         velocities: velocity,
         captured_at: Instant::now(),
         sequence: 1,
+        torques: [f64::NAN; 3],
     }
 }
 

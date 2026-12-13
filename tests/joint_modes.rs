@@ -4,8 +4,8 @@ mod common;
 
 use quantum_control_core::can::ak_servo::ServoScale;
 use quantum_control_core::can::cubemars::{Gains, Range};
-use quantum_control_core::can::mem::MemHub;
 use quantum_control_core::can::myactuator::RMD_X8_NM_PER_A;
+use quantum_control_core::can::schedule::Schedule;
 use quantum_control_core::can::{Ak, AkServo, DriveSide, GenericV1, JointCodec, ODrive, Rmd};
 
 fn run<C: JointCodec + DriveSide + Copy + Send + 'static>(
@@ -13,8 +13,7 @@ fn run<C: JointCodec + DriveSide + Copy + Send + 'static>(
     position_tol: f64,
     velocity_tol: f64,
 ) {
-    let hub = MemHub::new();
-    let t = common::track(hub.endpoint(), hub.endpoint(), hub.endpoint(), codec);
+    let t = common::track_stepped(codec, Schedule::EVERY_CYCLE);
     common::assert_tracked(&t, position_tol, velocity_tol);
 }
 

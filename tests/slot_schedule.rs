@@ -111,13 +111,6 @@ fn a_loop_with_slow_position_and_speed_joints_still_tracks() {
         period: [4, 2, 1],
         slot: [1, 0, 0],
     };
-    let hub = MemHub::new();
-    let t = common::track_scheduled(
-        hub.endpoint(),
-        hub.endpoint(),
-        hub.endpoint(),
-        GenericV1,
-        schedule,
-    );
+    let t = common::track_stepped(GenericV1, schedule);
     common::assert_tracked(&t, 0.05, 0.07);
 }

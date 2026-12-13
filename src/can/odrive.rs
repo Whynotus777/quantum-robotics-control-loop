@@ -33,6 +33,8 @@ const CMD_ESTOP: u32 = 0x02;
 const CMD_SET_AXIS_STATE: u32 = 0x07;
 const CMD_CLEAR_ERRORS: u32 = 0x18;
 const CMD_ENCODER_ESTIMATES: u32 = 0x09;
+/// Get_Iq: Iq_Setpoint f32 | Iq_Measured f32, in A. ODrive sends it periodically once its cyclic rate is set (Set_Axis_State is not needed).
+const CMD_GET_IQ: u32 = 0x14;
 const CMD_SET_CONTROLLER_MODE: u32 = 0x0b;
 const CMD_SET_INPUT_POS: u32 = 0x0c;
 const CMD_SET_INPUT_VEL: u32 = 0x0d;
@@ -83,11 +85,25 @@ fn f32_at(d: &[u8; 8], at: usize) -> f32 {
 #[derive(Debug, Clone, Copy)]
 pub struct ODrive<const N: usize> {
     nodes: [u8; N],
+    /// Torque per amp of measured Iq at the joint (N m/A); 1 until set, so torque readings are amps until then.
+    nm_per_amp: [f64; N],
 }
 
 impl<const N: usize> ODrive<N> {
     /// Rejects the unaddressed id `0x3f`, ids above it, and duplicates.
     pub fn new(nodes: [u8; N]) -> Result<Self, &'static str> {
+        Self::build(nodes, [1.0; N])
+    }
+
+    /// `new` with each joint's torque constant, so Get_Iq readings become N m.
+    pub fn with_torque_constants(
+        nodes: [u8; N],
+        nm_per_amp: [f64; N],
+    ) -> Result<Self, &'static str> {
+        Self::build(nodes, nm_per_amp)
+    }
+
+    fn build(nodes: [u8; N], nm_per_amp: [f64; N]) -> Result<Self, &'static str> {
         const { assert!(N > 0 && N <= MAX_JOINTS) };
         for (i, &n) in nodes.iter().enumerate() {
             if n >= UNADDRESSED {
@@ -97,7 +113,7 @@ impl<const N: usize> ODrive<N> {
                 return Err("duplicate node id");
             }
         }
-        Ok(Self { nodes })
+        Ok(Self { nodes, nm_per_amp })
     }
 
     /// Set_Axis_State, e.g. `ClosedLoopControl` to arm and `Idle` to disarm.
@@ -207,6 +223,10 @@ impl<const N: usize> JointCodec for ODrive<N> {
                     },
                 )
             }
+            (CMD_GET_IQ, 8) => Some(Rx::Torque(
+                joint,
+                f64::from(f32_at(&f.data, 4)) * self.nm_per_amp[joint],
+            )),
             (CMD_ENCODER_ESTIMATES, 8) => {
                 let (pos, vel) = (f64::from(f32_at(&f.data, 0)), f64::from(f32_at(&f.data, 4)));
                 Some(if pos.is_finite() && vel.is_finite() {
@@ -215,7 +235,7 @@ impl<const N: usize> JointCodec for ODrive<N> {
                         JointFeedback {
                             position_rad: pos * TAU,
                             velocity_rad_s: vel * TAU,
-                            torque_nm: 0.0,
+                            torque_nm: f64::NAN,
                         },
                     )
                 } else {
@@ -237,6 +257,7 @@ impl<const N: usize> JointCodec for ODrive<N> {
                 [
                     (id(n, CMD_HEARTBEAT), 0x7FF),
                     (id(n, CMD_ENCODER_ESTIMATES), 0x7FF),
+                    (id(n, CMD_GET_IQ), 0x7FF),
                 ]
             })
             .collect()
@@ -512,8 +533,8 @@ mod tests {
         );
         assert_eq!(
             rig().decode(&rx(0x014, &[0; 8])),
-            None,
-            "Get_Iq is not used"
+            Some(Rx::Torque(0, 0.0)),
+            "Get_Iq reports the measured current"
         );
         assert_eq!(rig().decode(&rx(0x009, &[0; 7])), None, "short estimate");
         assert_eq!(rig().decode(&rx(0x001, &[0; 4])), None, "short heartbeat");
@@ -532,10 +553,14 @@ mod tests {
     }
 
     #[test]
-    fn filters_cover_exactly_heartbeat_and_estimates_of_each_node() {
+    fn filters_cover_exactly_heartbeat_estimates_and_iq_of_each_node() {
         let filters = rig().feedback_filters();
-        assert_eq!(filters.len(), 6);
-        assert!(filters.contains(&(0x041, 0x7FF)) && filters.contains(&(0x049, 0x7FF)));
+        assert_eq!(filters.len(), 9);
+        assert!(
+            filters.contains(&(0x041, 0x7FF))
+                && filters.contains(&(0x049, 0x7FF))
+                && filters.contains(&(0x054, 0x7FF))
+        );
     }
 
     #[test]

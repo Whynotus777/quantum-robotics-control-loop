@@ -15,6 +15,26 @@ pub struct Sample<const N: usize> {
     pub captured_at: Instant,
     /// Monotonic sequence number from the sensor; unchanged means "no new data".
     pub sequence: u64,
+    /// Measured joint torque (N m) where the device reports it; NaN where it does not.
+    pub torques: [f64; N],
+}
+
+impl<const N: usize> Sample<N> {
+    /// A sample without torque readings.
+    pub fn new(
+        values: [f64; N],
+        velocities: [f64; N],
+        captured_at: Instant,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            values,
+            velocities,
+            captured_at,
+            sequence,
+            torques: [f64::NAN; N],
+        }
+    }
 }
 
 /// A source of sensor data: encoders, IMU, tactile arrays, ...

@@ -1,0 +1,82 @@
+//! Ignored end-to-end test of homing over a Linux virtual CAN interface: a simulated generic drive on the bus, and the current-position and hard-stop methods run through the real SocketCAN driver. Run by scripts/run_vcan.sh.
+#![cfg(all(feature = "socketcan", target_os = "linux"))]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use quantum_control_core::can::home_bus::{home, Homed};
+use quantum_control_core::can::sim_drive::SimDrive;
+use quantum_control_core::can::socket::{RxFilter, SocketBus};
+use quantum_control_core::can::{CanMotor, CanSensor, GenericV1, JointCodec};
+use quantum_control_core::clock::SystemClock;
+use quantum_control_core::homing::{Method, Spec};
+
+fn ifname() -> String {
+    std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into())
+}
+
+/// Homes on the vcan bus against a simulated drive, with a hard stop under the joint when `stop` is given.
+fn run(method: Method, stop: Option<f64>) -> Homed {
+    let mut drive_bus = SocketBus::open(&ifname(), &[]).expect("open drive side");
+    let alive = Arc::new(AtomicBool::new(true));
+    let drive = {
+        let alive = alive.clone();
+        thread::spawn(move || {
+            let mut sim = SimDrive::<1>::new(Box::new(GenericV1));
+            if let Some(at) = stop {
+                sim = sim.with_hard_stop(0, at);
+            }
+            let mut next = Instant::now();
+            while alive.load(Ordering::SeqCst) {
+                sim.tick(&mut drive_bus).expect("drive tick");
+                next += Duration::from_millis(1);
+                thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        })
+    };
+    let filters: Vec<RxFilter> = GenericV1
+        .feedback_filters()
+        .into_iter()
+        .map(|(id, mask)| RxFilter { id, mask })
+        .collect();
+    let (sensor_bus, motor_bus) = SocketBus::open_pair(&ifname(), &filters).expect("open_pair");
+    let mut sensor = CanSensor::<_, _, 1>::new(sensor_bus, GenericV1, Duration::from_millis(2));
+    sensor
+        .wait_for_feedback(Duration::from_secs(2))
+        .expect("feedback");
+    let mut motor = CanMotor::<_, _, 1>::new(motor_bus, GenericV1);
+    let spec = Spec {
+        method,
+        direction: -1.0,
+        speed_rad_s: 0.3,
+        torque_nm: 0.3,
+        timeout: Duration::from_secs(5),
+    };
+    let result = home(
+        &SystemClock::default(),
+        &mut sensor,
+        &mut motor,
+        spec,
+        200.0,
+    );
+    alive.store(false, Ordering::SeqCst);
+    drive.join().unwrap();
+    result
+}
+
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn the_current_position_becomes_zero_over_vcan() {
+    assert_eq!(run(Method::Current, None), Homed::Done { zero_rad: 0.0 });
+}
+
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn the_hard_stop_method_finds_the_stop_over_vcan() {
+    match run(Method::HardStop, Some(-0.3)) {
+        Homed::Done { zero_rad } => assert!((zero_rad + 0.3).abs() < 0.03, "zero at {zero_rad}"),
+        other => panic!("{other:?}"),
+    }
+}

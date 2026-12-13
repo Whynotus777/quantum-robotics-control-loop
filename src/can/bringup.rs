@@ -1,11 +1,12 @@
 //! The guarded first motion of one real joint: proves the watchdog trips on a frozen sensor and calls the e-stop once, then moves the joint a small distance under a low torque cap and a soft excursion limit, and reports what it did.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::calibration::{CalibratedSensor, Calibration};
+use crate::clock::{Clock, SystemClock};
 use crate::safety::{EstopReason, SafetyState};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
-use crate::{run_loop, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
+use crate::{run_loop_with, LoopConfig, PdController, SafetyConfig, StopFlag, Watchdog};
 
 /// Host PD gains of the move (natural frequency about 5 rad/s on a 0.02 kg m^2 joint, critically damped): soft, so the torque cap is never the working limit.
 const KP: f64 = 0.5;
@@ -108,6 +109,16 @@ impl<S: SensorInput<1>> SensorInput<1> for Peak<S> {
 
 /// Runs the checks and then the move on `sensor` (with feedback already flowing) and `motor`, and leaves the motor e-stopped. Nothing moves unless the trip check passes.
 pub fn first_motion<S: SensorInput<1>, M: MotorOutput<1>>(
+    sensor: S,
+    motor: &mut M,
+    plan: &Plan,
+) -> Result<Outcome, Refused> {
+    first_motion_with(&SystemClock::default(), sensor, motor, plan)
+}
+
+/// `first_motion` on any clock, so a simulation can step virtual time instead of waiting on the wall clock.
+pub fn first_motion_with<K: Clock, S: SensorInput<1>, M: MotorOutput<1>>(
+    clock: &K,
     mut sensor: S,
     motor: &mut M,
     plan: &Plan,
@@ -128,7 +139,8 @@ pub fn first_motion<S: SensorInput<1>, M: MotorOutput<1>>(
         run_after_estop: false,
         ..LoopConfig::default()
     };
-    let (report, _, _) = run_loop(
+    let (report, _, _) = run_loop_with(
+        clock,
         &cfg,
         &mut Frozen(first),
         &mut recorder,
@@ -145,10 +157,14 @@ pub fn first_motion<S: SensorInput<1>, M: MotorOutput<1>>(
     }
 
     // Feedback that queued while the loop was idle is read out first, so the move starts from where the joint is now and not from old frames.
-    let settle_until = Instant::now() + SETTLE;
+    let settle_until = clock.now() + SETTLE;
     let mut now = first;
-    while Instant::now() < settle_until {
+    while clock.now() < settle_until {
         now = sensor.read().map_err(|e| Refused::NoFeedback(e.kind))?;
+        clock.sleep_until(
+            clock.now() + Duration::from_secs_f64(1.0 / plan.hz),
+            Duration::ZERO,
+        );
     }
     let start = now.values[0];
     let mut setpoints = |t: Duration| {
@@ -173,7 +189,8 @@ pub fn first_motion<S: SensorInput<1>, M: MotorOutput<1>>(
         duration: plan.hold + RAMP + Duration::from_millis(1500),
         ..cfg
     };
-    let (report, _, _) = run_loop(
+    let (report, _, _) = run_loop_with(
+        clock,
         &cfg,
         &mut watched,
         motor,

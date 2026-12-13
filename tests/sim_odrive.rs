@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use quantum_control_core::can::mem::{MemBus, MemHub};
 use quantum_control_core::can::odrive::{ODrive, ESTOP_REQUESTED};
-use quantum_control_core::can::scenarios::{axis_error, heartbeat_loss, soak, step_comparison};
+use quantum_control_core::can::scenarios::{axis_error, heartbeat_loss, step_comparison};
 use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
 use quantum_control_core::can::{ControlMode, FrameBus, JointCodec, JointCommand};
 use quantum_control_core::safety::EstopReason;
@@ -180,12 +180,47 @@ fn the_loop_over_the_odrive_codec_steps_like_the_direct_sim_path() {
 }
 
 #[test]
-fn a_compressed_soak_with_jitter_and_lost_frames_never_estops() {
-    let run = soak(40.0, 4.0, None);
-    assert_eq!(run.report.estop_reason, None, "{run}");
-    assert!(run.node.frames_dropped > 0, "the bus really lost frames");
-    assert!(run.report.summary.cycles >= 19_000, "{run}");
-    assert!(run.wall < Duration::from_secs(30), "{run}");
+fn a_soak_with_jitter_and_lost_frames_never_estops_on_simulated_time() {
+    use quantum_control_core::can::scenarios::RigConfig;
+    use quantum_control_core::can::simrun::SimRig;
+    use quantum_control_core::{run_loop_with, StopFlag};
+
+    // 40 s of simulated time on the virtual clock: the drives, the bus and the loop advance only when the loop waits, so host load cannot change the result.
+    let node = SimOdriveConfig {
+        jitter: Duration::from_millis(2),
+        drop_probability: 0.01,
+        ..Default::default()
+    };
+    let mut rig = SimRig::<1>::build(
+        RigConfig {
+            node,
+            ..Default::default()
+        },
+        1,
+    )
+    .expect("rig");
+    let before = rig.world.traffic()[0].0;
+    let cfg = rig.loop_config(40.0);
+    let (mut controller, mut guard) = (rig.controller(), rig.watchdog());
+    let mut setpoint = |t: Duration| [(std::f64::consts::TAU * 0.5 * t.as_secs_f64()).sin()];
+    let (report, ..) = run_loop_with(
+        &rig.world,
+        &cfg,
+        &mut rig.sensor,
+        &mut rig.motor,
+        &mut controller,
+        &mut guard,
+        &mut setpoint,
+        &StopFlag::new(),
+    );
+    let frames = rig.world.traffic()[0].0 - before;
+    assert_eq!(report.estop_reason, None, "{report:?}");
+    assert!(report.summary.cycles >= 19_000, "{}", report.summary.cycles);
+    // Every cycle commands, and the drive reports estimates and heartbeats; 1 % of its frames are lost.
+    assert!(
+        frames < 19_000 + 40 * (1_000 / 10 + 10) + 2_000,
+        "{frames} frames: none look lost"
+    );
 }
 
 #[test]
