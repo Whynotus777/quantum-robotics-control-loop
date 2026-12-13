@@ -19,16 +19,19 @@ pub enum Trigger {
     Emergency,
     /// An operator-initiated stop (the commissioning drill).
     Operator,
+    /// A joint strayed past its tracking-error limit while following a trajectory.
+    Tracking,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 6] = [
+    pub const ALL: [Trigger; 7] = [
         Self::CommLoss,
         Self::QuickStop,
         Self::Jam,
         Self::HardStop,
         Self::Emergency,
         Self::Operator,
+        Self::Tracking,
     ];
 
     pub fn name(self) -> &'static str {
@@ -39,6 +42,7 @@ impl Trigger {
             Self::HardStop => "hard_stop",
             Self::Emergency => "emergency",
             Self::Operator => "operator",
+            Self::Tracking => "tracking",
         }
     }
 }
@@ -62,6 +66,10 @@ pub enum Event {
     Telemetry,
     /// The coordinated safe stop engaged because of 'trigger' on this record's joint, or (stopped) has brought every joint to rest.
     Supervisor { trigger: Trigger, stopped: bool },
+    /// A periodic sample of how far one joint is from its trajectory reference (rad, reference minus measured).
+    Tracking { error_rad: f64 },
+    /// A joint's tracking error passed its limit: a safe-stop trigger.
+    TrackingBreach { error_rad: f64 },
     /// The operator asked for a reset; 'accepted' says whether it was granted (every fault cleared and every joint reporting).
     Reset { accepted: bool },
 }
@@ -75,6 +83,7 @@ impl Event {
             Self::Jam => Some(Trigger::Jam),
             Self::HardStop => Some(Trigger::HardStop),
             Self::Emergency { .. } => Some(Trigger::Emergency),
+            Self::TrackingBreach { .. } => Some(Trigger::Tracking),
             _ => None,
         }
     }
@@ -90,6 +99,8 @@ impl Event {
             Self::Telemetry => "telemetry",
             Self::Supervisor { .. } => "supervisor",
             Self::Reset { .. } => "reset",
+            Self::Tracking { .. } => "tracking",
+            Self::TrackingBreach { .. } => "tracking_breach",
         }
     }
 }
@@ -124,6 +135,9 @@ impl Record {
             Event::Emergency { code } => format!(r#","code":{code}"#),
             Event::StateChange { from, to } => format!(r#","from":{from},"to":{to}"#),
             Event::Reset { accepted } => format!(r#","accepted":{accepted}"#),
+            Event::Tracking { error_rad } | Event::TrackingBreach { error_rad } => {
+                format!(r#","error_rad":{}"#, num(error_rad))
+            }
             Event::Supervisor { trigger, stopped } => format!(
                 r#","trigger":"{}","phase":"{}""#,
                 trigger.name(),

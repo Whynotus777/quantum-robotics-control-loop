@@ -64,6 +64,7 @@ pub mod step;
 pub mod supervisor;
 pub mod telemetry;
 pub mod traits;
+pub mod trajectory;
 
 pub use controller::{Controller, ModeController, PdController};
 pub use loop_rt::{run_loop, run_loop_with, LoopConfig, LoopReport, SetpointSource, StopFlag};

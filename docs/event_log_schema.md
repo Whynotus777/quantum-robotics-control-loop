@@ -33,8 +33,10 @@ A non-finite measurement is written as null.
 | emergency | code | a CANopen emergency frame (0x080+node); code is its error code |
 | jam | | the joint is still (below still_rad_s) while pushing (torque or command at least push_nm) for still_cycles cycles, away from any known stop limit it pushes toward; it may creep or be fully locked |
 | hard_stop | | as jam, but within stop_margin_rad of a known stop limit in the direction it pushes: pinned against a mechanical end |
-| supervisor | trigger, phase | the coordinated safe stop: phase engaged when a trigger (comm_loss, quick_stop, jam, hard_stop, emergency, or operator for a commissioning drill; on this record's joint) first fired and every joint's command became a ramp to zero velocity at its decel limit; phase stopped when every non-faulted joint is at rest (measured speed below 0.02 rad/s). The stop is latched until an accepted operator reset |
+| supervisor | trigger, phase | the coordinated safe stop: phase engaged when a trigger (comm_loss, quick_stop, jam, hard_stop, emergency, operator for a commissioning drill, or tracking for a trajectory breach; on this record's joint) first fired and every joint's command became a ramp to zero velocity at its decel limit; phase stopped when every non-faulted joint is at rest (measured speed below 0.02 rad/s). The stop is latched until an accepted operator reset |
 | reset | accepted | an operator reset request (stdin command reset with --safe-stop): accepted true when no joint is faulted, silent, jammed, hard-stopped or tripped, and the safe stop re-arms; accepted false when refused and the stop stays latched |
+| tracking | error_rad | a periodic sample while a trajectory is followed: the joint's reference position minus its measured position (rad); position_rad and velocity_rad_s are the measurement |
+| tracking_breach | error_rad | the same error past the joint's breach limit: a safe-stop trigger (supervisor trigger tracking), logged once per joint, and not again once any trigger has stopped the loop |
 | dropped | count | records lost because the logger fell behind |
 
 A still, pushing joint is a hard_stop only when a stop limit it is pushing toward is known (stops given to the logger) and it is within stop_margin_rad of it; otherwise it is a jam, whether it creeps or is fully locked.

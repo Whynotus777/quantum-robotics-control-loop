@@ -178,6 +178,27 @@ impl<const N: usize> Shared<N> {
         }
     }
 
+    /// Logs how far joint 'joint' is from its trajectory reference ('error_rad', reference minus measured) and, for a breach, logs it as a trigger so the safe stop engages.
+    pub fn tracking(
+        &self,
+        joint: usize,
+        s: &crate::traits::Sample<N>,
+        error_rad: f64,
+        breach: bool,
+    ) {
+        let j = Joint {
+            position: s.values[joint],
+            velocity: s.velocities[joint],
+            ..Joint::BLANK
+        };
+        let event = if breach {
+            Event::TrackingBreach { error_rad }
+        } else {
+            Event::Tracking { error_rad }
+        };
+        self.emit(joint, event, &j);
+    }
+
     /// Trips the safe stop on the operator's say-so, as a drill or a manual stop (the first trigger still wins).
     pub fn operator_stop(&self, joint: usize) {
         let index = Trigger::ALL
