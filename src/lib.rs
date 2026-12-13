@@ -47,6 +47,7 @@
 
 pub mod alerts;
 pub mod can;
+pub mod clock;
 pub mod controller;
 pub mod loop_rt;
 pub mod report;
@@ -59,7 +60,7 @@ pub mod telemetry;
 pub mod traits;
 
 pub use controller::{Controller, PdController};
-pub use loop_rt::{run_loop, LoopConfig, LoopReport, SetpointSource, StopFlag};
+pub use loop_rt::{run_loop, run_loop_with, LoopConfig, LoopReport, SetpointSource, StopFlag};
 pub use safety::{SafetyAction, SafetyConfig, SafetyState, Watchdog};
 pub use sim::{SimMotor, SimSensor};
 pub use stats::{LoopStats, StatsSummary};

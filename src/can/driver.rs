@@ -72,6 +72,8 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     /// Feedback from several buses at once: a read waits on all of `buses` and takes the first frame from any.
     pub fn sharded(buses: Vec<B>, codec: C, timeout: Duration) -> Self {
         const { assert!(N > 0 && N <= MAX_JOINTS) };
+        assert!(!buses.is_empty(), "a sensor needs a bus");
+        let now = buses[0].now();
         Self {
             buses,
             codec,
@@ -82,10 +84,10 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             sequence: 0,
             last: None,
             health_timeout: None,
-            last_health: [Instant::now(); N],
+            last_health: [now; N],
             feedback_timeout: None,
-            last_feedback: [Instant::now(); N],
-            last_read: Instant::now(),
+            last_feedback: [now; N],
+            last_read: now,
             last_grace: None,
             policy: FaultPolicy::AllAxes,
             faults: JointFaults::default(),
@@ -126,6 +128,10 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         Ok(())
     }
 
+    fn now(&self) -> Instant {
+        self.buses[0].now()
+    }
+
     /// The joints still expected to report.
     fn live(&self) -> u64 {
         Self::ALL & !self.faults.mask()
@@ -134,7 +140,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
 
 impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B, C, N> {
     fn read(&mut self) -> Result<Sample<N>, IoError> {
-        let started = Instant::now();
+        let started = self.now();
         let deadline = started + self.timeout;
         // Silence only counts while the host is listening: after a stall of the loop itself longer than the detection
         // window (the drives' frames since then are not yet drained, or never came because the whole host stood still)
@@ -160,7 +166,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             let wait = if self.fresh & self.live() == self.live() {
                 Duration::ZERO
             } else {
-                deadline.saturating_duration_since(Instant::now())
+                deadline.saturating_duration_since(self.now())
             };
             let Some(frame) = B::recv_many(&mut self.buses, wait)? else {
                 break;
@@ -171,14 +177,14 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                     self.position[joint] = fb.position_rad;
                     self.velocity[joint] = fb.velocity_rad_s;
                     self.fresh |= 1 << joint;
-                    self.last_feedback[joint] = Instant::now();
+                    self.last_feedback[joint] = self.now();
                 }
-                Some(Rx::Health(joint)) if joint < N => self.last_health[joint] = Instant::now(),
+                Some(Rx::Health(joint)) if joint < N => self.last_health[joint] = self.now(),
                 _ => {}
             }
         }
         if let Some(limit) = self.health_timeout {
-            let now = Instant::now();
+            let now = self.now();
             for joint in 0..N {
                 if now.saturating_duration_since(self.last_health[joint]) > limit {
                     self.contain(joint, "heartbeat lost")?;
@@ -186,7 +192,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             }
         }
         if let Some(limit) = self.feedback_timeout {
-            let now = Instant::now();
+            let now = self.now();
             for joint in 0..N {
                 if now.saturating_duration_since(self.last_feedback[joint]) > limit {
                     self.contain(joint, "feedback lost")?;
@@ -205,7 +211,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             let sample = Sample {
                 values: self.position,
                 velocities: self.velocity,
-                captured_at: Instant::now(),
+                captured_at: self.now(),
                 sequence: self.sequence,
             };
             self.last = Some(sample);

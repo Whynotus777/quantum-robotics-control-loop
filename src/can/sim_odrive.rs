@@ -197,15 +197,23 @@ impl Drop for SimOdrive {
     }
 }
 
+/// Uniform in [0, 1) from xorshift64*, so a seed reproduces the same bus behavior.
+pub(crate) fn uniform(state: &mut u64) -> f64 {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+}
+
 /// A periodic emission: nominal grid time plus a random per-frame delay.
-struct Tick {
+pub(crate) struct Tick {
+    pub(crate) at: Instant,
     period: Duration,
     grid: Instant,
-    at: Instant,
 }
 
 impl Tick {
-    fn new(period: Duration, now: Instant) -> Self {
+    pub(crate) fn new(period: Duration, now: Instant) -> Self {
         Self {
             period,
             grid: now,
@@ -213,18 +221,90 @@ impl Tick {
         }
     }
 
-    fn advance(&mut self, jitter: Duration, rand: f64) {
+    pub(crate) fn advance(&mut self, jitter: Duration, rand: f64) {
         self.grid += self.period;
         self.at = self.grid + jitter.mul_f64(rand);
     }
 }
 
-struct Axis {
-    node: u8,
-    state: AxisState,
-    error: u32,
+/// What a host frame changed in an axis, for the owner to act on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reaction {
+    Nothing,
+    /// A torque command was applied.
+    Torque,
+    /// The axis dropped out of closed loop.
+    Idled,
+    Estop,
+}
+
+/// One drive's CANSimple state machine, shared by the threaded node and the simulated-time world.
+pub(crate) struct Axis {
+    pub(crate) node: u8,
+    pub(crate) state: AxisState,
+    pub(crate) error: u32,
     control_mode: u32,
-    torque_nm: f64,
+    pub(crate) torque_nm: f64,
+}
+
+impl Axis {
+    pub(crate) const fn new(node: u8) -> Self {
+        Self {
+            node,
+            state: AxisState::Idle,
+            error: 0,
+            control_mode: CONTROL_VELOCITY,
+            torque_nm: 0.0,
+        }
+    }
+
+    /// An axis with an error drops out of closed loop and stops driving torque.
+    pub(crate) fn idle_if_faulted(&mut self) -> bool {
+        let faulted = self.error != 0;
+        if faulted {
+            self.state = AxisState::Idle;
+            self.torque_nm = 0.0;
+        }
+        faulted
+    }
+
+    pub(crate) fn on_host(&mut self, msg: HostMsg) -> Reaction {
+        match msg {
+            HostMsg::Torque(nm)
+                if self.state == AxisState::ClosedLoopControl
+                    && self.control_mode == CONTROL_TORQUE =>
+            {
+                self.torque_nm = nm;
+                Reaction::Torque
+            }
+            HostMsg::SetControllerMode { control_mode, .. } => {
+                self.control_mode = control_mode;
+                Reaction::Nothing
+            }
+            HostMsg::SetAxisState(state) => {
+                self.state = if state == AxisState::ClosedLoopControl as u32 && self.error == 0 {
+                    AxisState::ClosedLoopControl
+                } else {
+                    AxisState::Idle
+                };
+                if self.state == AxisState::Idle {
+                    self.torque_nm = 0.0;
+                    return Reaction::Idled;
+                }
+                Reaction::Nothing
+            }
+            HostMsg::Estop => {
+                self.error |= ESTOP_REQUESTED;
+                self.idle_if_faulted();
+                Reaction::Estop
+            }
+            HostMsg::ClearErrors => {
+                self.error = 0;
+                Reaction::Nothing
+            }
+            _ => Reaction::Nothing,
+        }
+    }
 }
 
 struct Node<B, const N: usize> {
@@ -250,13 +330,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         Self {
             buses,
             bus_of,
-            axes: nodes.map(|node| Axis {
-                node,
-                state: AxisState::Idle,
-                error: 0,
-                control_mode: CONTROL_VELOCITY,
-                torque_nm: 0.0,
-            }),
+            axes: nodes.map(Axis::new),
             motor: SharedMotor(plant.clone()),
             sensor: SimSensor::new(plant),
             rng: cfg.seed | 1,
@@ -265,12 +339,8 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         }
     }
 
-    /// Uniform in [0, 1) from xorshift64*, so a seed reproduces the same bus behavior.
     fn rand(&mut self) -> f64 {
-        self.rng ^= self.rng >> 12;
-        self.rng ^= self.rng << 25;
-        self.rng ^= self.rng >> 27;
-        (self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        uniform(&mut self.rng)
     }
 
     fn run(mut self) {
@@ -319,9 +389,8 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
 
     /// A faulted axis drops out of closed loop and stops driving torque.
     fn idle_faulted_axes(&mut self) {
-        for axis in self.axes.iter_mut().filter(|a| a.error != 0) {
-            axis.state = AxisState::Idle;
-            axis.torque_nm = 0.0;
+        for axis in &mut self.axes {
+            axis.idle_if_faulted();
         }
         self.drive();
     }
@@ -338,35 +407,17 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let Some(i) = self.axes.iter().position(|a| a.node == node) else {
             return;
         };
-        let axis = &mut self.axes[i];
-        match msg {
-            HostMsg::Torque(nm)
-                if axis.state == AxisState::ClosedLoopControl
-                    && axis.control_mode == CONTROL_TORQUE =>
-            {
-                axis.torque_nm = nm;
+        match self.axes[i].on_host(msg) {
+            Reaction::Nothing => {}
+            Reaction::Torque => {
                 self.shared.applied.fetch_add(1, Relaxed);
                 self.drive();
             }
-            HostMsg::SetControllerMode { control_mode, .. } => axis.control_mode = control_mode,
-            HostMsg::SetAxisState(state) => {
-                axis.state = if state == AxisState::ClosedLoopControl as u32 && axis.error == 0 {
-                    AxisState::ClosedLoopControl
-                } else {
-                    AxisState::Idle
-                };
-                if axis.state == AxisState::Idle {
-                    axis.torque_nm = 0.0;
-                    self.drive();
-                }
-            }
-            HostMsg::Estop => {
+            Reaction::Idled => self.drive(),
+            Reaction::Estop => {
                 self.shared.estop_at.lock().expect("estop_at")[i].get_or_insert_with(Instant::now);
-                axis.error |= ESTOP_REQUESTED;
-                self.idle_faulted_axes();
+                self.drive();
             }
-            HostMsg::ClearErrors => axis.error = 0,
-            _ => {}
         }
     }
 

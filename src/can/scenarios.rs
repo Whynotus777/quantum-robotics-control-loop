@@ -23,10 +23,10 @@ use crate::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use crate::step::{step_metrics, Recorder, StepMetrics};
 use crate::{run_loop, LoopConfig, LoopReport, PdController, SafetyConfig, StopFlag, Watchdog};
 
-const INERTIA: f64 = 0.02;
-const DAMPING: f64 = 0.05;
-const KP: f64 = 4.0;
-const KD: f64 = 0.4;
+pub(crate) const INERTIA: f64 = 0.02;
+pub(crate) const DAMPING: f64 = 0.05;
+pub(crate) const KP: f64 = 4.0;
+pub(crate) const KD: f64 = 0.4;
 /// Loop rate of every scenario at compression 1.
 pub const LOOP_HZ: f64 = 500.0;
 /// Share of the bus a configuration may use by default; the rest is headroom for retries, e-stop bursts and other nodes.
@@ -34,7 +34,7 @@ pub const MAX_BUS_UTILISATION: f64 = 0.7;
 /// Step response timing shared by the direct and CAN runs.
 const STEP_AT: f64 = 0.2;
 /// Simulated-time limits: three missed estimates and three and a half missed heartbeats.
-const SENSOR_TIMEOUT: Duration = Duration::from_millis(35);
+pub(crate) const SENSOR_TIMEOUT: Duration = Duration::from_millis(35);
 /// Wall-clock floor for the scaled timeouts, so a compressed run is not tripped by ordinary scheduler hiccups.
 const TIMEOUT_FLOOR: Duration = Duration::from_millis(250);
 /// Consecutive late cycles tolerated: scenarios measure misses instead of dying on a busy host.
@@ -191,7 +191,7 @@ fn scaled(timeout: Duration, k: f64) -> Duration {
     timeout.div_f64(k).max(TIMEOUT_FLOOR.min(timeout))
 }
 
-fn watchdog<const N: usize>(sensor_timeout: Duration) -> Watchdog<N> {
+pub(crate) fn watchdog<const N: usize>(sensor_timeout: Duration) -> Watchdog<N> {
     Watchdog::new(SafetyConfig {
         sensor_timeout,
         max_consecutive_overruns: LENIENT_OVERRUNS,

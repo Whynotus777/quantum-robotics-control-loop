@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::clock::{Clock, SystemClock};
 use crate::controller::Controller;
 use crate::safety::{EstopReason, SafetyState, Watchdog};
 use crate::stats::{LoopStats, StatsSummary};
@@ -106,7 +107,7 @@ pub fn sleep_until(deadline: Instant, spin_tail: Duration) {
     }
 }
 
-/// Run the fixed-rate loop on the current thread. Returns timing + safety report.
+/// Run the fixed-rate loop on the current thread against the system clock. Returns timing + safety report.
 pub fn run_loop<const N: usize, S, M, C, T>(
     cfg: &LoopConfig,
     sensor: &mut S,
@@ -122,6 +123,33 @@ where
     C: Controller<N>,
     T: SetpointSource<N>,
 {
+    let clock = SystemClock {
+        absolute: cfg.absolute_sleep,
+    };
+    run_loop_with(
+        &clock, cfg, sensor, motor, controller, watchdog, setpoints, stop,
+    )
+}
+
+/// [`run_loop`] on any [`Clock`]: the same code runs against system time in production and virtual time in simulation.
+#[allow(clippy::too_many_arguments)] // the loop's parts are separate on purpose: run_loop takes the same plus the clock
+pub fn run_loop_with<K, const N: usize, S, M, C, T>(
+    clock: &K,
+    cfg: &LoopConfig,
+    sensor: &mut S,
+    motor: &mut M,
+    controller: &mut C,
+    watchdog: &mut Watchdog<N>,
+    setpoints: &mut T,
+    stop: &StopFlag,
+) -> (LoopReport, [f64; N], Option<[f64; N]>)
+where
+    K: Clock,
+    S: SensorInput<N>,
+    M: MotorOutput<N>,
+    C: Controller<N>,
+    T: SetpointSource<N>,
+{
     let period = cfg.period();
     let dt = period.as_secs_f64();
     let total_cycles = (cfg.duration.as_secs_f64() * cfg.hz).round() as u64;
@@ -129,7 +157,7 @@ where
     if cfg.cpu_time {
         stats = stats.with_compute(total_cycles as usize + 1);
     }
-    let start = Instant::now();
+    let start = clock.now();
     let mut last_command = [0.0; N];
     let mut last_measured: Option<[f64; N]> = None;
     let mut estop_cycle = None;
@@ -142,12 +170,8 @@ where
             break;
         }
         let release = start + period * (k as u32);
-        if cfg.absolute_sleep {
-            crate::rt::sleep_until_abs(release, cfg.spin_tail);
-        } else {
-            sleep_until(release, cfg.spin_tail);
-        }
-        let wake = Instant::now();
+        clock.sleep_until(release, cfg.spin_tail);
+        let wake = clock.now();
         let jitter = wake.saturating_duration_since(release);
         let cpu_start = cfg.cpu_time.then(crate::rt::thread_cpu_time);
 
@@ -214,7 +238,7 @@ where
         }
 
         // 5. Timing accounting: deadline = next release.
-        let done = Instant::now();
+        let done = clock.now();
         let exec = done.saturating_duration_since(wake);
         stats.record(jitter, exec, period);
         if let Some(start) = cpu_start {
@@ -233,7 +257,7 @@ where
         estop_cycle = Some(stats.cycles.saturating_sub(1));
     }
 
-    let elapsed = start.elapsed();
+    let elapsed = clock.now().saturating_duration_since(start);
     let achieved_hz = if elapsed.as_secs_f64() > 0.0 {
         stats.cycles as f64 / elapsed.as_secs_f64()
     } else {

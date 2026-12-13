@@ -23,6 +23,8 @@
 //! bus load is over the limit. `fleet-load` also measures the load, `fleet-cpu` leaves the meter off to time the tick, and
 //! `fleet-estop` injects an axis fault `--trials T` times (default 20) under `--policy all|halves` (every axis, or only the
 //! fault's half of the axes, or the fault's bus with `bus`). `fleet-plan` only prints the axis-to-bus assignment and each bus's computed load, and with
+//! `--sim-time` (with `--seed S`, default 1) runs `fleet-load` and `fleet-estop` on deterministic simulated time instead of the wall clock: the same loop, codec and detectors over
+//! a bus model with exact frame timing, so a seed fixes every figure whatever else the host is doing.
 //! `--fd-data-bitrate BPS` computes it for CAN FD frames (planning arithmetic: the simulator and SocketCAN driver are classic CAN). With `--can ... --odrive ... --bitrate BPS` the real run is checked against the same budget first.
 
 use std::time::Duration;
@@ -278,6 +280,7 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
     use quantum_control_core::can::driver::FaultPolicy;
     use quantum_control_core::can::fleet::{isolation, run, Fault};
     use quantum_control_core::can::scenarios::{RigConfig, LOOP_HZ};
+    use quantum_control_core::can::simrun;
 
     let loop_hz = arg(args, "--loop-hz").map_or(LOOP_HZ, |v| v.parse().expect("--loop-hz"));
     let buses = arg(args, "--buses").map_or(1, |v| v.parse().expect("--buses"));
@@ -319,6 +322,10 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
         }
         return;
     }
+    let (sim_time, seed) = (
+        args.iter().any(|a| a == "--sim-time"),
+        arg(args, "--seed").map_or(1, |v| v.parse().expect("--seed")),
+    );
     if mode == "fleet-estop" {
         let trials = arg(args, "--trials").map_or(20, |v| v.parse().expect("--trials"));
         let fault = match arg(args, "--fault").as_deref() {
@@ -330,7 +337,12 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
                 std::process::exit(2);
             }
         };
-        match isolation::<N>(cfg, fault, label, trials) {
+        let result = if sim_time {
+            simrun::isolation::<N>(cfg, fault, label, trials, seed)
+        } else {
+            isolation::<N>(cfg, fault, label, trials)
+        };
+        match result {
             Ok(run) => println!("{run}"),
             Err(e) => {
                 eprintln!("bus budget: {e}");
@@ -339,10 +351,13 @@ fn fleet<const N: usize>(mode: &str, args: &[String]) {
         }
         return;
     }
-    match run(
-        cfg,
-        arg(args, "--sim-seconds").map_or(5.0, |v| v.parse().expect("--sim-seconds")),
-    ) {
+    let seconds = arg(args, "--sim-seconds").map_or(5.0, |v| v.parse().expect("--sim-seconds"));
+    let fleet_run = if sim_time {
+        simrun::run(cfg, seconds, seed).map(|f| f.run)
+    } else {
+        run(cfg, seconds)
+    };
+    match fleet_run {
         Ok(run) => {
             println!(
                 "{run}

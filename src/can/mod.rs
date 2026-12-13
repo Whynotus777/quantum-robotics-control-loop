@@ -14,6 +14,8 @@ pub mod odrive;
 pub mod scenarios;
 pub mod shard;
 pub mod sim_odrive;
+pub mod simrun;
+pub mod simtime;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socket;
 
@@ -44,6 +46,11 @@ pub trait FrameBus {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError>;
     /// Next frame, waiting at most `timeout` (zero = poll); `Ok(None)` on timeout.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, IoError>;
+
+    /// The time this bus's frames are stamped with: the system clock, or the virtual clock of a simulated bus.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 
     /// Next frame from any of `buses` (the first bus with one waiting), within `timeout`. The default polls every
     /// bus in turn with short sleeps; implementations that can wait on all of them at once should override it.

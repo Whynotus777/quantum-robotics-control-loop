@@ -15,6 +15,7 @@ use super::odrive::ESTOP_REQUESTED;
 use super::scenarios::{Rig, RigConfig};
 use super::shard::ShardError;
 use super::sim_odrive::SimOdrive;
+use super::simtime::Injection;
 use crate::{run_loop, LoopReport, StopFlag};
 
 /// Frames and bits the bus really carried, per simulated second.
@@ -175,6 +176,15 @@ pub enum Fault {
 }
 
 impl Fault {
+    /// The same fault as a scheduled injection into the simulated-time world.
+    pub(crate) fn injection(self) -> Injection {
+        match self {
+            Self::AxisError => Injection::AxisError(ESTOP_REQUESTED),
+            Self::EstimatesLost => Injection::MuteEstimates,
+            Self::HeartbeatLost => Injection::MuteHeartbeats,
+        }
+    }
+
     fn inject(self, node: &SimOdrive) {
         match self {
             Self::AxisError => node.inject_axis_error(0, ESTOP_REQUESTED),
@@ -183,7 +193,7 @@ impl Fault {
         }
     }
 
-    fn bound(self, detection: &Detection, loop_hz: f64) -> Duration {
+    pub(crate) fn bound(self, detection: &Detection, loop_hz: f64) -> Duration {
         let b = detection.bounds(loop_hz);
         match self {
             Self::AxisError => b.axis_error,
@@ -226,6 +236,114 @@ pub struct Isolation {
     pub unrelated: usize,
 }
 
+/// Accumulates trials of one fault into an [`Isolation`], whichever clock the trials ran on.
+pub(crate) struct Tally {
+    latencies: Vec<Duration>,
+    skews: Vec<Duration>,
+    bus_skews: Vec<Duration>,
+    stopped: (usize, usize),
+    loop_estops: usize,
+    unrelated: usize,
+    /// The axes the policy stops for a fault on axis 0.
+    expected: Vec<bool>,
+    buses: usize,
+    trials: usize,
+}
+
+impl Tally {
+    pub(crate) fn new<const N: usize>(cfg: &RigConfig<N>) -> Self {
+        Self {
+            latencies: Vec::new(),
+            skews: Vec::new(),
+            bus_skews: Vec::new(),
+            stopped: (usize::MAX, 0),
+            loop_estops: 0,
+            unrelated: 0,
+            expected: (0..N)
+                .map(|j| match cfg.policy {
+                    FaultPolicy::AxisGroups(g) => g[j] == g[0],
+                    FaultPolicy::AllAxes => true,
+                })
+                .collect(),
+            buses: cfg.buses,
+            trials: 0,
+        }
+    }
+
+    /// One trial: the fault went in at `injected_at`, `stops` is when each axis got its Estop frame, `bus_of` where each sits.
+    pub(crate) fn trial(
+        &mut self,
+        bus_of: &[u8],
+        injected_at: Instant,
+        stops: &[Option<Instant>],
+        loop_estopped: bool,
+    ) {
+        self.trials += 1;
+        self.unrelated += usize::from(
+            stops
+                .iter()
+                .zip(&self.expected)
+                .any(|(t, &e)| t.is_some() && !e),
+        );
+        let times: Vec<Option<Instant>> = stops
+            .iter()
+            .zip(&self.expected)
+            .map(|(t, &e)| t.filter(|_| e))
+            .collect();
+        let mut arrivals: Vec<Instant> = times.iter().copied().flatten().collect();
+        arrivals.sort();
+        let mut first_on_bus = vec![None::<Instant>; self.buses];
+        for (at, &bus) in times.iter().zip(bus_of) {
+            let slot = &mut first_on_bus[usize::from(bus)];
+            *slot = (*slot).into_iter().chain(*at).min();
+        }
+        let firsts: Vec<Instant> = first_on_bus.into_iter().flatten().collect();
+        if let (Some(&lo), Some(&hi), true) =
+            (firsts.iter().min(), firsts.iter().max(), firsts.len() > 1)
+        {
+            self.bus_skews.push(hi - lo);
+        }
+        self.latencies.extend(
+            arrivals
+                .iter()
+                .map(|&at| at.saturating_duration_since(injected_at)),
+        );
+        if let (Some(&first), Some(&last)) = (arrivals.first(), arrivals.last()) {
+            self.skews.push(last - first);
+        }
+        self.stopped = (
+            self.stopped.0.min(arrivals.len()),
+            self.stopped.1.max(arrivals.len()),
+        );
+        self.loop_estops += usize::from(loop_estopped);
+    }
+
+    pub(crate) fn finish<const N: usize>(
+        mut self,
+        cfg: &RigConfig<N>,
+        label: &'static str,
+        fault: Fault,
+    ) -> Isolation {
+        self.latencies.sort();
+        self.skews.sort();
+        self.bus_skews.sort();
+        Isolation {
+            axes: N,
+            buses: cfg.buses.min(N),
+            policy: label,
+            fault,
+            trials: self.trials,
+            bound: fault.bound(&cfg.detection, cfg.loop_hz),
+            latencies: self.latencies,
+            skews: self.skews,
+            bus_skews: self.bus_skews,
+            stopped: self.stopped,
+            loop_estops: self.loop_estops,
+            unrelated: self.unrelated,
+        }
+    }
+}
+
 /// `fault` on axis 0 of a rig built from `cfg` (its policy is named `label`): repeated `trials` times on a fresh rig, injected
 /// mid-run at a different phase of the drive streams each time, then counting which axes got an Estop frame and how long it took.
 pub fn isolation<const N: usize>(
@@ -234,21 +352,13 @@ pub fn isolation<const N: usize>(
     label: &'static str,
     trials: usize,
 ) -> Result<Isolation, ShardError> {
-    let (mut latencies, mut skews, mut bus_skews, mut stopped, mut loop_estops, mut unrelated) =
-        (Vec::new(), Vec::new(), Vec::new(), (usize::MAX, 0), 0, 0);
-    let expected: Vec<bool> = (0..N)
-        .map(|j| match cfg.policy {
-            FaultPolicy::AxisGroups(g) => g[j] == g[0],
-            FaultPolicy::AllAxes => true,
-        })
-        .collect();
+    let mut tally = Tally::new(&cfg);
     let sweep = cfg
         .detection
         .heartbeat_period
         .max(cfg.detection.estimate_period);
-    let bound = fault.bound(&cfg.detection, cfg.loop_hz);
     // Long enough for the fault to be seen and acted on, with room for a slow trial.
-    let settle = 2 * bound + Duration::from_millis(50);
+    let settle = 2 * fault.bound(&cfg.detection, cfg.loop_hz) + Duration::from_millis(50);
     for trial in 0..trials {
         let mut rig = Rig::<N>::build(cfg)?;
         let (loop_cfg, mut controller, mut guard) =
@@ -286,54 +396,14 @@ pub fn isolation<const N: usize>(
         });
         // The loop returns as it sends the Estop frames; give the drive thread a moment to receive them.
         thread::sleep(Duration::from_millis(20));
-        let times = node.estop_times();
-        unrelated += usize::from(times.iter().zip(&expected).any(|(t, &e)| t.is_some() && !e));
-        let times: Vec<Option<Instant>> = times
-            .iter()
-            .zip(&expected)
-            .map(|(t, &e)| t.filter(|_| e))
-            .collect();
-        let mut arrivals: Vec<Instant> = times.iter().copied().flatten().collect();
-        arrivals.sort();
-        let mut first_on_bus = vec![None::<Instant>; cfg.buses];
-        for (at, &bus) in times.iter().zip(&bus_of) {
-            let slot = &mut first_on_bus[usize::from(bus)];
-            *slot = (*slot).into_iter().chain(*at).min();
-        }
-        let firsts: Vec<Instant> = first_on_bus.into_iter().flatten().collect();
-        if let (Some(&lo), Some(&hi), true) =
-            (firsts.iter().min(), firsts.iter().max(), firsts.len() > 1)
-        {
-            bus_skews.push(hi - lo);
-        }
-        latencies.extend(
-            arrivals
-                .iter()
-                .map(|&at| at.saturating_duration_since(injected_at)),
+        tally.trial(
+            &bus_of,
+            injected_at,
+            &node.estop_times(),
+            report.estop_reason.is_some(),
         );
-        if let (Some(&first), Some(&last)) = (arrivals.first(), arrivals.last()) {
-            skews.push(last - first);
-        }
-        stopped = (stopped.0.min(arrivals.len()), stopped.1.max(arrivals.len()));
-        loop_estops += usize::from(report.estop_reason.is_some());
     }
-    latencies.sort();
-    skews.sort();
-    bus_skews.sort();
-    Ok(Isolation {
-        axes: N,
-        buses: cfg.buses.min(N),
-        policy: label,
-        fault,
-        trials,
-        bound,
-        latencies,
-        skews,
-        bus_skews,
-        stopped,
-        loop_estops,
-        unrelated,
-    })
+    Ok(tally.finish(&cfg, label, fault))
 }
 
 /// The value at quantile `q` (0 to 1) of an ascending list, nearest rank.
