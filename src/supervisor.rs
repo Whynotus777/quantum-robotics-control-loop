@@ -46,9 +46,10 @@ impl<const N: usize> Limits<N> {
 pub struct Ramp<const N: usize> {
     velocity: [f64; N],
     position: [f64; N],
-    /// Torque-mode joints: the torque commanded last period, and the velocity measured last period.
+    /// Torque-mode joints: the torque commanded last period, the velocity of the last fresh measurement, and the periods since it.
     torque: [f64; N],
     previous_velocity: [f64; N],
+    since: [f64; N],
     tick: usize,
 }
 
@@ -71,15 +72,17 @@ impl<const N: usize> Ramp<N> {
             }),
             torque: *last_command,
             previous_velocity: *measured_velocity,
+            since: [0.0; N],
             tick: 0,
         }
     }
 
-    /// One period of the ramp: the command for every joint in its own mode, and whether all are at rest (reference at zero and measured speed below [STILL_RAD_S]); the joints in 'faulted' (bit i is joint i) report nothing to judge by and their own drive stops them, so they do not count.
+    /// One period of the ramp ('fresh': the measured velocities are new since the last period, which a drive that reports slower than the loop only is on some periods): the command for every joint in its own mode, and whether all are at rest (reference at zero and measured speed below [STILL_RAD_S]); the joints in 'faulted' (bit i is joint i) report nothing to judge by and their own drive stops them, so they do not count.
     pub fn step(
         &mut self,
         limits: &Limits<N>,
         measured_velocity: &[f64; N],
+        fresh: bool,
         faulted: u64,
     ) -> ([f64; N], bool) {
         let mut out = [0.0; N];
@@ -106,22 +109,31 @@ impl<const N: usize> Ramp<N> {
                 ControlMode::Velocity => *v,
                 ControlMode::Position => self.position[j],
                 ControlMode::Torque => {
-                    // Damping alone can exceed the limit, so the torque follows the measured deceleration, read over the last period.
+                    // Damping alone can exceed the limit, so the torque follows the measured deceleration, read over the periods since the last fresh measurement.
                     let cap = limits.inertia_kg_m2[j] * limits.decel_rad_s2[j];
                     let along = if measured_velocity[j] < 0.0 {
                         -1.0
                     } else {
                         1.0
                     };
+                    // A stale reading says nothing new: the torque holds, instead of braking blind and then over-reading the next step as one period's deceleration.
+                    self.since[j] += 1.0;
+                    if !fresh {
+                        out[j] = self.torque[j];
+                        continue;
+                    }
+                    let periods = std::mem::take(&mut self.since[j]);
                     let decel = (self.previous_velocity[j] - measured_velocity[j]) * along
-                        / limits.period_s;
+                        / (periods * limits.period_s);
                     // The torque that holds the speed is the last torque less the acceleration it produced times J; braking J times the
                     // limit below that decelerates at the limit. The command moves a share of the way there each period, so feedback
                     // and drive lag do not overshoot it.
                     let inertia = limits.inertia_kg_m2[j];
-                    let goal = limits.decel_rad_s2[j]
+                    // Never aim to shed more speed than the joint has left by the next reading, so it settles instead of crossing zero between readings.
+                    let goal = (limits.decel_rad_s2[j]
                         * TORQUE_SHARE
-                        * (self.tick as f64 / TORQUE_BUILD).min(1.0);
+                        * (self.tick as f64 / TORQUE_BUILD).min(1.0))
+                    .min(measured_velocity[j].abs() / (periods * limits.period_s));
                     let target = self.torque[j] + along * inertia * (decel - goal);
                     let torque = self.torque[j] + TORQUE_GAIN * (target - self.torque[j]);
                     // Braking (against the motion, or either way once the joint is still) never exceeds J times the limit.

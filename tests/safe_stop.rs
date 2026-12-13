@@ -492,7 +492,7 @@ fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints
     };
     // Both joints turn at 2 rad/s from 1 rad: stopping takes 0.5 s and 0.5 rad.
     let mut ramp = Ramp::start(&limits, &[0.0; 2], &[2.0, 2.0], &[1.0, 1.0]);
-    let (first, _) = ramp.step(&limits, &[2.0, 2.0], 0);
+    let (first, _) = ramp.step(&limits, &[2.0, 2.0], true, 0);
     // Torque mode starts from the last command and moves toward the torque that decelerates at the limit; braking never exceeds J times the limit.
     assert!(
         first[1].abs() < 0.02 * 4.0,
@@ -504,7 +504,7 @@ fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints
     for k in 0..600 {
         // Measured speed falls at twice the limit, so the controller asks for full braking.
         let v = (2.0 - 0.008 * k as f64).max(0.0);
-        let (o, _) = ramp_brake.step(&limits, &[0.0, v], 0);
+        let (o, _) = ramp_brake.step(&limits, &[0.0, v], true, 0);
         peak = peak.max(o[1].abs());
         assert!(
             o[1] >= -0.02 * 4.0 - 1e-12,
@@ -516,7 +516,7 @@ fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints
     let mut out = first;
     let mut at_rest = false;
     for _ in 0..600 {
-        (out, at_rest) = ramp.step(&limits, &[0.0, 0.0], 0);
+        (out, at_rest) = ramp.step(&limits, &[0.0, 0.0], true, 0);
     }
     assert!(at_rest);
     assert!(
@@ -556,4 +556,56 @@ fn a_position_mode_joint_stops_within_its_decel_limit() {
 #[test]
 fn a_torque_mode_joint_stops_within_its_decel_limit() {
     check_mode(ControlMode::Torque);
+}
+
+/// Brakes a torque joint turning at 0.3 rad/s whose drive reports every 'every' periods (the reading held between), and returns the fastest speed it reaches after the stop and the periods until it is at rest. 'blind' reads every held reading as new, as the ramp did before it knew about fresh ones.
+fn brake_with_slow_feedback(every: usize, blind: bool) -> (f64, Option<usize>) {
+    use quantum_control_core::supervisor::Ramp;
+    let limits = Limits {
+        decel_rad_s2: [5.0],
+        modes: [ControlMode::Torque],
+        inertia_kg_m2: [0.02],
+        period_s: 1e-3,
+    };
+    let (inertia, damping) = (0.02, 0.05);
+    let (mut v, mut torque) = (0.3_f64, 0.3 * 0.05);
+    let mut reading = v;
+    let mut ramp = Ramp::start(&limits, &[torque], &[v], &[0.0]);
+    let mut fastest: f64 = 0.0;
+    let mut still = 0;
+    for k in 0..1500 {
+        let fresh = k % every == 0;
+        if fresh {
+            reading = v;
+        }
+        let (out, at_rest) = ramp.step(&limits, &[reading], fresh || blind, 0);
+        torque = out[0];
+        v += (torque - damping * v) / inertia * 1e-3;
+        fastest = fastest.max(v.abs());
+        still = if v.abs() < 0.02 { still + 1 } else { 0 };
+        if at_rest && still > 20 {
+            return (fastest, Some(k));
+        }
+    }
+    (fastest, None)
+}
+
+#[test]
+fn a_drive_that_reports_every_ten_periods_is_braked_to_rest_never_accelerated() {
+    for every in [1, 4, 10, 20] {
+        let (fastest, rest) = brake_with_slow_feedback(every, false);
+        assert!(
+            fastest <= 0.3 + 1e-9,
+            "every {every}: reached {fastest} rad/s"
+        );
+        assert!(
+            rest.is_some_and(|k| k < 600),
+            "every {every}: rest at {rest:?}"
+        );
+    }
+    let (fastest, rest) = brake_with_slow_feedback(10, true);
+    assert!(
+        fastest > 0.3 + 1e-3 || rest.is_none(),
+        "reading held values as new ones must show the old fault: {fastest} {rest:?}"
+    );
 }

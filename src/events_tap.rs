@@ -125,6 +125,8 @@ pub struct Shared<const N: usize> {
     holding: AtomicU64,
     /// The joints commanded in position mode (bit i is joint i): their command is a setpoint, so a joint is pushing when it is that far from it.
     position_mode: AtomicU64,
+    /// A new measurement has been read since the safe stop last stepped.
+    fresh: std::sync::atomic::AtomicBool,
 }
 
 impl<const N: usize> Shared<N> {
@@ -151,6 +153,7 @@ impl<const N: usize> Shared<N> {
             silent_now_shared: AtomicU64::new(0),
             holding: AtomicU64::new(0),
             position_mode: AtomicU64::new(0),
+            fresh: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -397,6 +400,9 @@ where
         };
         let fresh = self.sequence != Some(s.sequence);
         self.sequence = Some(s.sequence);
+        if fresh {
+            self.shared.fresh.store(true, Relaxed);
+        }
         self.stale = if fresh { 0 } else { self.stale + 1 };
         if self.stale == self.shared.watch.stale_cycles {
             self.comm(true);
@@ -532,8 +538,9 @@ impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for ObservedMotor<M, N> {
                 let ramp = self
                     .ramp
                     .get_or_insert_with(|| Ramp::start(limits, &self.last, &velocity, &position));
+                let fresh = self.shared.fresh.swap(false, Relaxed);
                 let (ramped, at_rest) =
-                    ramp.step(limits, &velocity, self.shared.faulted.load(Relaxed));
+                    ramp.step(limits, &velocity, fresh, self.shared.faulted.load(Relaxed));
                 out = ramped;
                 let at = Joint {
                     velocity: velocity[joint],

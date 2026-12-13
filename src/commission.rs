@@ -594,7 +594,7 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
     }
 }
 
-/// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged over five periods, with the tolerance of the vcan check).
+/// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged over five periods plus twice the longest stretch a moving joint repeated one reading, so a drive that reports slower than the loop is not read as braking in one lump; tolerance as in the vcan check).
 fn judge_stop<const N: usize>(
     speeds: &[[f64; N]],
     engage: usize,
@@ -614,9 +614,27 @@ fn judge_stop<const N: usize>(
         .ok_or("the joints did not come to rest")?;
     let took = (rest - engage) as f64 / o.hz;
     let allowed = peak / o.decel_rad_s2 + 0.5;
-    let worst = (engage + 5..speeds.len())
+    let repeats = (0..N)
+        .map(|j| {
+            speeds
+                .windows(2)
+                .scan(0, |run, w| {
+                    *run = if w[0][j] == w[1][j] && w[0][j].abs() >= STILL_RAD_S {
+                        *run + 1
+                    } else {
+                        0
+                    };
+                    Some(*run)
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+    let window = 5 + 2 * repeats;
+    let worst = (engage + window..speeds.len())
         .flat_map(|k| (0..N).map(move |j| (j, k)))
-        .map(|(j, k)| (speeds[k - 5][j] - speeds[k][j]).abs() / (5.0 / o.hz))
+        .map(|(j, k)| (speeds[k - window][j] - speeds[k][j]).abs() / (window as f64 / o.hz))
         .fold(0.0_f64, f64::max);
     let detail = format!(
         "from {peak:.2} rad/s to rest in {took:.2} s (allowed {allowed:.2} s), decel {worst:.2} against {} rad/s^2",
