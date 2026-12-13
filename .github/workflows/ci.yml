@@ -42,6 +42,7 @@ jobs:
         run: |
           cargo clippy --all-targets --features socketcan -- -D warnings
           cargo test --features socketcan --test can_vcan -- --test-threads=1
+          cargo test --features socketcan --test socket_multibus -- --test-threads=1
 
       - name: cargo test (doc tests)
         run: cargo test --doc

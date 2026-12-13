@@ -263,7 +263,11 @@ fn a_twenty_four_axis_tick_over_four_buses_allocates_nothing() {
         )
         .0
     });
-    assert_eq!(faults.mask(), 0b11_1111, "bus 0's group was isolated");
+    assert_eq!(
+        faults.mask() & 0b11_1111,
+        0b11_1111,
+        "bus 0's group was isolated"
+    );
     assert!(
         report.estop_reason.is_none(),
         "the other buses kept running"

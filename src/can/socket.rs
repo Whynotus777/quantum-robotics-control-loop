@@ -18,6 +18,8 @@ pub struct RxFilter {
 
 pub struct SocketBus {
     fd: OwnedFd,
+    /// When this bus last had a frame taken by `recv_many` (a counter shared by the buses read together): the least recently served ready bus goes first.
+    served: u64,
 }
 
 fn check(rc: i32) -> io::Result<()> {
@@ -29,6 +31,24 @@ fn check(rc: i32) -> io::Result<()> {
 }
 
 impl SocketBus {
+    /// Two connected buses over a Unix datagram socketpair carrying the same `can_frame` bytes as an interface, so the real
+    /// `write`, `ppoll` and `read` path runs with no vcan or root. Unlike a CAN bus it is point to point: a frame sent on one end is received on the other.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors the call fills in.
+        check(unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        })?;
+        // SAFETY: both descriptors are fresh and nothing else owns them.
+        let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        Ok((Self { fd: a, served: 0 }, Self { fd: b, served: 0 }))
+    }
+
     /// Opens a nonblocking raw CAN socket on `ifname` (e.g. `can0`, `vcan0`) that receives only frames
     /// matching `filters`; an empty slice makes it transmit-only. Allocates, so call it before the loop starts.
     pub fn open(ifname: &str, filters: &[RxFilter]) -> io::Result<Self> {
@@ -80,7 +100,7 @@ impl SocketBus {
                 len as u32,
             )
         })?;
-        Ok(Self { fd })
+        Ok(Self { fd, served: 0 })
     }
 }
 
@@ -134,7 +154,7 @@ impl FrameBus for SocketBus {
         Self::recv_many(std::slice::from_mut(self), timeout)
     }
 
-    /// One `ppoll` over every socket (up to [`MAX_POLLED`], more fall back to polling), so a loop on several interfaces wakes for whichever frame comes first.
+    /// One `ppoll` over every socket (up to [`MAX_POLLED`], more fall back to polling), so a loop on several interfaces wakes for whichever frame comes first and serves the ready buses in turn.
     fn recv_many(buses: &mut [Self], timeout: Duration) -> Result<Option<Frame>, IoError> {
         if buses.len() > MAX_POLLED {
             return poll_many(buses, timeout);
@@ -171,11 +191,15 @@ impl FrameBus for SocketBus {
             }
             _ => {}
         }
-        for (pfd, bus) in pfds.iter().zip(buses.iter()) {
-            if pfd.revents != 0 {
-                if let Some(frame) = bus.read_frame()? {
-                    return Ok(Some(frame));
-                }
+        // Round-robin among the ready buses, so a flooded bus cannot keep the others' frames waiting behind its backlog.
+        while let Some(i) = (0..buses.len())
+            .filter(|&i| pfds[i].revents != 0)
+            .min_by_key(|&i| buses[i].served)
+        {
+            pfds[i].revents = 0;
+            if let Some(frame) = buses[i].read_frame()? {
+                buses[i].served = buses.iter().map(|b| b.served).max().unwrap_or(0) + 1;
+                return Ok(Some(frame));
             }
         }
         Ok(None)
