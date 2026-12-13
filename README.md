@@ -125,7 +125,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 
 ## Verification
 
-174 tests (plus 2 ignored vcan tests, and 5 over real descriptors with `--features socketcan`), all passing locally and in CI:
+174 tests (plus 3 ignored vcan tests (run by CI and `scripts/run_vcan.sh`), and 5 over real descriptors with `--features socketcan`), all passing locally and in CI:
 
 | Suite | Tests | What it checks |
 |---|---|---|
@@ -148,7 +148,7 @@ On an e-stop the command is zeroed on every channel and `MotorOutput::emergency_
 | `tests/sim_odrive.rs` | 8 | The simulated drive (idle until armed, axis error and Clear_Errors, latched Estop, rates and drops), then the loop through the ODrive codec: step response against the direct-sim path, a compressed soak with jitter and lost frames, heartbeat-loss e-stop with latency, axis-error e-stop with latency. |
 | `tests/socket_multibus.rs` | 5 | The multi-bus SocketCAN path over socketpair file descriptors (needs @--features socketcan@): a read takes the frame of whichever bus has one and times out when none does, a sharded sensor and motor use each joint's own bus, a flooded bus 0 delays bus 1's frame by one frame instead of its backlog, a deep backlog on one bus does not keep a read from a complete sample, and a frame carries the instant it arrived. |
 | `tests/deterministic.rs` | 11 | The simulated-time gate: every fault class under 20 ms and inside its computed bound at 12 / 2, 12 / 4 and 24 / 4 under both policies with exactly the policy's axes stopped, healthy runs never tripping and never above the computed bus load, a seed repeating its figures exactly, a 50 and 80 ms start-up backlog isolating nothing, a second loop stall inside the grace window isolating nothing, a dead drive behind a backlog isolated within its bound, and a 40 and 60 ms host stall isolating nothing (catch-up commands coalesced), and drives with assumed firmware noise and frames up to 4 ms late tripping nothing under FAST but tripping under a single 1.8 tolerance, and 24 axes on 6 buses at 1 kHz inside their bounds. |
-| `tests/can_vcan.rs` | 1 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
+| `tests/can_vcan.rs` | 3 (ignored) | The same path over a real SocketCAN socket on `vcan0`; run by `scripts/run_vcan.sh`. |
 | doctest | 1 | The quickstart in the crate docs. |
 
 **Arm scenarios** (plant J = 0.02, b = 0.05, PD kp = 4, kd = 0.4 at 500 Hz: simulation assumptions). Expectations are analytic, not tuned:
@@ -228,7 +228,7 @@ The latency is the heartbeat period, not the loop: a drive reports an error only
 
 ### Fast fault detection (`--detect fast`, `fleet-estop --fault error|estimates|heartbeat`)
 
-> **Measured before the 1.8 tolerance, arrival stamping and bus-time bounds** (tolerance 2.5, silence judged at read time, no catch-up coalescing; the "computed bound" columns leave bus time out). Not re-run: wall-clock figures move with box load. The current figures are in the deterministic section below.
+> **Measured before the 1.8 tolerance, arrival stamping and bus-time bounds** (tolerance 2.5, silence judged at read time, no catch-up coalescing; the "computed bound" columns leave bus time out) Current wall-clock figures at tolerance 1.8 on a real-time runner are in "Real-time rig on a CI runner" below. Not re-run: wall-clock figures move with box load. The current figures are in the deterministic section below.
 
 Bus cost of the faster signals (worst case, 1 Mbit/s, 70 % limit; drives at 10/100 ms estimate/heartbeat versus 5/6 ms; measured is the exact bit count on the in-memory bus):
 
@@ -271,7 +271,7 @@ In every row the loop e-stopped in 30 of 30 trials under all axes and in none un
 
 ### Several buses (`--buses K`, `fleet-plan`, `fleet-load`, `fleet-estop --policy all|bus`)
 
-> **Measured before the 1.8 tolerance, arrival stamping and bus-time bounds** (tolerance 2.5, silence judged at read time, no catch-up coalescing; the "computed bound" columns leave bus time out). Not re-run: wall-clock figures move with box load. The current figures are in the deterministic section below.
+> **Measured before the 1.8 tolerance, arrival stamping and bus-time bounds** (tolerance 2.5, silence judged at read time, no catch-up coalescing; the "computed bound" columns leave bus time out) Current wall-clock figures at tolerance 1.8 on a real-time runner are in "Real-time rig on a CI runner" below. Not re-run: wall-clock figures move with box load. The current figures are in the deterministic section below.
 
 Fast detection (5 ms estimates, 6 ms heartbeats), 500 Hz, 1 Mbit/s buses at 70 %. 7 axes per bus is the limit, so 12 axes need 2 buses and 24 need 4; 24 axes on 2 buses is refused at config time:
 
@@ -332,7 +332,7 @@ CAN FD planning (computed only; 1 Mbit/s arbitration, 70 % limit, fast detection
 
 ### Stall tolerance (healthy runs and latency under host load)
 
-> **Measured before the 1.8 tolerance, arrival stamping and bus-time bounds** (tolerance 2.5, silence judged at read time, no catch-up coalescing; the "computed bound" columns leave bus time out). Not re-run: wall-clock figures move with box load. The current figures are in the deterministic section below.
+> **Measured before the 1.8 tolerance, arrival stamping and bus-time bounds** (tolerance 2.5, silence judged at read time, no catch-up coalescing; the "computed bound" columns leave bus time out) Current wall-clock figures at tolerance 1.8 on a real-time runner are in "Real-time rig on a CI runner" below. Not re-run: wall-clock figures move with box load. The current figures are in the deterministic section below.
 
 What the false trips were, measured with a diagnostic on every trip: 4K-video-soak load on the shared 8-vCPU box, 24 axes on 4 buses. (a) Start-up trips: the rig began judging when 24 estimates had been counted in total, which one fast drive thread can satisfy alone, so the first read missed a bus and the loop e-stopped at cycle 1. (b) Mid-run trips: all the axes of one bus (or of all buses) silent for 12.5 to 16 ms while the loop itself was running on time (about 2 ms between reads), that is, a drive thread that was not scheduled. The host's loop-stall rule (silence only counts while the host is reading) never applied, because the host was not stalled.
 
@@ -460,7 +460,27 @@ The split does **not** fix this: under busy loops the threaded simulated drives 
 
 **Real-time flags for the fleet rig.** `--rt` now reaches the wall-clock fleet runs (`fleet-healthy`, `fleet-load`, `fleet-estop`), not only the soak: the loop thread gets SCHED_FIFO `--rt-prio` (80), `mlockall` and a pinned CPU (`--rt-cpu`, default the highest allowed), and the simulated drive thread, which stands in for hardware that never waits for the host, gets priority `--rt-prio + 10` on its own CPU (`--rt-drive-cpu`, default the second highest). `--rt-isolated` declares those CPUs reserved, so pinning is applied even when SCHED_FIFO is denied. Each step that is denied logs one JSON `rt_degraded` warning from its own thread and the run continues. In the library: `RigConfig::rt` for the loop, `SimOdriveConfig::rt` for the drives.
 
-**What this box allows, tried:** SCHED_FIFO is refused (`Operation not permitted`: RLIMIT_RTPRIO is 0, no CAP_SYS_NICE; `chrt -f 1 true` fails the same way), `mlockall` fails with `Cannot allocate memory` (RLIMIT_MEMLOCK), CPU pinning works. So "RT on" here means the fall-back path plus pinning; real SCHED_FIFO and memory locking are **not** tested and need the RT Linux machine.
+**What the development box allows, tried (the CI runner below has no such limits):** SCHED_FIFO is refused (`Operation not permitted`: RLIMIT_RTPRIO is 0, no CAP_SYS_NICE; `chrt -f 1 true` fails the same way), `mlockall` fails with `Cannot allocate memory` (RLIMIT_MEMLOCK), CPU pinning works. So "RT on" here means the fall-back path plus pinning; real SCHED_FIFO and memory locking are **not** tested and need the RT Linux machine.
+
+**Real-time rig on a CI runner** (`.github/workflows/real-time.yml`, [run 49078597261](https://github.com/Whynotus777/quantum-robotics-control-loop/actions/runs/49078597261)). A GitHub-hosted `ubuntu-latest` VM (Ubuntu 26.04, kernel 7.0.0-1018-aws, 4 cores, Intel Xeon 6975P-C) has passwordless sudo, so the job loads `vcan`, creates `vcan0..vcan5`, runs the vcan tests and `scripts/run_vcan.sh`, raises RLIMIT_RTPRIO and RLIMIT_MEMLOCK with `prlimit`, and runs `scripts/real_time_report.sh`; the demo logged `SCHED_FIFO 80 granted; mlockall granted; pin to cpu 3 granted` with no `rt_degraded` warning. The vcan arrival-stamp test passed with `unstamped_frames() == 0`, so those arrivals carry the kernel's `SO_TIMESTAMPNS` stamp, not the read-time fallback. Healthy runs under 4 busy loops (one per core), 24 axes, 40 runs of 3 s per row:
+
+| Setup | Healthy runs tripped |
+|---|---|
+| 500 Hz, FAST, 4 buses | 0 of 40 |
+| 500 Hz, FAST, 4 buses, `--rt` | 0 of 40 |
+| 1 kHz, FAST_1KHZ, 6 buses | 0 of 40 |
+| 1 kHz, FAST_1KHZ, 6 buses, `--rt` | 0 of 40 |
+
+Isolation latency under the same load (24 axes, all-axes policy, 20 trials per fault, p50 / p99 / max ms; every maximum is inside its bound):
+
+| Setup | Axis error | Lost estimates | Lost heartbeat |
+|---|---|---|---|
+| 500 Hz, FAST | 3.8 / 7.6 / 7.6 (bound 13.0) | 8.7 / 12.7 / 12.7 (bound 19.5) | 10.4 / 12.8 / 12.8 (bound 19.8) |
+| 500 Hz, FAST, `--rt` | 3.2 / 6.2 / 6.2 (bound 13.0) | 8.5 / 11.5 / 11.5 (bound 19.5) | 8.6 / 11.9 / 11.9 (bound 19.8) |
+| 1 kHz, FAST_1KHZ | 4.6 / 7.4 / 7.4 (bound 10.4) | 13.3 / 15.5 / 15.5 (bound 19.9) | 12.0 / 16.4 / 16.4 (bound 19.8) |
+| 1 kHz, FAST_1KHZ, `--rt` | 3.5 / 6.5 / 6.5 (bound 10.4) | 13.3 / 15.2 / 15.3 (bound 19.9) | 12.0 / 15.2 / 15.2 (bound 19.8) |
+
+Read with care: the runner is one shared 4-core VM. An earlier run of the same job (20 runs per row, a different VM) tripped 1 of 20 at 1 kHz without `--rt` and 0 elsewhere, and the plain `cargo test` job on a shared runner once tripped a healthy 6-axis FAST run (the test now retries up to three times), so a rate of 0 to 5 % is inside the run-to-run spread and 40 runs cannot separate the four rows. What `--rt` buys here is a small, consistent cut in typical and tail latency (500 Hz lost estimates p99 12.7 to 11.5 ms, lost heartbeat 12.8 to 11.9 ms; 1 kHz axis error 7.4 to 6.5 ms), not a measurable change in false trips; at 1 kHz lost estimates and heartbeat are the same within noise. The busy loops are ordinary-priority tasks, so FIFO threads were barely contended, and this is not an isolated CPU.
 
 **1 kHz loop.** Commands double, so a 1 Mbit/s bus carries at most 4 axes at 1 kHz (6 axes need 86.7 % against the 70 % limit; the config is refused, as is 12 on 2 buses), and 24 axes need 6 buses. Worst-case load per bus at 4 axes: 578 kbit/s (57.8 %), at 3: 433.5 kbit/s (43.4 %). The 1 ms tick takes 2 ms off every bound, which buys tolerance (`Detection::FAST_1KHZ`: 2.9 estimate and 2.4 heartbeat periods, valid for up to 4 axes per bus):
 
@@ -510,7 +530,7 @@ Healthy wall-clock runs under 8 busy loops (`scripts/load_stress.sh`), 24 axes, 
 | same, loop on cpu 7 and drives on cpu 6 (`--rt --rt-isolated`, no SCHED_FIFO) | 0 of 30 (0 %) |
 | 1 kHz, FAST_1KHZ, busy loops on cpus 0-5, loop and drives pinned (`--rt --rt-isolated`) | 3 of 30 (10 %) |
 
-Read with care: the two rows of the same effective setting (500 Hz FAST, all cores busy) differ, 30 % and 13 %, so run-to-run spread on this shared box is that large; the only clear signal is 1 kHz with the longer tolerances unpinned, 0 of 30. The pinned rows are inconclusive: other jobs on the box can still land on cpus 6 and 7, and the pinned 1 kHz row tripped 3 times where the unpinned one did not. What this does not show: SCHED_FIFO and `mlockall` on a real RT kernel, an isolated CPU (`isolcpus`, `nohz_full`), and any real CAN interface; those need the RT Linux/CAN machine.
+Read with care: the two rows of the same effective setting (500 Hz FAST, all cores busy) differ, 30 % and 13 %, so run-to-run spread on this shared box is that large; the only clear signal is 1 kHz with the longer tolerances unpinned, 0 of 30. The pinned rows are inconclusive: other jobs on the box can still land on cpus 6 and 7, and the pinned 1 kHz row tripped 3 times where the unpinned one did not. The runner section above covers SCHED_FIFO, `mlockall` and vcan; still untested: a `PREEMPT_RT` kernel with an isolated CPU (`isolcpus`, `nohz_full`), and any real CAN interface, which need the RT Linux/CAN machine.
 
 ### Step response (`examples/step_response.rs`)
 
