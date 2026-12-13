@@ -58,6 +58,8 @@ pub enum Event {
     Telemetry,
     /// The coordinated safe stop engaged because of 'trigger' on this record's joint, or (stopped) has brought every joint to rest.
     Supervisor { trigger: Trigger, stopped: bool },
+    /// The operator asked for a reset; 'accepted' says whether it was granted (every fault cleared and every joint reporting).
+    Reset { accepted: bool },
 }
 
 impl Event {
@@ -83,6 +85,7 @@ impl Event {
             Self::StateChange { .. } => "state_change",
             Self::Telemetry => "telemetry",
             Self::Supervisor { .. } => "supervisor",
+            Self::Reset { .. } => "reset",
         }
     }
 }
@@ -116,6 +119,7 @@ impl Record {
         let extra = match self.event {
             Event::Emergency { code } => format!(r#","code":{code}"#),
             Event::StateChange { from, to } => format!(r#","from":{from},"to":{to}"#),
+            Event::Reset { accepted } => format!(r#","accepted":{accepted}"#),
             Event::Supervisor { trigger, stopped } => format!(
                 r#","trigger":"{}","phase":"{}""#,
                 trigger.name(),
