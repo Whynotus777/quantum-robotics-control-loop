@@ -77,6 +77,9 @@ fn the_current_position_becomes_zero_over_vcan() {
 fn the_hard_stop_method_finds_the_stop_over_vcan() {
     match run(Method::HardStop, Some(-0.3)) {
         Homed::Done { zero_rad } => assert!((zero_rad + 0.3).abs() < 0.03, "zero at {zero_rad}"),
-        other => panic!("{other:?}"),
+        other => panic!(
+            "{other:?}; joint ended at {:?}",
+            sensor.read().map(|s| (s.values[0], s.velocities[0]))
+        ),
     }
 }
