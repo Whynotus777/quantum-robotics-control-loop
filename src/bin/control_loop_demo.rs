@@ -10,7 +10,7 @@
 //! setpoint is then a speed (rad/s) or a position (rad) that the drive tracks, within per-mode safety limits. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
 //! `--layout NAME|FILE` only validates a joint and bus layout (presets `mixed-6`, `fd-24x3` and `mixed-rate`, or a file under `layouts/`) and prints its per-bus plan; `--layout-v2` also prints it as a version 2 file, which is how a version 1 file is migrated.
-//! `--event-log PATH [--event-hz H]` (with `--can`) writes the `control.events/1` log (docs/event_log_schema.md). `--safe-stop DECEL` (with `--can`) arms the coordinated safe stop: when any joint trips, every joint ramps to zero velocity at DECEL rad/s^2 and holds.
+//! `--event-log PATH [--event-hz H]` (with `--can`) writes the `control.events/1` log (docs/event_log_schema.md). `--safe-stop DECEL` (with `--can`) arms the coordinated safe stop: when any joint trips, every joint ramps to zero velocity at DECEL rad/s^2 and holds; typing reset on stdin asks for the operator reset, granted only once every joint is healthy and reporting.
 //!
 //! `--telemetry-jsonl PATH` writes one `control.cycle/1` line per cycle (latency, bus load, stale feedback count); the bus load needs `--can` and uses `--bitrate`.
 //!
@@ -314,8 +314,11 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
         watchdog.seed(controller.start(&s));
     }
     if event_log.is_some() || safe_stop.is_some() {
+        use quantum_control_core::can::Observation;
         use quantum_control_core::events::spawn_logger;
-        use quantum_control_core::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Watch};
+        use quantum_control_core::events_tap::{
+            tap_silent, ObservedMotor, ObservedSensor, Shared, Watch,
+        };
         use quantum_control_core::supervisor::Limits;
         let out: Box<dyn std::io::Write + Send> = match &event_log {
             Some(path) => Box::new(
@@ -335,7 +338,25 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 ..Watch::default()
             },
         );
-        let mut sensor = ObservedSensor::new(sensor.observe(), shared.clone(), tap);
+        if safe_stop.is_some() {
+            // Typing "reset" asks for the operator reset; the motor grants it only when every joint is healthy and reporting.
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lines().map_while(Result::ok) {
+                    if line.trim() == "reset" {
+                        shared.request_reset();
+                    }
+                }
+            });
+        }
+        let within = cfg.period() * Watch::default().stale_cycles;
+        let mut sensor = ObservedSensor::new(
+            sensor.observe(),
+            shared.clone(),
+            move |s: &mut CanSensor<_, _, JOINTS>, out: &mut [Observation; 64]| {
+                tap_silent(s, out, within)
+            },
+        );
         let mut motor = ObservedMotor::new(motor, shared);
         if let Some(decel) = safe_stop {
             // The demo plant's inertia is 0.02 kg m^2 (see shared_plant above).

@@ -13,7 +13,9 @@ use quantum_control_core::can::{
 };
 use quantum_control_core::clock::Clock;
 use quantum_control_core::events::{spawn_logger, Event, EventSink, Record, Trigger, SCHEMA};
-use quantum_control_core::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Tapped, Watch};
+use quantum_control_core::events_tap::{
+    tap_silent, ObservedMotor, ObservedSensor, Shared, Tapped, Watch,
+};
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
 const MS: Duration = Duration::from_millis(1);
@@ -81,7 +83,7 @@ fn rig(mode: ControlMode, watch: Watch, drive: Option<SimDrive<1>>, stops: [(f64
     let (sink, logger) = spawn_logger(buffer.clone(), 4096);
     let shared = Shared::<1>::with_stops(sink.clone(), watch, stops);
     let sensor = CanSensor::new(world.endpoint(true), codec.clone(), 20 * MS).observe();
-    let take: Take = tap;
+    let take: Take = |s, out| tap_silent(s, out, 15 * MS);
     Rig {
         sensor: ObservedSensor::new(sensor, shared.clone(), take),
         motor: ObservedMotor::new(

@@ -2,9 +2,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::can::cia402::{tripped, STATE_MASK_HIGH, SW_QUICK_STOP};
+use crate::can::driver::JointFaults;
 use crate::can::{CanSensor, FrameBus, JointCodec, Observation};
 use crate::events::{Event, EventSink, Record, Trigger};
 use crate::supervisor::{Limits, Ramp};
@@ -48,6 +49,8 @@ impl Default for Watch {
 pub struct Tapped {
     pub observed: usize,
     pub faults: u64,
+    /// Joints that have not reported feedback for the tap's silence threshold (bit i is joint i).
+    pub silent: u64,
 }
 
 /// The tap of a [CanSensor]: its observations from the last read and its fault mask.
@@ -58,6 +61,19 @@ pub fn tap<B: FrameBus, C: JointCodec, const N: usize>(
     Tapped {
         observed: sensor.take_observed(out),
         faults: sensor.fault_mask(),
+        silent: 0,
+    }
+}
+
+/// [tap], and also the joints silent for at least 'within' (see CanSensor::silent_mask).
+pub fn tap_silent<B: FrameBus, C: JointCodec, const N: usize>(
+    sensor: &mut CanSensor<B, C, N>,
+    out: &mut [Observation; SEEN],
+    within: Duration,
+) -> Tapped {
+    Tapped {
+        silent: sensor.silent_mask(within),
+        ..tap(sensor, out)
     }
 }
 
@@ -95,8 +111,18 @@ pub struct Shared<const N: usize> {
     position: [AtomicU64; N],
     /// The joints the sensor has isolated as faulted (bit i is joint i).
     faulted: AtomicU64,
+    /// The operator asked for a reset; the motor wrapper answers it on its next write.
+    reset_request: std::sync::atomic::AtomicBool,
+    /// A reset was accepted: the sensor drops its fault memory.
+    cleared: std::sync::atomic::AtomicBool,
     /// 0 until a trigger fires, then (joint + 1) << 8 | index into [Trigger::ALL]; the first one stays.
     trip: AtomicU64,
+    /// Joints not healthy or not reporting (bit i is joint i): a fault, a trip state, silence, a jam or a hard stop.
+    unhealthy: AtomicU64,
+    /// Joints silent now (bit i is joint i).
+    silent_now_shared: AtomicU64,
+    /// Isolated joints whose drive still reports a fault or quick stop, or that are silent (bit i is joint i).
+    holding: AtomicU64,
 }
 
 impl<const N: usize> Shared<N> {
@@ -117,6 +143,11 @@ impl<const N: usize> Shared<N> {
             position: std::array::from_fn(|_| AtomicU64::new(0)),
             faulted: AtomicU64::new(0),
             trip: AtomicU64::new(0),
+            reset_request: std::sync::atomic::AtomicBool::new(false),
+            cleared: std::sync::atomic::AtomicBool::new(false),
+            unhealthy: AtomicU64::new(0),
+            silent_now_shared: AtomicU64::new(0),
+            holding: AtomicU64::new(0),
         })
     }
 
@@ -136,12 +167,20 @@ impl<const N: usize> Shared<N> {
     /// Logs 'event' and, if it is a safe-stop trigger, trips the supervisor (the first trigger wins).
     fn emit(&self, joint: usize, event: Event, j: &Joint) {
         self.sink.emit(self.record(joint, event, j));
+        if event.trigger().is_some() && joint < N {
+            self.unhealthy.fetch_or(1 << joint, Relaxed);
+        }
         if let Some(t) = event.trigger() {
             let index = Trigger::ALL.iter().position(|&a| a == t).unwrap_or(0) as u64;
             let _ =
                 self.trip
                     .compare_exchange(0, ((joint as u64 + 1) << 8) | index, Relaxed, Relaxed);
         }
+    }
+
+    /// Asks for an operator reset (from another thread, a flag or stdin): the next write grants it only if every joint is healthy and reporting.
+    pub fn request_reset(&self) {
+        self.reset_request.store(true, Relaxed);
     }
 
     /// The joint and trigger that tripped the safe stop, once one has.
@@ -208,6 +247,12 @@ pub struct ObservedSensor<S, F, const N: usize> {
     stale: u32,
     lost: bool,
     faults: u64,
+    /// Joints that have logged comm loss and are waiting to report again (bit i is joint i).
+    silent: u64,
+    /// The joints the last tap found silent.
+    silent_now: u64,
+    /// Joints whose jam or hard stop still holds (bit i is joint i).
+    stuck: u64,
 }
 
 impl<S, F, const N: usize> ObservedSensor<S, F, N>
@@ -226,6 +271,9 @@ where
             stale: 0,
             lost: false,
             faults: 0,
+            silent: 0,
+            silent_now: 0,
+            stuck: 0,
         }
     }
 
@@ -237,11 +285,14 @@ where
         &mut self.inner
     }
 
-    /// Logs comm loss for every joint once per episode of whole-sample silence.
+    /// Logs comm loss for a joint that is itself silent, once per episode of whole-sample silence.
     fn comm(&mut self, lost: bool) {
         if lost && !self.lost {
             for i in 0..N {
-                self.shared.emit(i, Event::CommLoss, &self.joints[i]);
+                if (self.silent >> i) & 1 == 0 && (self.silent_now >> i) & 1 == 1 {
+                    self.silent |= 1 << i;
+                    self.shared.emit(i, Event::CommLoss, &self.joints[i]);
+                }
             }
         }
         self.lost = lost;
@@ -266,15 +317,44 @@ where
         let result = self.inner.read();
         let tapped = (self.take)(&mut self.inner, &mut self.seen);
         let seen = self.seen;
-        let explained =
-            self.shared
-                .observe(&seen[..tapped.observed], &mut self.states, &self.joints);
+        self.shared
+            .observe(&seen[..tapped.observed], &mut self.states, &self.joints);
         // A joint the sensor isolated with no emergency or trip state to show for it fell silent.
-        let silent = tapped.faults & !self.faults & !explained;
         self.faults |= tapped.faults;
         self.shared.faulted.store(self.faults, Relaxed);
-        for i in (0..N).filter(|&i| (silent >> i) & 1 == 1) {
-            self.shared.emit(i, Event::CommLoss, &self.joints[i]);
+        // Only a joint that itself stopped reporting logs comm loss.
+        let newly = tapped.silent & !self.silent;
+        self.silent_now = tapped.silent;
+        self.shared.silent_now_shared.store(tapped.silent, Relaxed);
+        // A joint that reports again and is not tripped is healthy again.
+        let mut tripped_now = 0;
+        for (i, state) in self.states.iter().enumerate() {
+            if state.is_some_and(tripped) {
+                tripped_now |= 1 << i;
+            }
+        }
+        let mut holding = 0;
+        for i in 0..N {
+            let bit = 1 << i;
+            if self.faults & bit != 0
+                && (((tapped.silent | self.silent) & bit) != 0
+                    || self.states[i].is_none_or(tripped))
+            {
+                holding |= bit;
+            }
+        }
+        self.shared.holding.store(holding, Relaxed);
+        self.shared
+            .unhealthy
+            .fetch_and(tapped.silent | holding | tripped_now | self.stuck, Relaxed);
+        for i in (0..(N as u64)).filter(|&i| (newly >> i) & 1 == 1) {
+            self.silent |= 1 << i;
+            self.shared
+                .emit(i as usize, Event::CommLoss, &self.joints[i as usize]);
+        }
+        self.silent &= tapped.silent;
+        if self.shared.cleared.swap(false, Relaxed) {
+            self.faults = 0;
         }
         let Ok(s) = result else {
             self.comm(true);
@@ -317,11 +397,13 @@ where
                     } else {
                         Event::Jam
                     };
+                    self.stuck |= 1 << i;
                     self.shared.emit(i, event, &snapshot);
                 }
             } else if j.velocity.abs() >= w.still_rad_s {
                 j.still = 0;
                 j.flagged = false;
+                self.stuck &= !(1 << i);
             }
             if matches!(cycle % w.telemetry_every.max(1), 0) {
                 self.shared.emit(i, Event::Telemetry, &self.joints[i]);
@@ -344,9 +426,16 @@ pub struct ObservedMotor<M, const N: usize> {
     engaged: bool,
     stopped: bool,
     last: [f64; N],
+    faults: Option<JointFaults>,
 }
 
 impl<M, const N: usize> ObservedMotor<M, N> {
+    /// Lets an accepted reset release the axes the sensor isolated as faulted (the same handle the sensor and motor share).
+    pub fn with_isolated(mut self, faults: JointFaults) -> Self {
+        self.faults = Some(faults);
+        self
+    }
+
     pub fn new(inner: M, shared: Arc<Shared<N>>) -> Self {
         Self {
             inner,
@@ -356,6 +445,7 @@ impl<M, const N: usize> ObservedMotor<M, N> {
             engaged: false,
             stopped: false,
             last: [0.0; N],
+            faults: None,
         }
     }
 
@@ -369,6 +459,26 @@ impl<M, const N: usize> ObservedMotor<M, N> {
 
 impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for ObservedMotor<M, N> {
     fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
+        if self.shared.reset_request.swap(false, Relaxed) {
+            let bad = self.shared.unhealthy.load(Relaxed)
+                | self.shared.silent_now_shared.load(Relaxed)
+                | self.shared.holding.load(Relaxed);
+            let accepted = bad == 0;
+            let at = Joint::BLANK;
+            self.shared
+                .sink
+                .emit(self.shared.record(0, Event::Reset { accepted }, &at));
+            if accepted {
+                self.shared.trip.store(0, Relaxed);
+                self.shared.cleared.store(true, Relaxed);
+                if let Some(faults) = &self.faults {
+                    faults.clear();
+                }
+                self.ramp = None;
+                self.engaged = false;
+                self.stopped = false;
+            }
+        }
         let mut out = *command;
         match (&self.safe_stop, self.shared.tripped()) {
             (Some(limits), Some((joint, trigger))) => {

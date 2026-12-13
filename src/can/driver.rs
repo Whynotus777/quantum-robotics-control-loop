@@ -203,6 +203,18 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         Ok(())
     }
 
+    /// The joints with no encoder feedback for at least 'within' (bit i is joint i), each judged by its own feedback clock.
+    pub fn silent_mask(&self, within: Duration) -> u64 {
+        let now = self.now();
+        (0..N)
+            .filter(|&j| {
+                self.judged_until(j, now)
+                    .saturating_duration_since(self.last_feedback[j])
+                    > within
+            })
+            .fold(0, |mask, j| mask | (1 << j))
+    }
+
     /// The joints isolated as faulted so far (bit i is joint i).
     pub fn fault_mask(&self) -> u64 {
         self.faults.mask()
@@ -475,6 +487,9 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
         if self.estopped {
             return Err(IoError { kind: "e-stopped" });
         }
+        let faulted = self.faults.mask();
+        // An isolated joint released by an operator reset may be e-stopped again if it faults again.
+        self.stopped &= faulted;
         let faulted = self.faults.mask();
         for (joint, &value) in command.iter().enumerate() {
             let bit = 1 << joint;
