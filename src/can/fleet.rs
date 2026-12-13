@@ -400,6 +400,9 @@ pub fn isolation<const N: usize>(
     label: &'static str,
     trials: usize,
 ) -> Result<Isolation, ShardError> {
+    if let Some(rt) = cfg.rt {
+        rt::enter(&rt);
+    }
     let mut tally = Tally::new(&cfg);
     let sweep = cfg
         .detection

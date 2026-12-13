@@ -1,5 +1,6 @@
 //! Linux SocketCAN raw-socket [`FrameBus`] with nonblocking send and a `ppoll` receive timeout, so real CAN hardware is driven with no allocation and bounded waits on the hot path.
 
+use std::cell::Cell;
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
@@ -20,6 +21,8 @@ pub struct SocketBus {
     fd: OwnedFd,
     /// When this bus last had a frame taken by `recv_many` (a counter shared by the buses read together): the least recently served ready bus goes first.
     served: u64,
+    /// Frames that arrived without a kernel timestamp and were stamped with the read time instead.
+    unstamped: Cell<u64>,
 }
 
 fn check(rc: i32) -> io::Result<()> {
@@ -48,7 +51,7 @@ impl SocketBus {
         let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         stamp_arrivals(&a)?;
         stamp_arrivals(&b)?;
-        Ok((Self { fd: a, served: 0 }, Self { fd: b, served: 0 }))
+        Ok((Self::new(a), Self::new(b)))
     }
 
     /// Opens a nonblocking raw CAN socket on `ifname` (e.g. `can0`, `vcan0`) that receives only frames
@@ -103,7 +106,7 @@ impl SocketBus {
             )
         })?;
         stamp_arrivals(&fd)?;
-        Ok(Self { fd, served: 0 })
+        Ok(Self::new(fd))
     }
 }
 
@@ -126,6 +129,19 @@ fn stamp_arrivals(fd: &OwnedFd) -> io::Result<()> {
 const MAX_POLLED: usize = 8;
 
 impl SocketBus {
+    fn new(fd: OwnedFd) -> Self {
+        Self {
+            fd,
+            served: 0,
+            unstamped: Cell::new(0),
+        }
+    }
+
+    /// How many frames so far carried no kernel arrival stamp (zero on a socket whose `SO_TIMESTAMPNS` works).
+    pub fn unstamped_frames(&self) -> u64 {
+        self.unstamped.get()
+    }
+
     /// Reads one waiting frame without blocking, with the instant the kernel received it (the read time if it did not say).
     fn read_frame(&self) -> Result<Option<(Frame, Instant)>, IoError> {
         // SAFETY: all-zero is a valid `can_frame` and `msghdr`.
@@ -150,7 +166,10 @@ impl SocketBus {
                     len: raw.can_dlc.min(8),
                     data: raw.data,
                 },
-                arrival_time(&msg),
+                arrival_time(&msg).unwrap_or_else(|| {
+                    self.unstamped.set(self.unstamped.get() + 1);
+                    Instant::now()
+                }),
             ))),
             _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Ok(None),
             _ => Err(IoError {
@@ -160,8 +179,8 @@ impl SocketBus {
     }
 }
 
-/// The kernel's arrival timestamp in `msg` as a monotonic instant: now, less how long ago (on the realtime clock) it says the frame arrived.
-fn arrival_time(msg: &libc::msghdr) -> Instant {
+/// The kernel's arrival timestamp in `msg` as a monotonic instant (now, less how long ago on the realtime clock it says the frame arrived), if it has one.
+fn arrival_time(msg: &libc::msghdr) -> Option<Instant> {
     let now = Instant::now();
     // SAFETY: the control messages were just written by `recvmsg` and are walked with the libc macros.
     let stamp = unsafe {
@@ -174,9 +193,7 @@ fn arrival_time(msg: &libc::msghdr) -> Instant {
         (!cmsg.is_null())
             .then(|| std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::timespec>()))
     };
-    let Some(sent) = stamp else {
-        return now;
-    };
+    let sent = stamp?;
     let mut real = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -186,8 +203,10 @@ fn arrival_time(msg: &libc::msghdr) -> Instant {
     let age_ns = (i128::from(real.tv_sec) - i128::from(sent.tv_sec)) * 1_000_000_000
         + i128::from(real.tv_nsec)
         - i128::from(sent.tv_nsec);
-    now.checked_sub(Duration::from_nanos(age_ns.max(0) as u64))
-        .unwrap_or(now)
+    Some(
+        now.checked_sub(Duration::from_nanos(age_ns.max(0) as u64))
+            .unwrap_or(now),
+    )
 }
 
 impl FrameBus for SocketBus {

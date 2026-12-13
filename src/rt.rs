@@ -153,8 +153,22 @@ mod sys {
         check(unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) })
     }
 
+    /// Locks what is mapped now, and every later mapping too when RLIMIT_MEMLOCK is unlimited: under a finite limit a locked
+    /// future would make the next thread spawn or allocation fail, so then only the present pages are locked and that is reported.
     pub fn lock_memory() -> Result<(), String> {
-        check(unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) })
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) })?;
+        let unlimited = limit.rlim_cur == libc::RLIM_INFINITY;
+        let future = if unlimited { libc::MCL_FUTURE } else { 0 };
+        check(unsafe { libc::mlockall(libc::MCL_CURRENT | future) })?;
+        if unlimited {
+            Ok(())
+        } else {
+            Err(format!(
+                "locked current pages only: RLIMIT_MEMLOCK is {} kB",
+                limit.rlim_cur / 1024
+            ))
+        }
     }
 
     pub fn pin_to_cpu(cpu: usize) -> Result<(), String> {

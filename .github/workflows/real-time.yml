@@ -1,0 +1,45 @@
+# Runs the SocketCAN driver on real vcan buses and the wall-clock fleet rig under real SCHED_FIFO and mlockall on a GitHub runner, which a developer box cannot do, and publishes the false-trip and latency table in the job summary.
+name: Real-time and vcan
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  real-time:
+    name: vcan buses, SCHED_FIFO, 1 kHz
+    runs-on: ubuntu-latest
+    # Wall-clock numbers on a shared runner can flake, so this job informs and does not gate.
+    continue-on-error: true
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Load vcan and create vcan0..vcan5
+        run: |
+          sudo modprobe vcan || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vcan; }
+          for i in 0 1 2 3 4 5; do
+            sudo ip link add dev "vcan$i" type vcan
+            sudo ip link set up "vcan$i"
+          done
+          ip -brief link show type vcan
+
+      - name: SocketCAN over vcan (kernel SO_TIMESTAMPNS stamps must be present, not the read-time fallback)
+        run: scripts/run_vcan.sh
+
+      - name: Real-time rig, 500 Hz FAST vs 1 kHz FAST_1KHZ under busy loops
+        run: |
+          sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
+          ulimit -r -l
+          chrt --fifo 50 true && echo "SCHED_FIFO granted"
+          {
+            echo "## Real-time rig on $(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r), $(nproc) cores, $(lscpu | sed -n 's/^Model name: *//p')"
+            echo
+            scripts/real_time_report.sh
+          } | tee -a "$GITHUB_STEP_SUMMARY"

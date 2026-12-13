@@ -1,10 +1,12 @@
 //! Ignored integration test of the SocketCAN driver against a Linux virtual CAN interface, run by scripts/run_vcan.sh because creating vcan0 needs root.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use quantum_control_core::can::generic::{DriveMsg, GenericV1};
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
+use quantum_control_core::can::Frame;
 use quantum_control_core::can::{CanMotor, CanSensor, FrameBus, JointFeedback};
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
@@ -139,4 +141,28 @@ fn one_loop_reads_and_commands_across_two_real_sockets() {
         .recv(Duration::from_millis(20))
         .unwrap()
         .is_none());
+}
+
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn a_frame_carries_the_kernels_arrival_stamp_not_the_read_time() {
+    let (mut tx, mut rx) = (bus(&[]), bus(&[]));
+    let frame = Frame {
+        id: 0x140,
+        len: 0,
+        data: [0; 8],
+    };
+    tx.send(&frame).unwrap();
+    thread::sleep(Duration::from_millis(40));
+    let (got, at) = rx
+        .recv_stamped(Duration::from_millis(100))
+        .unwrap()
+        .expect("the frame");
+    let age = Instant::now().saturating_duration_since(at);
+    assert_eq!(got, frame);
+    assert_eq!(rx.unstamped_frames(), 0, "the kernel attached no timestamp");
+    assert!(
+        age >= Duration::from_millis(30) && age < Duration::from_millis(200),
+        "arrival {age:?} before the read, expected about 40 ms"
+    );
 }
