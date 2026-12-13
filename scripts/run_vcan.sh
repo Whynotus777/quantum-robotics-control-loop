@@ -58,3 +58,36 @@ print("event log: %d lines, %d telemetry, %d state changes" % (len(lines), len(t
 PY
 rm -f "$log"
 echo "OK: event log written over $CAN_IF parses as control.events/1"
+
+# The coordinated safe stop over vcan: three CiA 402 axes run at speed, axis 0 trips two seconds in, and the demo must bring the other two to rest within the 5 rad/s^2 limit and log it.
+target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds $((SECONDS_RUN + 2)) --fault-joint 0 --fault-after 2.2 &
+drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
+log="$(mktemp)"
+out="$(target/release/control_loop_demo --can "$CAN_IF" --vendor cia402 --modes velocity,velocity,velocity --seconds "$SECONDS_RUN" --safe-stop 5 --event-log "$log" --event-hz 50)"; echo "$out"
+kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
+python3 - "$log" <<'PY' || { echo "FAIL: safe stop" >&2; exit 1; }
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert all(l["schema"] == "control.events/1" for l in lines), "foreign schema"
+sup = [l for l in lines if l["event"] == "supervisor"]
+engaged = [l for l in sup if l["phase"] == "engaged"]
+stopped = [l for l in sup if l["phase"] == "stopped"]
+assert len(engaged) == 1 and len(stopped) == 1, "supervisor records: %r" % sup
+assert engaged[0]["trigger"] == "emergency" and engaged[0]["joint"] == 0, engaged[0]
+assert any(l["event"] == "emergency" and l["joint"] == 0 for l in lines), "no emergency record"
+telemetry = [l for l in lines if l["event"] == "telemetry"]
+before = [l for l in telemetry if l["t_ns"] < engaged[0]["t_ns"] and l["joint"] in (1, 2)]
+speed = max(abs(l["velocity_rad_s"]) for l in before)
+assert speed > 0.1, "the axes were not moving when the fault came: %r" % speed
+took = (stopped[0]["t_ns"] - engaged[0]["t_ns"]) / 1e9
+assert took <= speed / 5.0 + 0.3, "stop took %.3f s from %.3f rad/s" % (took, speed)
+for joint in (1, 2):
+    series = [(l["t_ns"] / 1e9, l["velocity_rad_s"]) for l in telemetry if l["joint"] == joint and l["t_ns"] >= engaged[0]["t_ns"]]
+    for (t0, v0), (t1, v1) in zip(series, series[1:]):
+        assert (v0 - v1) / (t1 - t0) <= 5.0 * 1.25, "joint %d decelerated too hard: %r -> %r over %.3f s" % (joint, v0, v1, t1 - t0)
+    held = [v for t, v in series if t >= stopped[0]["t_ns"] / 1e9 + 0.1]
+    assert held and all(abs(v) < 0.05 for v in held), "joint %d did not hold at rest: %r" % (joint, held[-3:])
+print("safe stop: emergency on joint 0, rest in %.3f s from %.3f rad/s, decel within 5 rad/s^2, held" % (took, speed))
+PY
+rm -f "$log"
+echo "OK: coordinated safe stop over $CAN_IF"

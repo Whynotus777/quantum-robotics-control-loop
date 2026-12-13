@@ -1,7 +1,7 @@
 //! Simulated 3-joint CAN drive for a vcan or loopback bus that answers one vendor's commands (`can.joint_frame/1`, CubeMars AK, MyActuator RMD-X or AK servo mode) with feedback from the sim plant, so the real CAN path runs end to end with no hardware.
 //!
 //! ```text
-//! cargo run --release --features socketcan --example can_sim_drive -- --can vcan0 [--vendor generic|ak|rmd|ak-servo|cia402] [--seconds 10]
+//! cargo run --release --features socketcan --example can_sim_drive -- --can vcan0 [--vendor generic|ak|rmd|ak-servo|cia402] [--seconds 10] [--fault-joint 0 --fault-after 2.0]
 //! ```
 //!
 //! Every millisecond it tracks each joint's latest torque, speed or position command (`SimDrive`), steps the plant and sends one
@@ -34,6 +34,7 @@ fn main() {
         arg(&args, "--seconds").map_or(f64::INFINITY, |v| v.parse().expect("--seconds"));
     let vendor = arg(&args, "--vendor").unwrap_or_else(|| "generic".into());
     // Host frames only: layout major 1 in the top id bits, driver ids 1 to 3, RMD ids 0x141 to 0x143, or any extended frame for servo mode.
+    let mut cia402 = None;
     let (side, filter): (Box<dyn DriveSide + Send>, RxFilter) = match vendor.as_str() {
         "generic" => (
             Box::new(GenericV1),
@@ -60,18 +61,36 @@ fn main() {
                 mask: 0x8000_0000,
             },
         ),
-        "cia402" => (
+        "cia402" => {
             // Host frames of every kind (NMT, SYNC, RPDO, SDO, heartbeat): match all.
-            Box::new(SimCia402::new([1, 2, 3], [Units::new(5.0); 3])),
-            RxFilter { id: 0, mask: 0 },
-        ),
+            let sim = SimCia402::new([1, 2, 3], [Units::new(5.0); 3]);
+            cia402 = Some(sim.clone());
+            (Box::new(sim), RxFilter { id: 0, mask: 0 })
+        }
         other => panic!("--vendor {other}: expected generic, ak, rmd or ak-servo"),
     };
     let mut bus = SocketBus::open(&ifname, &[filter]).expect("open CAN interface");
     let mut drive = SimDrive::<JOINTS>::new(side);
     let start = Instant::now();
     let mut next = start;
+    // --fault-joint J --fault-after S (cia402 only): joint J raises an internal fault S seconds in, as a drive does when it trips.
+    let mut fault = arg(&args, "--fault-joint")
+        .zip(arg(&args, "--fault-after"))
+        .map(|(j, s)| {
+            let sim = cia402.expect("--fault-joint needs --vendor cia402");
+            (
+                sim,
+                j.parse::<usize>().expect("--fault-joint"),
+                s.parse::<f64>().expect("--fault-after"),
+            )
+        });
     while start.elapsed().as_secs_f64() < seconds {
+        if let Some((sim, joint, after)) = &fault {
+            if start.elapsed().as_secs_f64() >= *after {
+                sim.inject_fault(*joint);
+                fault = None;
+            }
+        }
         drive.tick(&mut bus).expect("sim drive tick");
         next += TICK;
         std::thread::sleep(next.saturating_duration_since(Instant::now()));

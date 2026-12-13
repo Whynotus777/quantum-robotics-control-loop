@@ -31,8 +31,11 @@ A non-finite measurement is written as null.
 | quick_stop | | the drive state changed into Quick stop active (CiA 402 statusword bits 0x6F = 0x07) |
 | state_change | from, to | the drive state word changed |
 | emergency | code | a CANopen emergency frame (0x080+node); code is its error code |
-| jam | | the joint moved a little and then stopped while pushing: still (below still_rad_s) and pushing (torque or command at least push_nm) for still_cycles cycles, having travelled more than pinned_rad |
-| hard_stop | | as jam, but the joint stayed within pinned_rad of where it was when it stopped moving: pinned against a mechanical end |
+| jam | | the joint is still (below still_rad_s) while pushing (torque or command at least push_nm) for still_cycles cycles, away from any known stop limit it pushes toward; it may creep or be fully locked |
+| hard_stop | | as jam, but within stop_margin_rad of a known stop limit in the direction it pushes: pinned against a mechanical end |
+| supervisor | trigger, phase | the coordinated safe stop: phase engaged when a trigger (comm_loss, quick_stop, jam, hard_stop, emergency; on this record's joint) first fired and every joint's command became a ramp to zero velocity at its decel limit; phase stopped when every non-faulted joint is at rest (measured speed below 0.02 rad/s). Once per run; the stop is latched until the process restarts |
 | dropped | count | records lost because the logger fell behind |
+
+A still, pushing joint is a hard_stop only when a stop limit it is pushing toward is known (stops given to the logger) and it is within stop_margin_rad of it; otherwise it is a jam, whether it creeps or is fully locked.
 
 Jam and hard stop are heuristics over measured motion and torque, not drive signals; the thresholds are in Watch.

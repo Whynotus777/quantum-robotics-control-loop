@@ -10,6 +10,8 @@
 //! setpoint is then a speed (rad/s) or a position (rad) that the drive tracks, within per-mode safety limits. `--max-torque` lowers the command clamp (default 5.0 N*m).
 //!
 //! `--layout NAME|FILE` only validates a joint and bus layout (presets `mixed-6`, `fd-24x3` and `mixed-rate`, or a file under `layouts/`) and prints its per-bus plan; `--layout-v2` also prints it as a version 2 file, which is how a version 1 file is migrated.
+//! `--event-log PATH [--event-hz H]` (with `--can`) writes the `control.events/1` log (docs/event_log_schema.md). `--safe-stop DECEL` (with `--can`) arms the coordinated safe stop: when any joint trips, every joint ramps to zero velocity at DECEL rad/s^2 and holds.
+//!
 //! `--telemetry-jsonl PATH` writes one `control.cycle/1` line per cycle (latency, bus load, stale feedback count); the bus load needs `--can` and uses `--bitrate`.
 //!
 //! `--cpu-time` also records thread CPU time per cycle (valid on a loaded host). `--hold-after N` and `--max-overruns M` set the
@@ -222,6 +224,7 @@ fn run_cia402(
 
 /// Sends each joint's arming frames for its own mode (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
 static EVENT_LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static SAFE_STOP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 static EVENT_HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 
 #[cfg(feature = "socketcan")]
@@ -274,6 +277,17 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec.clone(), cfg.period() / 4)
         .with_budgets(budgets.clone());
     let event_log = event_log_path();
+    let safe_stop = SAFE_STOP.get().copied();
+    let faults = quantum_control_core::can::driver::JointFaults::default();
+    if safe_stop.is_some() {
+        // A faulted joint is isolated, so the supervisor can stop the others instead of the whole loop e-stopping.
+        sensor = sensor.with_fault_policy(
+            quantum_control_core::can::driver::FaultPolicy::AxisGroups(std::array::from_fn(|j| {
+                j as u8
+            })),
+            faults.clone(),
+        );
+    }
     if let Some(d) = detection {
         sensor = sensor
             .with_health_timeout(d.heartbeat_timeout())
@@ -287,6 +301,9 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     let mut motor = CanMotor::<_, _, JOINTS>::new(motor_bus, codec)
         .with_modes(*controller.modes())
         .with_budgets(budgets);
+    if safe_stop.is_some() {
+        motor = motor.with_faults(faults);
+    }
     // Startup: the drives may not have streamed yet, and a read waits only a quarter period, so wait (bounded) for the first feedback.
     if let Err(e) = sensor.wait_for_feedback(STARTUP_TIMEOUT) {
         eprintln!("CAN startup on {ifname}: {}", e.kind);
@@ -296,13 +313,17 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     if let Ok(s) = sensor.read() {
         watchdog.seed(controller.start(&s));
     }
-    if let Some(path) = event_log {
-        use quantum_control_core::can::Observation;
+    if event_log.is_some() || safe_stop.is_some() {
         use quantum_control_core::events::spawn_logger;
-        use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Watch};
-        let file =
-            std::fs::File::create(&path).unwrap_or_else(|e| panic!("--event-log {path}: {e}"));
-        let (sink, logger) = spawn_logger(file, 4096);
+        use quantum_control_core::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Watch};
+        use quantum_control_core::supervisor::Limits;
+        let out: Box<dyn std::io::Write + Send> = match &event_log {
+            Some(path) => Box::new(
+                std::fs::File::create(path).unwrap_or_else(|e| panic!("--event-log {path}: {e}")),
+            ),
+            None => Box::new(std::io::sink()),
+        };
+        let (sink, logger) = spawn_logger(out, 4096);
         let hz = cfg.hz;
         let every = EVENT_HZ
             .get()
@@ -314,12 +335,20 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 ..Watch::default()
             },
         );
-        let mut sensor = ObservedSensor::new(
-            sensor.observe(),
-            shared.clone(),
-            |s: &mut CanSensor<_, _, JOINTS>, out: &mut [Observation; 64]| s.take_observed(out),
-        );
+        let mut sensor = ObservedSensor::new(sensor.observe(), shared.clone(), tap);
         let mut motor = ObservedMotor::new(motor, shared);
+        if let Some(decel) = safe_stop {
+            // The demo plant's inertia is 0.02 kg m^2 (see shared_plant above).
+            let limits = Limits {
+                decel_rad_s2: [decel; JOINTS],
+                modes: *controller.modes(),
+                inertia_kg_m2: [0.02; JOINTS],
+                period_s: cfg.period().as_secs_f64(),
+            };
+            motor = motor
+                .with_safe_stop(limits)
+                .unwrap_or_else(|e| panic!("--safe-stop: {e}"));
+        }
         let run = run_loop(
             cfg,
             &mut sensor,
@@ -701,6 +730,9 @@ fn main() {
     let freeze_at: Option<f64> =
         arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
     let _ = EVENT_LOG.set(arg(&args, "--event-log"));
+    if let Some(d) = arg(&args, "--safe-stop") {
+        let _ = SAFE_STOP.set(d.parse().expect("--safe-stop"));
+    }
     if let Some(h) = arg(&args, "--event-hz") {
         let _ = EVENT_HZ.set(h.parse().expect("--event-hz"));
     }

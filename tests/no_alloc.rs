@@ -248,7 +248,7 @@ fn isolating<const N: usize>(cfg: RigConfig<N>, hz: f64, ticks: usize, mask: u64
 fn a_tick_with_the_event_log_attached_allocates_nothing() {
     use quantum_control_core::can::Observation;
     use quantum_control_core::events::spawn_logger;
-    use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Watch};
+    use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Tapped, Watch};
 
     let (sink, logger) = spawn_logger(std::io::sink(), 4096);
     let shared = Shared::<1>::new(
@@ -264,7 +264,7 @@ fn a_tick_with_the_event_log_attached_allocates_nothing() {
     let observed = ObservedSensor::new(
         SimSensor::new(plant.clone()),
         shared.clone(),
-        |_: &mut SimSensor<1>, _: &mut [Observation; 64]| 0,
+        |_: &mut SimSensor<1>, _: &mut [Observation; 64]| Tapped::default(),
     );
     let mut sensor = Probe::new(observed, 1500);
     let mut motor = ObservedMotor::new(SharedMotor(plant), shared);
@@ -287,4 +287,60 @@ fn a_tick_with_the_event_log_attached_allocates_nothing() {
         "the log received records: {summary:?}"
     );
     assert_eq!(summary.dropped, 0);
+}
+
+/// The safe stop engaged mid-run: a joint driven into a known hard stop trips it, and the ticks that detect, log and ramp must allocate nothing either.
+#[test]
+fn a_tick_through_a_hard_stop_trip_and_the_safe_stop_ramp_allocates_nothing() {
+    use quantum_control_core::can::{ControlMode, Observation};
+    use quantum_control_core::events::spawn_logger;
+    use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Tapped, Watch};
+    use quantum_control_core::supervisor::Limits;
+
+    let (sink, logger) = spawn_logger(std::io::sink(), 4096);
+    let stops = [(-1.0, 0.3)];
+    let shared = Shared::<1>::with_stops(
+        sink.clone(),
+        Watch {
+            push_nm: 0.3,
+            ..Watch::default()
+        },
+        stops,
+    );
+    let plant = shared_plant::<1>(0.02, 0.05);
+    plant.lock().unwrap().stops = stops;
+    let clock = VirtualClock::new();
+    plant.lock().unwrap().follow_clock(clock.shared());
+    let observed = ObservedSensor::new(
+        SimSensor::new(plant.clone()),
+        shared.clone(),
+        |_: &mut SimSensor<1>, _: &mut [Observation; 64]| Tapped::default(),
+    );
+    let mut sensor = Probe::new(observed, 1500);
+    let limits = Limits {
+        decel_rad_s2: [5.0],
+        modes: [ControlMode::Torque],
+        inertia_kg_m2: [0.02],
+        period_s: 1e-3,
+    };
+    let mut motor = ObservedMotor::new(SharedMotor(plant), shared.clone())
+        .with_safe_stop(limits)
+        .unwrap();
+    run_loop_with(
+        &clock,
+        &config(1000.0, 1500),
+        &mut sensor,
+        &mut motor,
+        &mut PdController::<1>::uniform(4.0, 0.4),
+        &mut lenient(),
+        &mut |_| [1.0],
+        &StopFlag::new(),
+    );
+    assert!(
+        shared.tripped().is_some(),
+        "the hard stop tripped the safe stop"
+    );
+    assert_silent(&sensor, 1500, "hard stop trip and safe stop ramp");
+    drop((sink, sensor, motor, shared));
+    logger.join().unwrap();
 }

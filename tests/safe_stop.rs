@@ -1,0 +1,490 @@
+//! The coordinated safe stop on the stepped bus: each of the five triggers (comm loss, quick stop, jam, emergency, hard stop) brings the other joints to rest within their own deceleration limits and holds, with a supervisor event in the log, including a rig that mixes a CiA 402 and an ODrive axis.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use quantum_control_core::can::cia402::{can_frame, configure, Cia402, Guard, Units};
+use quantum_control_core::can::driver::{FaultPolicy, JointFaults};
+use quantum_control_core::can::sim_cia402::SimCia402;
+use quantum_control_core::can::sim_drive::SimDrive;
+use quantum_control_core::can::stepped::{StepBus, StepWorld};
+use quantum_control_core::can::{
+    CanMotor, CanSensor, ControlMode, DriveMsg, DriveSide, Frame, FrameBus, JointCodec,
+    JointFeedback, ODrive, Observation,
+};
+use quantum_control_core::clock::Clock;
+use quantum_control_core::events::spawn_logger;
+use quantum_control_core::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Tapped, Watch};
+use quantum_control_core::supervisor::Limits;
+use quantum_control_core::traits::{IoError, MotorOutput, Sample, SensorInput};
+
+const MS: Duration = Duration::from_millis(1);
+const UNITS: Units = Units::new(5.0);
+const GUARD: Guard = Guard { consumer_ms: 50 };
+/// Joint 1's limit differs from joint 0's, so the test shows each joint keeps to its own.
+const DECEL: [f64; 2] = [5.0, 3.0];
+const FREE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Buffer {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A CiA 402 drive pair whose joint 0 can be silenced: its feedback then goes out under an id nobody listens to.
+struct Mute {
+    inner: SimCia402<2>,
+    muted: Arc<AtomicBool>,
+}
+
+impl Mute {
+    fn gag(&self, joint: usize, mut f: Frame) -> Frame {
+        if joint == 0 && self.muted.load(Relaxed) {
+            f.id = 0x7F0;
+        }
+        f
+    }
+}
+
+impl DriveSide for Mute {
+    fn decode_host(&self, f: &Frame) -> Option<DriveMsg> {
+        self.inner.decode_host(f)
+    }
+    fn encode_feedback(&self, joint: usize, fb: &JointFeedback) -> Frame {
+        self.gag(joint, self.inner.encode_feedback(joint, fb))
+    }
+    fn respond(&self, f: &Frame) -> Option<Frame> {
+        self.inner.respond(f)
+    }
+    fn encode_aux(&self, joint: usize, fb: &JointFeedback) -> Option<Frame> {
+        self.inner.encode_aux(joint, fb).map(|f| self.gag(joint, f))
+    }
+    fn feedback_due(&self) -> bool {
+        self.inner.feedback_due()
+    }
+    fn on_tick(&self, now: std::time::Instant) -> (Vec<Frame>, Vec<DriveMsg>) {
+        self.inner.on_tick(now)
+    }
+}
+
+/// What one run leaves behind: the log lines and every joint's measured velocity per cycle.
+struct Outcome {
+    lines: Vec<serde_json::Value>,
+    velocity: Vec<[f64; 2]>,
+}
+
+impl Outcome {
+    fn find(&self, event: &str, phase: Option<&str>) -> Vec<&serde_json::Value> {
+        self.lines
+            .iter()
+            .filter(|l| l["event"] == event && phase.is_none_or(|p| l["phase"] == p))
+            .collect()
+    }
+
+    /// Checks the engaged and stopped supervisor records name 'trigger' on joint 0, and returns the engage cycle.
+    fn engaged_by(&self, trigger: &str) -> usize {
+        let engaged = self.find("supervisor", Some("engaged"));
+        let stopped = self.find("supervisor", Some("stopped"));
+        assert_eq!((engaged.len(), stopped.len()), (1, 1), "supervisor records");
+        for l in engaged.iter().chain(&stopped) {
+            assert_eq!(
+                (l["trigger"].as_str(), l["joint"].as_u64()),
+                (Some(trigger), Some(0))
+            );
+        }
+        assert!(stopped[0]["cycle"].as_u64() >= engaged[0]["cycle"].as_u64());
+        engaged[0]["cycle"].as_u64().unwrap() as usize
+    }
+
+    /// Joint 'j' came to rest within its limit's ramp time plus drive lag, never decelerated faster than its limit, and held.
+    fn assert_stops(&self, j: usize, engage: usize, from: f64) {
+        let v: Vec<f64> = self.velocity.iter().map(|s| s[j]).collect();
+        let rest = (engage..v.len())
+            .find(|&k| v[k].abs() < 0.02)
+            .expect("comes to rest");
+        let budget = (from / DECEL[j] * 1000.0) as usize + 100;
+        assert!(
+            rest - engage <= budget,
+            "joint {j} took {} ms, budget {budget}",
+            rest - engage
+        );
+        let worst = (engage + 5..v.len())
+            .map(|k| (v[k - 5] - v[k]).abs() / 0.005)
+            .fold(0.0, f64::max);
+        assert!(
+            worst <= DECEL[j] * 1.02,
+            "joint {j} decelerated at {worst:.2} against {}",
+            DECEL[j]
+        );
+        assert!(v[rest..].iter().all(|x| x.abs() < 0.05), "joint {j} held");
+    }
+}
+
+type Take = fn(&mut CanSensor<StepBus<2>, Cia402<2>, 2>, &mut [Observation; 64]) -> Tapped;
+
+struct Rig {
+    world: StepWorld<2>,
+    sim: SimCia402<2>,
+    muted: Arc<AtomicBool>,
+    tx: StepBus<2>,
+    sensor: ObservedSensor<CanSensor<StepBus<2>, Cia402<2>, 2>, Take, 2>,
+    motor: ObservedMotor<CanMotor<StepBus<2>, Cia402<2>, 2>, 2>,
+    buffer: Buffer,
+    logger: std::thread::JoinHandle<quantum_control_core::events::LogSummary>,
+    velocity: Vec<[f64; 2]>,
+}
+
+/// Two CiA 402 velocity joints with the safe stop armed; 'tune' shapes the simulated drive (a jam, hard stops) and 'stops' are the limits the log knows.
+fn rig(tune: impl FnOnce(SimDrive<2>) -> SimDrive<2>, stops: [(f64, f64); 2]) -> Rig {
+    let sim = SimCia402::new([1, 2], [UNITS; 2]);
+    let muted = Arc::new(AtomicBool::new(false));
+    let drive = tune(SimDrive::new(Box::new(Mute {
+        inner: sim.clone(),
+        muted: muted.clone(),
+    })));
+    let world = StepWorld::<2>::with_drive(drive);
+    let codec = Cia402::new([1, 2], [UNITS; 2], GUARD, 1000.0).unwrap();
+    let mut setup = world.endpoint(true);
+    for node in [1, 2] {
+        configure(
+            &mut setup,
+            node,
+            ControlMode::Velocity,
+            &UNITS,
+            GUARD,
+            20 * MS,
+        )
+        .unwrap();
+    }
+    for joint in 0..2 {
+        for f in codec.arm(joint, ControlMode::Velocity) {
+            setup.send(&f).unwrap();
+        }
+    }
+    drop(setup);
+    let faults = JointFaults::default();
+    let inner = CanSensor::new(world.endpoint(true), codec.clone(), MS)
+        .with_fault_policy(FaultPolicy::AxisGroups([0, 1]), faults.clone())
+        .with_feedback_timeout(30 * MS)
+        .observe();
+    let buffer = Buffer::default();
+    let (sink, logger) = spawn_logger(buffer.clone(), 8192);
+    let shared = Shared::<2>::with_stops(
+        sink,
+        Watch {
+            push_nm: 0.3,
+            ..Watch::default()
+        },
+        stops,
+    );
+    let take: Take = tap;
+    let limits = Limits {
+        decel_rad_s2: DECEL,
+        modes: [ControlMode::Velocity; 2],
+        inertia_kg_m2: [0.02; 2],
+        period_s: 1e-3,
+    };
+    let motor = CanMotor::new(world.endpoint(false), codec)
+        .with_modes([ControlMode::Velocity; 2])
+        .with_faults(faults);
+    Rig {
+        tx: world.endpoint(false),
+        sensor: ObservedSensor::new(inner, shared.clone(), take),
+        motor: ObservedMotor::new(motor, shared)
+            .with_safe_stop(limits)
+            .unwrap(),
+        world,
+        sim,
+        muted,
+        buffer,
+        logger,
+        velocity: Vec::new(),
+    }
+}
+
+impl Rig {
+    fn run(&mut self, cycles: usize, mut at: impl FnMut(&mut Self, usize)) {
+        for k in 0..cycles {
+            at(self, k);
+            let _ = self.motor.write(&[1.0, 1.0]);
+            self.world
+                .sleep_until(self.world.now() + MS, Duration::ZERO);
+            if let Ok(s) = self.sensor.read() {
+                self.velocity.push(s.velocities);
+            } else if let Some(&last) = self.velocity.last() {
+                self.velocity.push(last);
+            }
+        }
+    }
+
+    fn finish(self) -> Outcome {
+        drop((self.sensor, self.motor));
+        self.logger.join().unwrap();
+        let text = String::from_utf8(self.buffer.0.lock().unwrap().clone()).unwrap();
+        Outcome {
+            lines: text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect(),
+            velocity: self.velocity,
+        }
+    }
+}
+
+fn run_with_fault(inject: impl Fn(&mut Rig) + Copy) -> Outcome {
+    let mut r = rig(|d| d, [FREE; 2]);
+    r.run(1500, |r, k| {
+        if k == 400 {
+            inject(r);
+        }
+    });
+    r.finish()
+}
+
+#[test]
+fn an_emergency_frame_stops_the_other_joint_within_its_decel_limit() {
+    let o = run_with_fault(|r| r.sim.inject_fault(0));
+    let engage = o.engaged_by("emergency");
+    assert!(engage <= 404, "engaged at {engage}, fault at 400");
+    o.assert_stops(1, engage, 1.0);
+}
+
+#[test]
+fn a_quick_stop_stops_the_other_joint_within_its_decel_limit() {
+    // Controlword 0x0002 asks drive 1 for a quick stop, as a safety PLC or another master would.
+    let o = run_with_fault(|r| {
+        r.tx.send(&can_frame(0x201, 8, [2, 0, 0, 0, 0, 0, 0, 0]))
+            .unwrap()
+    });
+    let engage = o.engaged_by("quick_stop");
+    assert!(engage <= 405, "engaged at {engage}, request at 400");
+    o.assert_stops(1, engage, 1.0);
+}
+
+#[test]
+fn comm_loss_on_one_joint_stops_the_other_within_its_decel_limit() {
+    let o = run_with_fault(|r| r.muted.store(true, Relaxed));
+    let engage = o.engaged_by("comm_loss");
+    assert!(
+        (401..=440).contains(&engage),
+        "engaged at {engage}, silence from 400"
+    );
+    o.assert_stops(1, engage, 1.0);
+}
+
+#[test]
+fn a_jam_stops_the_other_joint_within_its_decel_limit() {
+    let mut r = rig(|d| d.with_mid_jam(0, 0.3, 0.0), [FREE; 2]);
+    r.run(1500, |_, _| {});
+    let o = r.finish();
+    let engage = o.engaged_by("jam");
+    assert!(engage < 700, "engaged at {engage}");
+    o.assert_stops(1, engage, 1.0);
+}
+
+#[test]
+fn a_hard_stop_stops_the_other_joint_within_its_decel_limit() {
+    let mut r = rig(|d| d.with_hard_stops(0, -1.0, 0.3), [(-1.0, 0.3), FREE]);
+    r.run(1500, |_, _| {});
+    let o = r.finish();
+    let engage = o.engaged_by("hard_stop");
+    assert!(engage < 700, "engaged at {engage}");
+    o.assert_stops(1, engage, 1.0);
+}
+
+/// A CiA 402 axis (joint 0) and an ODrive axis (joint 1), each on its own simulated bus, read and written as one two-joint rig.
+struct DuoSensor {
+    a: StepWorld<1>,
+    b: StepWorld<1>,
+    sa: CanSensor<StepBus<1>, Cia402<1>, 1>,
+    sb: CanSensor<StepBus<1>, ODrive<1>, 1>,
+    last_a: Option<Sample<1>>,
+}
+
+impl DuoSensor {
+    fn advance(&self) {
+        self.a.sleep_until(self.a.now() + MS, Duration::ZERO);
+        self.b.sleep_until(self.b.now() + MS, Duration::ZERO);
+    }
+}
+
+impl SensorInput<2> for DuoSensor {
+    fn read(&mut self) -> Result<Sample<2>, IoError> {
+        // A faulted CiA 402 axis stops reporting: its last sample stands.
+        if let Ok(s) = self.sa.read() {
+            self.last_a = Some(s);
+        }
+        let b = self.sb.read()?;
+        let a = self.last_a.ok_or(IoError {
+            kind: "no feedback yet",
+        })?;
+        Ok(Sample {
+            values: [a.values[0], b.values[0]],
+            velocities: [a.velocities[0], b.velocities[0]],
+            captured_at: b.captured_at,
+            sequence: a.sequence + b.sequence,
+            torques: [a.torques[0], b.torques[0]],
+        })
+    }
+}
+
+struct DuoMotor {
+    a: CanMotor<StepBus<1>, Cia402<1>, 1>,
+    b: CanMotor<StepBus<1>, ODrive<1>, 1>,
+}
+
+impl MotorOutput<2> for DuoMotor {
+    fn write(&mut self, c: &[f64; 2]) -> Result<(), IoError> {
+        self.a.write(&[c[0]])?;
+        self.b.write(&[c[1]])
+    }
+    fn emergency_stop(&mut self) -> Result<(), IoError> {
+        self.a.emergency_stop()?;
+        self.b.emergency_stop()
+    }
+}
+
+fn tap_duo(d: &mut DuoSensor, out: &mut [Observation; 64]) -> Tapped {
+    Tapped {
+        observed: d.sa.take_observed(out),
+        faults: d.sa.fault_mask() | (d.sb.fault_mask() << 1),
+    }
+}
+
+#[test]
+fn mixed_vendors_stop_together_when_the_cia402_axis_raises_an_emergency() {
+    let sim = SimCia402::new([1], [UNITS]);
+    let a = StepWorld::<1>::new(Box::new(sim.clone()));
+    let b = StepWorld::<1>::new(Box::new(ODrive::<1>::new([1]).unwrap()));
+    let cia = Cia402::new([1], [UNITS], GUARD, 1000.0).unwrap();
+    let odrive = ODrive::<1>::new([1]).unwrap();
+    let mut setup = a.endpoint(true);
+    configure(&mut setup, 1, ControlMode::Velocity, &UNITS, GUARD, 20 * MS).unwrap();
+    for f in cia.arm(0, ControlMode::Velocity) {
+        setup.send(&f).unwrap();
+    }
+    let mut setup_b = b.endpoint(true);
+    for f in odrive.arm(0, ControlMode::Velocity) {
+        setup_b.send(&f).unwrap();
+    }
+    drop((setup, setup_b));
+    let faults = JointFaults::default();
+    let sa = CanSensor::new(a.endpoint(true), cia.clone(), MS)
+        .with_fault_policy(FaultPolicy::AxisGroups([0]), faults.clone())
+        .observe();
+    let sb = CanSensor::new(b.endpoint(true), odrive, MS);
+    let buffer = Buffer::default();
+    let (sink, logger) = spawn_logger(buffer.clone(), 8192);
+    let shared = Shared::<2>::new(sink, Watch::default());
+    let mut sensor = ObservedSensor::new(
+        DuoSensor {
+            a: a.clone(),
+            b: b.clone(),
+            sa,
+            sb,
+            last_a: None,
+        },
+        shared.clone(),
+        tap_duo,
+    );
+    let limits = Limits {
+        decel_rad_s2: [5.0, 4.0],
+        modes: [ControlMode::Velocity; 2],
+        inertia_kg_m2: [0.02; 2],
+        period_s: 1e-3,
+    };
+    let motors = DuoMotor {
+        a: CanMotor::new(a.endpoint(false), cia)
+            .with_modes([ControlMode::Velocity])
+            .with_faults(faults),
+        b: CanMotor::new(b.endpoint(false), odrive).with_modes([ControlMode::Velocity]),
+    };
+    let mut motor = ObservedMotor::new(motors, shared)
+        .with_safe_stop(limits)
+        .unwrap();
+    let mut velocity = Vec::new();
+    for k in 0..1500 {
+        if k == 400 {
+            sim.inject_fault(0);
+        }
+        let _ = motor.write(&[1.0, 1.0]);
+        sensor.inner().advance();
+        if let Ok(s) = sensor.read() {
+            velocity.push(s.velocities);
+        }
+    }
+    drop((sensor, motor));
+    logger.join().unwrap();
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let engaged = lines
+        .iter()
+        .find(|l| l["event"] == "supervisor" && l["phase"] == "engaged")
+        .expect("engaged");
+    assert_eq!(engaged["trigger"], "emergency");
+    let engage = engaged["cycle"].as_u64().unwrap() as usize;
+    assert!(
+        velocity[engage - 1][1] > 0.5,
+        "the ODrive axis was running: {}",
+        velocity[engage - 1][1]
+    );
+    let v: Vec<f64> = velocity.iter().map(|s| s[1]).collect();
+    let rest = (engage..v.len())
+        .find(|&k| v[k].abs() < 0.02)
+        .expect("the ODrive axis comes to rest");
+    assert!(
+        rest - engage <= (1.0 / 4.0 * 1000.0) as usize + 100,
+        "took {} ms",
+        rest - engage
+    );
+    let worst = (engage + 5..v.len())
+        .map(|k| (v[k - 5] - v[k]).abs() / 0.005)
+        .fold(0.0, f64::max);
+    assert!(worst <= 4.0 * 1.02, "decelerated at {worst:.2} against 4.0");
+    assert!(v[rest..].iter().all(|x| x.abs() < 0.05));
+    assert!(lines
+        .iter()
+        .any(|l| l["event"] == "supervisor" && l["phase"] == "stopped"));
+}
+
+#[test]
+fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints() {
+    use quantum_control_core::supervisor::Ramp;
+    let limits = Limits {
+        decel_rad_s2: [4.0, 4.0],
+        modes: [ControlMode::Position, ControlMode::Torque],
+        inertia_kg_m2: [0.02; 2],
+        period_s: 1e-3,
+    };
+    // Both joints turn at 2 rad/s from 1 rad: stopping takes 0.5 s and 0.5 rad.
+    let mut ramp = Ramp::start(&limits, &[0.0; 2], &[2.0, 2.0], &[1.0, 1.0]);
+    let (first, _) = ramp.step(&limits, &[0.0, 0.0], 0);
+    assert!(
+        (first[1] - 0.02 * 4.0).abs() < 1e-12,
+        "torque is capped at J times the limit: {}",
+        first[1]
+    );
+    let mut out = first;
+    let mut at_rest = false;
+    for _ in 0..600 {
+        (out, at_rest) = ramp.step(&limits, &[0.0, 0.0], 0);
+    }
+    assert!(at_rest);
+    assert!(
+        (out[0] - 1.5).abs() < 0.01,
+        "position joint holds at its stopping point: {}",
+        out[0]
+    );
+}

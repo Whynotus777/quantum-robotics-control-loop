@@ -12,11 +12,12 @@ use quantum_control_core::can::{
     CanMotor, CanSensor, ControlMode, FrameBus, JointCodec, Observation,
 };
 use quantum_control_core::clock::Clock;
-use quantum_control_core::events::{spawn_logger, Event, EventSink, Record, SCHEMA};
-use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Watch};
+use quantum_control_core::events::{spawn_logger, Event, EventSink, Record, Trigger, SCHEMA};
+use quantum_control_core::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Tapped, Watch};
 use quantum_control_core::traits::{MotorOutput, SensorInput};
 
 const MS: Duration = Duration::from_millis(1);
+const FREE: [(f64, f64); 1] = [(f64::NEG_INFINITY, f64::INFINITY)];
 const UNITS: [Units; 1] = [Units::new(5.0)];
 const GUARD: Guard = Guard { consumer_ms: 50 };
 
@@ -51,7 +52,7 @@ fn events(lines: &[serde_json::Value], name: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-type Take = fn(&mut CanSensor<StepBus<1>, Cia402<1>, 1>, &mut [Observation; 64]) -> usize;
+type Take = fn(&mut CanSensor<StepBus<1>, Cia402<1>, 1>, &mut [Observation; 64]) -> Tapped;
 
 struct Rig {
     world: StepWorld<1>,
@@ -63,7 +64,7 @@ struct Rig {
     sink: EventSink,
 }
 
-fn rig(mode: ControlMode, watch: Watch, drive: Option<SimDrive<1>>) -> Rig {
+fn rig(mode: ControlMode, watch: Watch, drive: Option<SimDrive<1>>, stops: [(f64, f64); 1]) -> Rig {
     let sim = SimCia402::new([1], UNITS);
     let world = match drive {
         Some(d) => StepWorld::<1>::with_drive(d),
@@ -78,9 +79,9 @@ fn rig(mode: ControlMode, watch: Watch, drive: Option<SimDrive<1>>) -> Rig {
     drop(setup);
     let buffer = Buffer::default();
     let (sink, logger) = spawn_logger(buffer.clone(), 4096);
-    let shared = Shared::<1>::new(sink.clone(), watch);
+    let shared = Shared::<1>::with_stops(sink.clone(), watch, stops);
     let sensor = CanSensor::new(world.endpoint(true), codec.clone(), 20 * MS).observe();
-    let take: Take = |s, out| s.take_observed(out);
+    let take: Take = tap;
     Rig {
         sensor: ObservedSensor::new(sensor, shared.clone(), take),
         motor: ObservedMotor::new(
@@ -142,6 +143,10 @@ fn every_event_kind_round_trips_through_its_json_line() {
             to: 0x27,
         },
         Event::Telemetry,
+        Event::Supervisor {
+            trigger: Trigger::Jam,
+            stopped: true,
+        },
     ];
     for event in kinds {
         let r = Record { event, ..base };
@@ -160,6 +165,10 @@ fn every_event_kind_round_trips_through_its_json_line() {
             Event::StateChange { from, to } => {
                 assert_eq!(v["from"], from);
                 assert_eq!(v["to"], to);
+            }
+            Event::Supervisor { .. } => {
+                assert_eq!(v["trigger"], "jam");
+                assert_eq!(v["phase"], "stopped");
             }
             _ => {}
         }
@@ -184,6 +193,7 @@ fn telemetry_is_logged_per_joint_at_the_configured_rate() {
             ..Watch::default()
         },
         None,
+        FREE,
     );
     r.run(1.0, 101);
     let lines = r.finish();
@@ -197,7 +207,7 @@ fn telemetry_is_logged_per_joint_at_the_configured_rate() {
 
 #[test]
 fn the_drive_states_on_the_way_to_enabled_are_logged_as_changes() {
-    let mut r = rig(ControlMode::Velocity, Watch::default(), None);
+    let mut r = rig(ControlMode::Velocity, Watch::default(), None, FREE);
     r.run(1.0, 30);
     let lines = r.finish();
     let changes = events(&lines, "state_change");
@@ -211,7 +221,7 @@ fn the_drive_states_on_the_way_to_enabled_are_logged_as_changes() {
 
 #[test]
 fn a_fault_logs_an_emergency_frame_and_the_state_change_to_fault() {
-    let mut r = rig(ControlMode::Velocity, Watch::default(), None);
+    let mut r = rig(ControlMode::Velocity, Watch::default(), None, FREE);
     r.run(1.0, 30);
     r.sim.inject_fault(0);
     r.run(1.0, 10);
@@ -226,7 +236,7 @@ fn a_fault_logs_an_emergency_frame_and_the_state_change_to_fault() {
 
 #[test]
 fn a_drive_that_stops_answering_is_logged_as_comm_loss() {
-    let mut r = rig(ControlMode::Velocity, Watch::default(), None);
+    let mut r = rig(ControlMode::Velocity, Watch::default(), None, FREE);
     r.run(1.0, 30);
     // The host keeps cycling but sends no more commands or SYNC, so the SYNC-paced drive sends no more feedback.
     for _ in 0..30 {
@@ -239,7 +249,7 @@ fn a_drive_that_stops_answering_is_logged_as_comm_loss() {
 
 #[test]
 fn a_host_that_stops_commanding_leaves_the_drive_in_quick_stop_which_is_logged() {
-    let mut r = rig(ControlMode::Velocity, Watch::default(), None);
+    let mut r = rig(ControlMode::Velocity, Watch::default(), None, FREE);
     r.run(1.0, 800);
     // The host keeps reading but stops sending commands, SYNC and heartbeats; it asks for the state with a SYNC from another endpoint.
     let mut tx = r.world.endpoint(false);
@@ -273,6 +283,7 @@ fn a_joint_pinned_against_a_hard_stop_is_logged_as_hard_stop() {
             ..Watch::default()
         },
         Some(drive_with(Some((-0.1, 0.1)), None)),
+        [(-0.1, 0.1)],
     );
     r.run(1.0, 400);
     let lines = r.finish();

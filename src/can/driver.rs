@@ -203,6 +203,11 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         Ok(())
     }
 
+    /// The joints isolated as faulted so far (bit i is joint i).
+    pub fn fault_mask(&self) -> u64 {
+        self.faults.mask()
+    }
+
     /// Keep each read's event-log observations (see take_observed).
     pub fn observe(mut self) -> Self {
         self.observing = true;

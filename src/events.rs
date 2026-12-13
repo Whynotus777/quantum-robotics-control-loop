@@ -9,6 +9,36 @@ use std::thread::JoinHandle;
 /// Schema id of every line; readers must reject another major. Fields are only ever added within a major.
 pub const SCHEMA: &str = "control.events/1";
 
+/// What trips the coordinated safe stop (see [crate::supervisor]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    CommLoss,
+    QuickStop,
+    Jam,
+    HardStop,
+    Emergency,
+}
+
+impl Trigger {
+    pub const ALL: [Trigger; 5] = [
+        Self::CommLoss,
+        Self::QuickStop,
+        Self::Jam,
+        Self::HardStop,
+        Self::Emergency,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CommLoss => "comm_loss",
+            Self::QuickStop => "quick_stop",
+            Self::Jam => "jam",
+            Self::HardStop => "hard_stop",
+            Self::Emergency => "emergency",
+        }
+    }
+}
+
 /// What happened. `state` is the drive state after the event where one is known.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
@@ -26,9 +56,23 @@ pub enum Event {
     StateChange { from: u16, to: u16 },
     /// A periodic sample of one joint.
     Telemetry,
+    /// The coordinated safe stop engaged because of 'trigger' on this record's joint, or (stopped) has brought every joint to rest.
+    Supervisor { trigger: Trigger, stopped: bool },
 }
 
 impl Event {
+    /// The safe-stop trigger this event is, if it is one.
+    pub fn trigger(&self) -> Option<Trigger> {
+        match self {
+            Self::CommLoss => Some(Trigger::CommLoss),
+            Self::QuickStop => Some(Trigger::QuickStop),
+            Self::Jam => Some(Trigger::Jam),
+            Self::HardStop => Some(Trigger::HardStop),
+            Self::Emergency { .. } => Some(Trigger::Emergency),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::CommLoss => "comm_loss",
@@ -38,6 +82,7 @@ impl Event {
             Self::Emergency { .. } => "emergency",
             Self::StateChange { .. } => "state_change",
             Self::Telemetry => "telemetry",
+            Self::Supervisor { .. } => "supervisor",
         }
     }
 }
@@ -71,6 +116,11 @@ impl Record {
         let extra = match self.event {
             Event::Emergency { code } => format!(r#","code":{code}"#),
             Event::StateChange { from, to } => format!(r#","from":{from},"to":{to}"#),
+            Event::Supervisor { trigger, stopped } => format!(
+                r#","trigger":"{}","phase":"{}""#,
+                trigger.name(),
+                if stopped { "stopped" } else { "engaged" }
+            ),
             _ => String::new(),
         };
         format!(
