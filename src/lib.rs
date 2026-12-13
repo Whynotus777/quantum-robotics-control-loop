@@ -50,6 +50,8 @@ pub mod calibration;
 pub mod can;
 pub mod clock;
 pub mod controller;
+pub mod events;
+pub mod events_tap;
 pub mod homing;
 pub mod loop_rt;
 pub mod report;

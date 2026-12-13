@@ -4,7 +4,7 @@
 //! vendors. Construction fails when the two codecs' receive filters overlap, since `decode` has no bus argument and a frame
 //! id both vendors claimed would be ambiguous.
 
-use super::{ControlMode, Frame, JointCodec, JointCommand, Rx};
+use super::{ControlMode, Frame, JointCodec, JointCommand, Observation, Rx};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Mixed<A, B> {
@@ -82,5 +82,21 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
             None => self.first.heartbeat_frame(joint, cycle),
             Some(j) => self.second.heartbeat_frame(j, cycle),
         }
+    }
+
+    fn observe(&self, f: &Frame) -> Option<Observation> {
+        if let Some(o) = self.first.observe(f) {
+            return Some(o);
+        }
+        Some(match self.second.observe(f)? {
+            Observation::Emergency { joint, code } => Observation::Emergency {
+                joint: joint + self.split,
+                code,
+            },
+            Observation::State { joint, state } => Observation::State {
+                joint: joint + self.split,
+                state,
+            },
+        })
     }
 }

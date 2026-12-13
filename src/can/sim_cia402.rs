@@ -42,6 +42,7 @@ impl State {
 struct Axis {
     state: State,
     operational: bool,
+    emcy_sent: bool,
     /// A fault cause that persists until cleared; a fault reset does not leave Fault while it holds.
     cause: bool,
     controlword: u16,
@@ -135,6 +136,7 @@ impl<const N: usize> SimCia402<N> {
         let axis = || Axis {
             state: State::SwitchOnDisabled,
             operational: false,
+            emcy_sent: false,
             cause: false,
             controlword: 0,
             dictionary: vec![((DEVICE_TYPE, 0), DEVICE_TYPE_402)],
@@ -341,6 +343,20 @@ impl<const N: usize> DriveSide for SimCia402<N> {
                 a.aborted = true;
                 a.abort();
                 commands.push(DriveMsg::Command(j, a.state.hold()));
+            }
+        }
+        // An emergency frame (CiA 301: 0x080+n, error code 0x1000 generic error) once per entry into Fault.
+        for (a, &id) in g.axes.iter_mut().zip(&self.ids) {
+            if a.state == State::Fault && !a.emcy_sent {
+                a.emcy_sent = true;
+                frames.push(Frame {
+                    id: 0x080 + u32::from(id),
+                    len: 8,
+                    data: [0x00, 0x10, 0, 0, 0, 0, 0, 0],
+                    extended: false,
+                });
+            } else if a.state != State::Fault {
+                a.emcy_sent = false;
             }
         }
         let period = g.heartbeat_ms;

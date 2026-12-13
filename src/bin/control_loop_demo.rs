@@ -221,6 +221,14 @@ fn run_cia402(
 }
 
 /// Sends each joint's arming frames for its own mode (closed loop, enter control mode), then waits so the drives' own reports show the new state before the loop judges them.
+static EVENT_LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static EVENT_HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+#[cfg(feature = "socketcan")]
+fn event_log_path() -> Option<String> {
+    EVENT_LOG.get().cloned().flatten()
+}
+
 #[cfg(feature = "socketcan")]
 fn arm_all<C: quantum_control_core::can::JointCodec>(
     bus: &mut quantum_control_core::can::socket::Commander,
@@ -265,6 +273,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     let budgets = vec![BusBudget::new(cfg.bus_bps as u32, MAX_BUS_UTILISATION)];
     let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec.clone(), cfg.period() / 4)
         .with_budgets(budgets.clone());
+    let event_log = event_log_path();
     if let Some(d) = detection {
         sensor = sensor
             .with_health_timeout(d.heartbeat_timeout())
@@ -286,6 +295,48 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     // Slew-limit speed and position setpoints from where the joints are, not from zero.
     if let Ok(s) = sensor.read() {
         watchdog.seed(controller.start(&s));
+    }
+    if let Some(path) = event_log {
+        use quantum_control_core::can::Observation;
+        use quantum_control_core::events::spawn_logger;
+        use quantum_control_core::events_tap::{ObservedMotor, ObservedSensor, Shared, Watch};
+        let file =
+            std::fs::File::create(&path).unwrap_or_else(|e| panic!("--event-log {path}: {e}"));
+        let (sink, logger) = spawn_logger(file, 4096);
+        let hz = cfg.hz;
+        let every = EVENT_HZ
+            .get()
+            .map_or(100, |&h| (hz / h).round().max(1.0) as u64);
+        let shared = Shared::<JOINTS>::new(
+            sink,
+            Watch {
+                telemetry_every: every,
+                ..Watch::default()
+            },
+        );
+        let mut sensor = ObservedSensor::new(
+            sensor.observe(),
+            shared.clone(),
+            |s: &mut CanSensor<_, _, JOINTS>, out: &mut [Observation; 64]| s.take_observed(out),
+        );
+        let mut motor = ObservedMotor::new(motor, shared);
+        let run = run_loop(
+            cfg,
+            &mut sensor,
+            &mut motor,
+            controller,
+            watchdog,
+            setpoints,
+            &StopFlag::new(),
+        );
+        drop(sensor);
+        drop(motor);
+        let summary = logger.join().expect("event log thread");
+        println!(
+            "event log         : {} records written, {} dropped",
+            summary.written, summary.dropped
+        );
+        return run;
     }
     run_loop(
         cfg,
@@ -649,6 +700,10 @@ fn main() {
         .unwrap_or(100);
     let freeze_at: Option<f64> =
         arg(&args, "--freeze-sensor-at").map(|v| v.parse().expect("--freeze-sensor-at"));
+    let _ = EVENT_LOG.set(arg(&args, "--event-log"));
+    if let Some(h) = arg(&args, "--event-hz") {
+        let _ = EVENT_HZ.set(h.parse().expect("--event-hz"));
+    }
     let telemetry_jsonl = arg(&args, "--telemetry-jsonl");
     let want_telemetry = telemetry_jsonl.is_some() || args.iter().any(|a| a == "--telemetry");
     let jsonl = arg(&args, "--jsonl");

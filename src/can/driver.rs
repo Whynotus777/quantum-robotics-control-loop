@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use super::bus_load::{frame_bits, BusBudget};
 use super::schedule::Schedule;
-use super::{Arrival, ControlMode, Frame, FrameBus, JointCodec, JointCommand, Rx, MAX_JOINTS};
+use super::{
+    Arrival, ControlMode, Frame, FrameBus, JointCodec, JointCommand, Observation, Rx, MAX_JOINTS,
+};
 use crate::traits::{IoError, MotorOutput, Sample, SensorInput};
 
 /// Frames absorbed per read per joint, so a flooding bus cannot stretch a cycle.
@@ -83,7 +85,14 @@ pub struct CanSensor<B, C, const N: usize> {
     required: u64,
     /// Bits of the frames read so far, in nominal-rate bit times.
     bits: u64,
+    /// Event-log observations from the frames of the last read, when observing.
+    observed: [Option<Observation>; OBSERVED],
+    observed_len: usize,
+    observing: bool,
 }
+
+/// Observations kept per read; later ones are dropped.
+pub const OBSERVED: usize = 64;
 
 impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     const ALL: u64 = if N == MAX_JOINTS {
@@ -125,6 +134,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             budgets: Vec::new(),
             required: Self::ALL,
             bits: 0,
+            observed: [None; OBSERVED],
+            observed_len: 0,
+            observing: false,
         }
     }
 
@@ -191,6 +203,22 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         Ok(())
     }
 
+    /// Keep each read's event-log observations (see take_observed).
+    pub fn observe(mut self) -> Self {
+        self.observing = true;
+        self
+    }
+
+    /// Copies the observations of the last read into 'out' and returns how many; clears them.
+    pub fn take_observed(&mut self, out: &mut [Observation]) -> usize {
+        let n = self.observed_len.min(out.len());
+        for (o, slot) in out.iter_mut().zip(&self.observed[..n]) {
+            *o = slot.expect("filled");
+        }
+        self.observed_len = 0;
+        n
+    }
+
     /// Under `AxisGroups` isolates the group of `joint`; otherwise fails the read with `kind`.
     fn contain(&self, joint: usize, kind: &'static str) -> Result<(), IoError> {
         let FaultPolicy::AxisGroups(groups) = self.policy else {
@@ -247,6 +275,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
         }
         self.last_read = started;
         let mut drained = false;
+        self.observed_len = 0;
         for _ in 0..FRAMES_PER_JOINT * N {
             let needed = self.live() & self.required;
             let needed = if needed == 0 { self.live() } else { needed };
@@ -262,6 +291,12 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             };
             self.horizon[bus] = self.horizon[bus].max(at);
             self.bits += bits_on(&self.budgets, bus, &frame);
+            if self.observing && self.observed_len < OBSERVED {
+                if let Some(o) = self.codec.observe(&frame) {
+                    self.observed[self.observed_len] = Some(o);
+                    self.observed_len += 1;
+                }
+            }
             match self.codec.decode(&frame) {
                 Some(Rx::Fault(joint)) if joint < N && at >= self.since => {
                     self.contain(joint, "drive fault")?

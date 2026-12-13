@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    ControlMode, Frame, FrameBus, JointCodec, JointCommand, JointFeedback, Rx, MAX_JOINTS,
+    ControlMode, Frame, FrameBus, JointCodec, JointCommand, JointFeedback, Observation, Rx,
+    MAX_JOINTS,
 };
 
 pub const NMT: u32 = 0x000;
@@ -332,6 +333,24 @@ impl<const N: usize> JointCodec for Cia402<N> {
             (EMCY, 8) => Some(Rx::Fault(joint)),
             // Heartbeat: the NMT state byte; operational (5) and pre-operational (127) mean the node is alive.
             (HEARTBEAT, 1) if matches!(f.data[0], 0x05 | 0x7F) => Some(Rx::Health(joint)),
+            _ => None,
+        }
+    }
+
+    fn observe(&self, f: &Frame) -> Option<Observation> {
+        if f.extended {
+            return None;
+        }
+        let joint = self.ids.iter().position(|&i| u32::from(i) == f.id & 0x7F)?;
+        match (f.id & 0x780, f.len) {
+            (EMCY, 2..) => Some(Observation::Emergency {
+                joint,
+                code: u16::from_le_bytes([f.data[0], f.data[1]]),
+            }),
+            (TPDO1, 8) => Some(Observation::State {
+                joint,
+                state: u16::from_le_bytes([f.data[0], f.data[1]]),
+            }),
             _ => None,
         }
     }

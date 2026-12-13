@@ -244,6 +244,20 @@ pub trait JointCodec {
     fn heartbeat_frame(&self, _joint: usize, _cycle: u64) -> Option<Frame> {
         None
     }
+
+    /// The drive-to-host frame 'frame' as an event-log observation (emergency frame, drive state); none by default.
+    fn observe(&self, _frame: &Frame) -> Option<Observation> {
+        None
+    }
+}
+
+/// What a drive-to-host frame tells the event log, beyond what the loop needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// A CANopen emergency frame from 'joint' with its error code.
+    Emergency { joint: usize, code: u16 },
+    /// The drive state of 'joint' carried by this frame (the CiA 402 statusword).
+    State { joint: usize, state: u16 },
 }
 
 /// The drive's half of a vendor layout, for simulated drives and tests: read the host's frames, write the drive's replies.
