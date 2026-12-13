@@ -1,4 +1,4 @@
-# Gates the run on the SocketCAN driver, ODrive homing and the demo over real vcan buses, and separately reports the wall-clock fleet rig under SCHED_FIFO and mlockall, whose numbers can flake on a shared runner and so do not gate.
+# Gates the run on the SocketCAN driver, ODrive homing and the demo over real vcan buses, and separately runs the wall-clock tests and the fleet rig under SCHED_FIFO and mlockall, whose numbers can flake on a shared runner and so do not gate.
 name: Real-time and vcan
 
 on:
@@ -50,6 +50,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      - name: Wall-clock tests (threads, sleeps, real sockets), kept out of the deterministic default gate
+        run: cargo test --release --features socketcan --test can_bus --test fleet --test mock_loop --test sim_odrive --test mixed_vendor --test no_alloc --test socket_multibus -- --ignored --test-threads=1
 
       - name: Real-time rig, 500 Hz FAST vs 1 kHz FAST_1KHZ under busy loops
         run: |

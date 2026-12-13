@@ -20,6 +20,7 @@ pub mod myactuator;
 pub mod odrive;
 pub mod odrive_endpoints;
 pub mod queuing;
+pub mod scan;
 pub mod scenarios;
 pub mod schedule;
 pub mod shard;

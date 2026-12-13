@@ -152,6 +152,7 @@ fn a_tick_through_the_odrive_codec_and_bus_allocates_nothing() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_tick_with_telemetry_attached_allocates_nothing() {
     let (tx, collector) = telemetry::spawn_collector();
     let plant = shared_plant::<1>(0.02, 0.05);

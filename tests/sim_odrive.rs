@@ -70,6 +70,7 @@ impl Bench {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn it_powers_up_idle_and_ignores_torque_until_armed() {
     let mut b = bench(SimOdriveConfig::default());
     b.torque(2.0);
@@ -96,6 +97,7 @@ fn it_powers_up_idle_and_ignores_torque_until_armed() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn an_injected_axis_error_idles_the_axis_and_shows_in_the_next_heartbeat_until_cleared() {
     let mut b = bench(SimOdriveConfig::default());
     for frame in b.codec.arm_frames(0, ControlMode::Torque) {
@@ -123,6 +125,7 @@ fn an_injected_axis_error_idles_the_axis_and_shows_in_the_next_heartbeat_until_c
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn an_estop_frame_latches_the_error_and_stops_the_plant_until_errors_are_cleared() {
     let mut b = bench(SimOdriveConfig::default());
     for frame in b.codec.arm_frames(0, ControlMode::Torque) {
@@ -150,6 +153,7 @@ fn an_estop_frame_latches_the_error_and_stops_the_plant_until_errors_are_cleared
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn estimates_and_heartbeats_arrive_at_their_rates_and_drops_are_counted() {
     let cfg = SimOdriveConfig {
         drop_probability: 0.3,
@@ -168,6 +172,7 @@ fn estimates_and_heartbeats_arrive_at_their_rates_and_drops_are_counted() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn the_loop_over_the_odrive_codec_steps_like_the_direct_sim_path() {
     let c = step_comparison(1.0, 1.5);
     let (d, o) = (c.direct, c.over_can);

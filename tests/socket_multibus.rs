@@ -25,6 +25,7 @@ fn feedback(joint: usize) -> Frame {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_read_returns_the_frame_of_whichever_bus_has_one_and_times_out_when_none_does() {
     let (mut hosts, mut drives) = buses(3);
     let quiet = Instant::now();
@@ -88,6 +89,7 @@ fn flood(mut drive: SocketBus<Pair>, stop: &AtomicBool) {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_flooded_bus_does_not_delay_the_feedback_of_another() {
     const TRIALS: usize = 20;
     let (mut hosts, mut drives) = buses(2);
@@ -155,6 +157,7 @@ fn a_backlog_on_one_bus_does_not_keep_the_sensor_from_a_complete_sample() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_frame_carries_the_instant_it_arrived() {
     let (mut hosts, mut drives) = buses(1);
     let before = Instant::now();

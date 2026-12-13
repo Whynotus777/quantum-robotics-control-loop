@@ -13,7 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::odrive::{
-    decode_host, encode_estimates, encode_heartbeat, AxisState, HostMsg, ESTOP_REQUESTED,
+    decode_host, encode_estimates, encode_heartbeat, encode_version, AxisState, HostMsg,
+    ESTOP_REQUESTED,
 };
 use super::{Frame, FrameBus};
 use crate::rt::{self, RtConfig};
@@ -446,6 +447,12 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let Some(i) = self.axes.iter().position(|a| a.node == node) else {
             return;
         };
+        if msg == HostMsg::GetVersion {
+            let (hw, fw, unreleased) = self.cfg.version;
+            let _ = self.buses[usize::from(self.bus_of[i])]
+                .send(&encode_version(node, hw, fw, unreleased));
+            return;
+        }
         match self.axes[i].on_host(msg) {
             Reaction::Nothing => {}
             Reaction::Torque => {

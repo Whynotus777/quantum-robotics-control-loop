@@ -225,6 +225,7 @@ fn preset_stop_flag_runs_zero_cycles() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn stop_flag_set_from_another_thread_ends_the_loop_early() {
     let (mut s, mut m, mut c) = (
         ScriptSensor {

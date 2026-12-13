@@ -10,6 +10,7 @@ Each step must pass before the next; any doubt, cut power. The script that does 
 **Power on, bus only**
 4. `scripts/can_bringup.sh --if can0 --bitrate 1000000 [--fd-data 5000000]` must end with the link ERROR-ACTIVE at the bit rates asked for. BUS-OFF or ERROR-PASSIVE means termination, bit rate or wiring: fix that first.
 5. `candump` shows each drive's frames (ODrive heartbeats, generic or servo feedback). The scan lists the ids each vendor's codec decodes. AK MIT and RMD drives answer only when commanded, so they show up in step 6 rather than here.
+   With a layout file, `scripts/can_bringup.sh --if can0 --layout robot.layout` also runs `bus_scan`: each ODrive is asked its version and the bus is compared with the layout. Resolve every MISSING, EXTRA, MISMATCH, ERROR or FIRMWARE line before step 6; it exits non-zero while any remains.
 
 **First motion (one joint, drive unloaded)**
 6. `scripts/can_bringup.sh --if can0 --vendor ak-servo --id 1 --confirm-first-motion`. Defaults: 0.2 N m cap, a 0.1 rad step, stop if the joint strays 0.5 rad. The test freezes the sensor and requires the watchdog to e-stop exactly once with no further commands before anything is sent to the joint. It then moves the joint 0.1 rad and back and always ends with an e-stop frame. A PASS line prints the furthest the joint went.

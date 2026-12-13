@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Brings up a CAN interface (gs_usb/candleLight, PEAK or the Jetson's mttcan) at the chosen bit rates, verifies the link, scans for drives, and only with --confirm-first-motion runs the guarded one-joint test.
 # Usage: scripts/can_bringup.sh --if can0 [--type gs_usb|peak_usb|mttcan] [--bitrate 1000000] [--fd-data 5000000 | --classic] [--sample-point 0.8]
-#                               [--vendor generic|ak|ak-servo|rmd|odrive --id N [--torque-cap NM] [--delta RAD] [--hz HZ] [--confirm-first-motion]] [--dry-run]
+#                               [--layout FILE] [--vendor generic|ak|ak-servo|rmd|odrive --id N [--torque-cap NM] [--delta RAD] [--hz HZ] [--confirm-first-motion]] [--dry-run]
 # Needs root or sudo for ip(8), and can-utils for candump. --dry-run prints the commands and runs nothing. The type is read from the interface's kernel driver when omitted.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-IF=""; TYPE=""; BITRATE=1000000; FD_DATA=5000000; SAMPLE=0.8; VENDOR=""; ID=1; DRY=0; CONFIRM=(); MOTION=()
+IF=""; LAYOUT=""; TYPE=""; BITRATE=1000000; FD_DATA=5000000; SAMPLE=0.8; VENDOR=""; ID=1; DRY=0; CONFIRM=(); MOTION=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
+    --layout) LAYOUT="$2"; shift 2 ;;
     --type) TYPE="$2"; shift 2 ;;
     --bitrate) BITRATE="$2"; shift 2 ;;
     --fd-data) FD_DATA="$2"; shift 2 ;;
@@ -68,6 +69,16 @@ else
   echo "-- ids on the bus (count id):"; { timeout 2 candump -L "$IF" || true; } | awk '{split($3, a, "#"); print a[1]}' | sort | uniq -c
   cargo build -q --release --features socketcan --example first_motion
   target/release/examples/first_motion --can "$IF" --scan
+fi
+
+# 3b. With a layout: the read-only scan of which drives answer, compared with it (commands no motion; exits non-zero on any difference).
+if [ -n "$LAYOUT" ]; then
+  if [ "$DRY" = 1 ]; then
+    echo "+ cargo run -q --release --features socketcan --bin bus_scan -- --can $IF --layout $LAYOUT --json bus_scan.json"
+  else
+    cargo build -q --release --features socketcan --bin bus_scan
+    target/release/bus_scan --can "$IF" --layout "$LAYOUT" --json bus_scan.json || fail "bus does not match $LAYOUT (see above and bus_scan.json)"
+  fi
 fi
 
 # 4. The guarded first motion: the example checks the watchdog and e-stop path before anything moves, then moves one joint a small step under a torque cap.

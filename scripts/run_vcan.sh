@@ -16,7 +16,7 @@ for ifc in "$CAN_IF" "$CAN_IF2"; do
 done
 
 cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo
-cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames -- --ignored --test-threads=1
+cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan -- --ignored --test-threads=1
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
 for vendor in generic ak rmd ak-servo; do

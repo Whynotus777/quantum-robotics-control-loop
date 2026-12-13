@@ -120,12 +120,14 @@ fn run(silent_bus: Option<usize>) -> (Option<EstopReason>, u32) {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn one_loop_drives_three_vendors_on_three_buses() {
     let (reason, estops) = run(None);
     assert_eq!((reason, estops), (None, 0));
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_silent_vendor_bus_trips_the_estop_and_every_vendor_receives_its_own_estop_frame() {
     let (reason, estops) = run(Some(2));
     assert!(

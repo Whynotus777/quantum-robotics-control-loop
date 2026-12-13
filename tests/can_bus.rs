@@ -64,6 +64,7 @@ fn a_full_set_of_feedback_frames_becomes_one_fresh_sample() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_missing_joint_keeps_the_previous_sample_stale_and_never_blocks_past_the_timeout() {
     let (mut sensor, _motor, mut drive, _hub) = rig();
     send_all(&mut drive, None);
@@ -91,6 +92,7 @@ fn no_feedback_yet_is_an_error_not_a_sample() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn startup_waits_for_the_first_feedback_of_every_joint_and_holds_it_for_the_first_reads() {
     let (mut sensor, _motor, mut drive, _hub) = rig();
     let sender = thread::spawn(move || {
@@ -114,6 +116,7 @@ fn startup_waits_for_the_first_feedback_of_every_joint_and_holds_it_for_the_firs
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn startup_fails_with_its_own_error_when_no_feedback_arrives_in_time() {
     let (mut sensor, ..) = rig();
     let began = Instant::now();
@@ -160,6 +163,7 @@ fn write_sends_one_torque_frame_per_joint() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn emergency_stop_is_idempotent_and_blocks_further_writes_until_rearmed() {
     let (_sensor, mut motor, mut drive, _hub) = rig();
     for _ in 0..3 {
@@ -230,6 +234,7 @@ fn the_loop_runs_clean_while_feedback_keeps_arriving() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn feedback_that_stops_trips_the_stale_sensor_estop_and_sends_the_estop_frames_once() {
     let (mut sensor, mut motor, mut drive, hub) = rig();
     let alive = Arc::new(AtomicBool::new(true));
@@ -278,6 +283,7 @@ fn odrive_frames(node: u32, error: u32) -> [Frame; 2] {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn an_odrive_axis_error_trips_the_loop_estop_and_sends_one_odrive_estop_per_node() {
     const ESTOP_REQUESTED: u32 = 0x0200_0000;
     let codec = ODrive::new([0, 1, 2]).unwrap();

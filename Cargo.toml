@@ -35,3 +35,8 @@ required-features = ["socketcan"]
 [[bench]]
 name = "hot_path"
 harness = false
+
+[[bin]]
+name = "bus_scan"
+path = "src/bin/bus_scan.rs"
+required-features = ["socketcan"]

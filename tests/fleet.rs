@@ -275,6 +275,7 @@ fn every_fault_class_is_seen_inside_its_bound_and_contained_per_policy() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn silent_feedback_is_a_fault_of_that_joint_under_the_policy() {
     let silent = |policy| {
         let hub = MemHub::new();
@@ -307,6 +308,7 @@ fn silent_feedback_is_a_fault_of_that_joint_under_the_policy() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_stalled_loop_is_not_blamed_on_the_drives() {
     let hub = MemHub::new();
     let mut sensor = CanSensor::<_, _, 1>::new(
@@ -451,6 +453,7 @@ fn dead_drive_sensor() -> CanSensor<MemBus, ODrive<1>, 1> {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_dead_drive_still_trips_one_window_after_a_forgiven_stall() {
     let mut sensor = dead_drive_sensor();
     std::thread::sleep(Duration::from_millis(60));
@@ -470,6 +473,7 @@ fn a_dead_drive_still_trips_one_window_after_a_forgiven_stall() {
 }
 
 #[test]
+#[ignore = "wall-clock: runs in the real-time job"]
 fn a_loop_that_keeps_stalling_cannot_hide_a_dead_drive() {
     let mut sensor = dead_drive_sensor();
     // Every gap is over the window, so each read asks for a restart of the silence clocks; only the first is granted.
