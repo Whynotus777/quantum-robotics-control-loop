@@ -1,3 +1,4 @@
+//! The drive socket is opened with a match-all filter: an empty filter list makes a socket transmit-only.
 //! Ignored end-to-end test of homing over a Linux virtual CAN interface: a simulated generic drive on the bus, and the current-position and hard-stop methods run through the real SocketCAN driver. Run by scripts/run_vcan.sh.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
@@ -20,7 +21,8 @@ fn ifname() -> String {
 
 /// Homes on the vcan bus against a simulated drive, with a hard stop under the joint when `stop` is given.
 fn run(method: Method, stop: Option<f64>) -> (Homed, f64) {
-    let mut drive_bus = SocketBus::open(&ifname(), &[]).expect("open drive side");
+    let mut drive_bus =
+        SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("open drive side");
     let alive = Arc::new(AtomicBool::new(true));
     let drive = {
         let alive = alive.clone();
