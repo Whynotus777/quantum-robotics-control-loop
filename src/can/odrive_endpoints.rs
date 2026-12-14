@@ -191,6 +191,15 @@ pub fn read_endpoints<B: FrameBus>(
     node: u8,
     timeout: Duration,
 ) -> Result<Endpoints, Unknown> {
+    lookup(read_version(bus, node, timeout)?)
+}
+
+/// Asks the drive at 'node' for its version. Frames other than its Get_Version reply are skipped.
+pub fn read_version<B: FrameBus>(
+    bus: &mut B,
+    node: u8,
+    timeout: Duration,
+) -> Result<Version, Unknown> {
     bus.send(&version_request(node))
         .map_err(|e| Unknown::Bus(e.kind.to_string()))?;
     let deadline = bus.now() + timeout;
@@ -203,7 +212,7 @@ pub fn read_endpoints<B: FrameBus>(
             Ok(Some(f)) => {
                 if let Some((n, v)) = decode_version(&f) {
                     if n == node {
-                        return lookup(v);
+                        return Ok(v);
                     }
                 }
             }
@@ -222,8 +231,8 @@ pub struct Watchdog {
     pub timeout: u16,
 }
 
-/// The watchdog ids from the text of a 'flat_endpoints.json', refused unless the file belongs to the firmware and hardware 'version' the drive reported (the ids differ between builds) and the two parameters have the types this crate writes.
-pub fn watchdog_from_flat(json: &str, version: Version) -> Result<Watchdog, String> {
+/// The flat-endpoint id of the parameter 'name' (of type 'kind') in the text of a 'flat_endpoints.json', refused unless the file belongs to the firmware and hardware 'version' the drive reported (the ids differ between builds) and the parameter has the type this crate writes.
+pub fn endpoint_id(json: &str, version: Version, name: &str, kind: &str) -> Result<u16, String> {
     let doc: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("endpoints file: {e}"))?;
     let text = |key: &str| doc[key].as_str().unwrap_or_default().to_string();
@@ -236,18 +245,25 @@ pub fn watchdog_from_flat(json: &str, version: Version) -> Result<Watchdog, Stri
             text("hw_version")
         ));
     }
-    let find = |name: &str, kind: &str| -> Result<u16, String> {
-        let e = &doc["endpoints"][name];
-        match (
-            e["id"].as_u64().and_then(|i| u16::try_from(i).ok()),
-            e["type"].as_str(),
-        ) {
-            (Some(id), Some(t)) if t == kind => Ok(id),
-            _ => Err(format!("the endpoints file has no {kind} parameter {name}")),
-        }
-    };
+    let e = &doc["endpoints"][name];
+    match (
+        e["id"].as_u64().and_then(|i| u16::try_from(i).ok()),
+        e["type"].as_str(),
+    ) {
+        (Some(id), Some(t)) if t == kind => Ok(id),
+        _ => Err(format!("the endpoints file has no {kind} parameter {name}")),
+    }
+}
+
+/// The ids of the ODrive watchdog parameters of axis 0 from the text of a 'flat_endpoints.json' (see [endpoint_id]).
+pub fn watchdog_from_flat(json: &str, version: Version) -> Result<Watchdog, String> {
     Ok(Watchdog {
-        enable: find("axis0.config.enable_watchdog", "bool")?,
-        timeout: find("axis0.config.watchdog_timeout", "float")?,
+        enable: endpoint_id(json, version, "axis0.config.enable_watchdog", "bool")?,
+        timeout: endpoint_id(json, version, "axis0.config.watchdog_timeout", "float")?,
     })
+}
+
+/// The id of 'axis0.config.can.iq_msg_rate_ms', which switches on the drive's Get_Iq stream, from the text of a 'flat_endpoints.json'.
+pub fn iq_rate_from_flat(json: &str, version: Version) -> Result<u16, String> {
+    endpoint_id(json, version, "axis0.config.can.iq_msg_rate_ms", "uint32")
 }

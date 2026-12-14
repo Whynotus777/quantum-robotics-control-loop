@@ -153,3 +153,34 @@ fn watchdog_ids_come_from_the_file_of_the_drives_own_build_and_only_with_the_rig
     assert!(watchdog_from_flat(&file("0.6.12", "uint32"), version).is_err());
     assert!(watchdog_from_flat("{}", version).is_err());
 }
+
+#[test]
+fn the_iq_rate_endpoint_comes_from_the_firmwares_file_and_is_refused_when_missing_or_for_another_build(
+) {
+    use quantum_control_core::can::odrive_endpoints::{
+        bundled_flat, iq_rate_from_flat, lookup, Version,
+    };
+    let version = Version {
+        hw: [4, 4, 58],
+        fw: [0, 6, 12],
+        unreleased: 0,
+    };
+    let json = bundled_flat(version).expect("a vendored file for 0.6.12 on hardware 4.4.58");
+    assert_eq!(
+        iq_rate_from_flat(json, version),
+        lookup(version)
+            .map(|e| e.iq_msg_rate_ms)
+            .map_err(|e| e.to_string())
+    );
+    let no_iq = json.replace("axis0.config.can.iq_msg_rate_ms", "axis0.config.can.other");
+    assert!(iq_rate_from_flat(&no_iq, version)
+        .unwrap_err()
+        .contains("iq_msg_rate_ms"));
+    let other = Version {
+        fw: [0, 6, 11],
+        ..version
+    };
+    assert!(iq_rate_from_flat(json, other)
+        .unwrap_err()
+        .contains("firmware"));
+}

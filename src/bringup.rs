@@ -39,6 +39,8 @@ pub struct Config {
     pub commission: Options,
     /// How the drives' measured current reaches the host, where a stage needs it (hard-stop homing); none: judged on speed alone.
     pub iq: Option<home_stage::Iq>,
+    /// Home before commissioning (the offset is then the distance from power-up); the move then starts wherever commissioning left the axes, since a homed frame is not a position.
+    pub search_first: bool,
     pub target_rad: [f64; AXES],
     pub limits: [JointLimits; AXES],
 }
@@ -70,52 +72,72 @@ struct Moved {
 
 /// Runs the whole sequence; 'confirm' answers the commissioning prompts.
 pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
-    let mut seq = Sequence::new();
+    let mut seq = if cfg.search_first {
+        Sequence::home_first()
+    } else {
+        Sequence::new()
+    };
     let mut moved: Option<Moved> = None;
     seq.stage("bench_check", || {
         bench_check::run(&cfg.iface, &cfg.feedback, cfg.enforce_timing)
             .map(|r| r.lines().last().unwrap_or("").to_string())
             .map_err(|f| f.join("; "))
     });
-    seq.stage("commission", || {
-        let report = commission::run(
-            &SocketSite(cfg.iface.clone()),
-            &cfg.layout,
-            &cfg.commission,
-            &cfg.iface,
-            confirm,
-        );
-        if report.verdict() == Verdict::Pass {
-            return Ok(report.status_line());
-        }
-        let failed: Vec<String> = report
-            .stages
-            .iter()
-            .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
-            .map(|s| {
-                let joints: Vec<String> = s
-                    .joints
-                    .iter()
-                    .filter(|j| j.status.name() != "pass")
-                    .map(|j| format!("joint {} {}", j.joint, j.detail))
-                    .collect();
-                format!("{}: {} [{}]", s.name, s.detail, joints.join("; "))
-            })
-            .collect();
-        Err(format!("{} ({})", report.status_line(), failed.join("; ")))
-    });
+    // 'search_first' homes before commissioning's drills have moved the axes, so the offset found is the distance from power-up.
     let mut homed = [None; AXES];
-    seq.stage("home", || {
-        let found = home_stage::run(&cfg.iface, &cfg.layout, cfg.iq)?;
-        for h in found.iter().filter(|h| h.joint < AXES) {
-            homed[h.joint] = Some(h.position_rad);
-        }
-        Ok(found
-            .iter()
-            .map(home_stage::Homed::line)
-            .collect::<Vec<_>>()
-            .join("; "))
-    });
+    macro_rules! commission_stage {
+        () => {
+            seq.stage("commission", || {
+                let report = commission::run(
+                    &SocketSite(cfg.iface.clone()),
+                    &cfg.layout,
+                    &cfg.commission,
+                    &cfg.iface,
+                    confirm,
+                );
+                if report.verdict() == Verdict::Pass {
+                    return Ok(report.status_line());
+                }
+                let failed: Vec<String> = report
+                    .stages
+                    .iter()
+                    .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
+                    .map(|s| {
+                        let joints: Vec<String> = s
+                            .joints
+                            .iter()
+                            .filter(|j| j.status.name() != "pass")
+                            .map(|j| format!("joint {} {}", j.joint, j.detail))
+                            .collect();
+                        format!("{}: {} [{}]", s.name, s.detail, joints.join("; "))
+                    })
+                    .collect();
+                Err(format!("{} ({})", report.status_line(), failed.join("; ")))
+            });
+        };
+    }
+    macro_rules! home_stage {
+        () => {
+            seq.stage("home", || {
+                let found = home_stage::run(&cfg.iface, &cfg.layout, cfg.iq)?;
+                for h in found.iter().filter(|h| h.joint < AXES) {
+                    homed[h.joint] = Some(h.position_rad);
+                }
+                Ok(found
+                    .iter()
+                    .map(home_stage::Homed::line)
+                    .collect::<Vec<_>>()
+                    .join("; "))
+            });
+        };
+    }
+    if cfg.search_first {
+        home_stage!();
+        commission_stage!();
+    } else {
+        commission_stage!();
+        home_stage!();
+    }
     seq.stage("move", || {
         let (result, m) = motion(cfg, &homed);
         moved = m;
@@ -222,7 +244,7 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
     for (j, h) in homed.iter().enumerate() {
         let h = h.unwrap_or(f64::NAN);
         let off = (start.values[j] - h).abs();
-        if off.is_nan() || off > HOMED_TOL_RAD {
+        if !cfg.search_first && (off.is_nan() || off > HOMED_TOL_RAD) {
             return Err(format!(
                 "axis {j} is at {:.4} rad but was homed at {h:.4} rad, so the move does not start",
                 start.values[j]

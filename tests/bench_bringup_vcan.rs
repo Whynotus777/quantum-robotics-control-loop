@@ -27,7 +27,7 @@ const LIMIT: JointLimits = JointLimits {
     jerk_rad_s3: 20.0,
 };
 
-fn config(feedback: Vec<u32>) -> Config {
+fn config(feedback: Vec<u32>, search_first: bool) -> Config {
     let mut text =
         String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
     for i in 0..3 {
@@ -50,6 +50,7 @@ fn config(feedback: Vec<u32>) -> Config {
             ..Options::default()
         },
         iq: None,
+        search_first,
         target_rad: [0.8, -0.4, 0.5],
         limits: [LIMIT; 3],
     }
@@ -75,7 +76,7 @@ fn bring_up(
     feedback: Vec<u32>,
     silent_after_inputs: Option<u64>,
 ) -> serde_json::Value {
-    bring_up_with_rest(firmware, feedback, silent_after_inputs, None).0
+    bring_up_with_rest(firmware, feedback, silent_after_inputs, None, None).0
 }
 
 /// As 'bring_up', and when the drives are silenced also how the axes came to rest after the e-stop, from the plant.
@@ -84,8 +85,12 @@ fn bring_up_with_rest(
     feedback: Vec<u32>,
     silent_after_inputs: Option<u64>,
     lose_index_of: Option<usize>,
+    power_up_rad: Option<[f64; 3]>,
 ) -> (serde_json::Value, Option<Rest>) {
     let plant = shared_plant::<3>(0.02, 0.05);
+    if let (Some(at), Ok(mut p)) = (power_up_rad, plant.lock()) {
+        (0..3).for_each(|i| p.place(i, at[i]));
+    }
     let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
     let sim = Arc::new(SimOdrive::spawn(
         bus,
@@ -135,7 +140,7 @@ fn bring_up_with_rest(
             }
         })
     });
-    let seq = run(&config(feedback), &mut |_| true);
+    let seq = run(&config(feedback, power_up_rad.is_some()), &mut |_| true);
     done.store(true, Ordering::SeqCst);
     let rest = injector.and_then(|t| t.join().unwrap());
     if let Some(t) = lost {
@@ -241,7 +246,7 @@ fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
-    let (v, rest) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), Some(600), None);
+    let (v, rest) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), Some(600), None, None);
     assert_eq!(
         statuses(&v),
         ["pass", "pass", "pass", "fail", "skipped"],
@@ -282,7 +287,7 @@ fn homing_finds_every_index_and_the_move_starts_from_that_reference() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn an_axis_whose_index_is_missing_fails_homing_and_the_move_never_starts() {
-    let (v, _) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), None, Some(1));
+    let (v, _) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), None, Some(1), None);
     assert_eq!(
         statuses(&v),
         ["pass", "pass", "fail", "skipped", "skipped"],
@@ -293,4 +298,34 @@ fn an_axis_whose_index_is_missing_fails_homing_and_the_move_never_starts() {
         detail.contains("joint 1 did not home") && detail.contains("index"),
         "{v}"
     );
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn a_search_from_a_random_power_up_position_reports_the_true_distance_to_the_index() {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.subsec_nanos())
+        .wrapping_mul(2_654_435_761);
+    let start: [f64; 3] =
+        std::array::from_fn(|i| f64::from(seed.rotate_left(9 * i as u32) % 2000) / 1000.0 - 1.0);
+    eprintln!("power-up positions {start:?} rad, index at {INDEX_AT_RAD} rad");
+    let (v, _) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), None, None, Some(start));
+    assert_eq!(statuses(&v), ["pass"; 5], "{v}");
+    assert_eq!(v["stages"][1]["stage"], "home", "{v}");
+    let homing = v["stages"][1]["detail"].as_str().unwrap();
+    eprintln!("homing from power-up: {homing}");
+    for (j, from) in start.iter().enumerate() {
+        let found: f64 = homing
+            .split("; ")
+            .nth(j)
+            .and_then(|line| line.split("offset found ").nth(1))
+            .and_then(|rest| rest.split(" rad").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(f64::NAN);
+        assert!(
+            (found - (INDEX_AT_RAD - from)).abs() < 0.02,
+            "joint {j}: {found} from {from}: {v}"
+        );
+    }
 }

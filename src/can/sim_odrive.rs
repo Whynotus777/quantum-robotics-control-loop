@@ -498,7 +498,7 @@ pub const SIM_WATCHDOG_ENDPOINTS: (u16, u16) = (60001, 60002);
 pub const SIM_IQ_ENDPOINT: u16 = 60003;
 pub const SIM_NM_PER_AMP: f64 = 0.1;
 
-/// The 'flat_endpoints.json' of the simulated drive, in the format ODrive publishes for each build (its default version, the two watchdog parameters). SIM ONLY: the ids are [SIM_WATCHDOG_ENDPOINTS]; a real drive needs the file of its own build.
+/// The 'flat_endpoints.json' of the simulated drive, in the format ODrive publishes for each build (its default version, the two watchdog parameters and the Get_Iq rate). SIM ONLY: the ids are [SIM_WATCHDOG_ENDPOINTS]; a real drive needs the file of its own build.
 pub fn sim_flat_endpoints_json() -> String {
     let (enable, timeout) = SIM_WATCHDOG_ENDPOINTS;
     let (hw, fw, _) = SimOdriveConfig::default().version;
@@ -510,6 +510,7 @@ pub fn sim_flat_endpoints_json() -> String {
         "endpoints": {
             "axis0.config.enable_watchdog": {"id": enable, "type": "bool"},
             "axis0.config.watchdog_timeout": {"id": timeout, "type": "float"},
+            "axis0.config.can.iq_msg_rate_ms": {"id": SIM_IQ_ENDPOINT, "type": "uint32"},
         },
     })
     .to_string()

@@ -1,10 +1,12 @@
-//! The bench bring-up as one command: bench check, commissioning, a jerk-limited three-axis S-curve move at 1 kHz under the coordinated safe stop, and a rest check, stopping at the first stage that fails and printing one control.bench_bringup/1 JSON report. Usage: bench_bringup --can can0 --layout bench.layout --target 0.8,-0.4,0.5 [--feedback 0x29,0x49,0x69] [--vmax 1.5] [--amax 3] [--jmax 20] [--yes] [--timing enforce|report]; without --yes commissioning asks you to type yes before any axis moves.
+//! The bench bring-up as one command: bench check, commissioning, a jerk-limited three-axis S-curve move at 1 kHz under the coordinated safe stop, and a rest check, stopping at the first stage that fails and printing one control.bench_bringup/1 JSON report. Usage: bench_bringup --can can0 --layout bench.layout --target 0.8,-0.4,0.5 [--feedback 0x29,0x49,0x69] [--vmax 1.5] [--amax 3] [--jmax 20] [--yes] [--timing enforce|report] [--endpoints flat_endpoints.json|bundled] [--nm-per-amp KT] [--search-first]; without --yes commissioning asks you to type yes before any axis moves.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::io::BufRead;
 
 use quantum_control_core::bringup::{run, Config, AXES};
+use quantum_control_core::can::home_stage::iq_for;
 use quantum_control_core::can::layout::Layout;
+use quantum_control_core::can::odrive_endpoints::BUNDLED_SPEC;
 use quantum_control_core::commission::Options;
 use quantum_control_core::trajectory::JointLimits;
 
@@ -19,7 +21,7 @@ fn main() {
     let (Some(iface), Some(layout), Some(target)) =
         (flag("--can"), flag("--layout"), flag("--target"))
     else {
-        eprintln!("usage: bench_bringup --can IFACE --layout FILE --target R1,R2,R3 [--feedback 0x29,...] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report]");
+        eprintln!("usage: bench_bringup --can IFACE --layout FILE --target R1,R2,R3 [--feedback 0x29,...] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first]");
         std::process::exit(2);
     };
     let number =
@@ -43,6 +45,30 @@ fn main() {
         accel_rad_s2: number("--amax", 3.0),
         jerk_rad_s3: number("--jmax", 20.0),
     };
+    // The firmware's endpoint file ('bundled' picks the vendored one) gives commissioning the watchdog ids and the homing the Get_Iq id.
+    let endpoints = match flag("--endpoints").map(|p| match p.as_str() {
+        BUNDLED_SPEC => Ok(p),
+        _ => std::fs::read_to_string(&p).map_err(|e| format!("--endpoints {p}: {e}")),
+    }) {
+        None => None,
+        Some(Ok(text)) => Some(text),
+        Some(Err(e)) => {
+            eprintln!("bench_bringup: {e}");
+            std::process::exit(2);
+        }
+    };
+    let iq = match iq_for(
+        &iface,
+        &layout,
+        endpoints.as_deref(),
+        flag("--nm-per-amp").and_then(|v| v.parse().ok()),
+    ) {
+        Ok(iq) => iq,
+        Err(e) => {
+            eprintln!("bench_bringup: {e}");
+            std::process::exit(2);
+        }
+    };
     let cfg = Config {
         iface,
         layout,
@@ -54,9 +80,11 @@ fn main() {
         enforce_timing: flag("--timing").as_deref() != Some("report"),
         commission: Options {
             yes,
+            endpoints,
             ..Options::default()
         },
-        iq: None,
+        iq,
+        search_first: args.iter().any(|a| a == "--search-first"),
         target_rad,
         limits: [limit; AXES],
     };

@@ -7,6 +7,7 @@ use super::home_bus::{home, Homed as Outcome};
 use super::layout::{Joint, Layout, Vendor};
 use super::odrive::AxisState;
 use super::odrive::ODrive;
+use super::odrive_endpoints::{iq_rate_from_flat, read_version, resolve_flat};
 use super::odrive_index::home_by_index;
 use super::socket::{RxFilter, SocketBus};
 use super::{CanMotor, CanSensor, ControlMode, FrameBus, JointCodec};
@@ -20,6 +21,34 @@ pub struct Iq {
     pub endpoint: u16,
     pub rate_ms: u32,
     pub nm_per_amp: f64,
+}
+
+/// The Get_Iq setup for a layout that homes an ODrive by hard stop, read from the firmware's endpoint file ('spec': its text or 'bundled') against the version the drive reports; none when no joint needs it. Fails closed, before any axis moves, when the file, the torque constant or the parameter is missing.
+pub fn iq_for(
+    iface: &str,
+    layout: &Layout,
+    spec: Option<&str>,
+    nm_per_amp: Option<f64>,
+) -> Result<Option<Iq>, String> {
+    let Some(j) = layout
+        .joints
+        .iter()
+        .find(|j| j.vendor == Vendor::Odrive && j.setup.home == Some(Method::HardStop))
+    else {
+        return Ok(None);
+    };
+    let spec = spec.ok_or("home=stop reads the drive's current: give --endpoints (a flat_endpoints.json or 'bundled') so its Get_Iq stream can be switched on")?;
+    let nm_per_amp = nm_per_amp.filter(|k| *k > 0.0 && k.is_finite()).ok_or("home=stop reads the drive's current as torque: give --nm-per-amp, the joint's torque per amp (8.27 / KV for an ODrive)")?;
+    let mut bus =
+        SocketBus::open(iface, &[RxFilter { id: 0, mask: 0 }]).map_err(|e| e.to_string())?;
+    let version =
+        read_version(&mut bus, j.id, Duration::from_secs(1)).map_err(|e| e.to_string())?;
+    let endpoint = iq_rate_from_flat(resolve_flat(spec, version)?, version)?;
+    Ok(Some(Iq {
+        endpoint,
+        rate_ms: 10,
+        nm_per_amp,
+    }))
 }
 
 /// One joint's homing result.

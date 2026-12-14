@@ -4,8 +4,11 @@ use std::time::Instant;
 
 use crate::report::json_str;
 
-/// The stages, in the only order they run.
+/// The stages, in the order they run.
 pub const STAGES: [&str; 5] = ["bench_check", "commission", "home", "move", "safe_stop"];
+
+/// The order of a run that searches from the power-up position: homing before commissioning's drills have moved anything.
+pub const STAGES_HOME_FIRST: [&str; 5] = ["bench_check", "home", "commission", "move", "safe_stop"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -32,15 +35,33 @@ pub struct StageReport {
 }
 
 /// A run in progress: stages are offered in order, and after one fails the rest are recorded as skipped without running.
-#[derive(Default)]
 pub struct Sequence {
+    order: &'static [&'static str; 5],
     stages: Vec<StageReport>,
     stop_reason: Option<String>,
 }
 
+impl Default for Sequence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sequence {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            order: &STAGES,
+            stages: Vec::new(),
+            stop_reason: None,
+        }
+    }
+
+    /// A run that homes before commissioning ([STAGES_HOME_FIRST]).
+    pub fn home_first() -> Self {
+        Self {
+            order: &STAGES_HOME_FIRST,
+            ..Self::new()
+        }
     }
 
     /// Runs 'f' as the next stage unless an earlier one failed, and records its outcome and time; returns whether it passed. The stage must be the next of [STAGES].
@@ -50,7 +71,7 @@ impl Sequence {
         f: impl FnOnce() -> Result<String, String>,
     ) -> bool {
         assert_eq!(
-            STAGES.get(self.stages.len()),
+            self.order.get(self.stages.len()),
             Some(&name),
             "stages run in order"
         );
@@ -85,12 +106,14 @@ impl Sequence {
 
     /// Every stage ran and passed.
     pub fn passed(&self) -> bool {
-        self.stages.len() == STAGES.len() && self.stages.iter().all(|s| s.status == Status::Pass)
+        self.stages.len() == self.order.len()
+            && self.stages.iter().all(|s| s.status == Status::Pass)
     }
 
     /// The report: a verdict, the stop reason and every stage of [STAGES] (those never offered count as skipped).
     pub fn to_json(&self) -> String {
-        let stages: Vec<String> = STAGES
+        let stages: Vec<String> = self
+            .order
             .iter()
             .enumerate()
             .map(|(i, name)| match self.stages.get(i) {
