@@ -76,6 +76,11 @@ fn a_position_input_is_followed_to_the_target_and_reported() {
         (p - 1.0).abs() < 0.02 && v.abs() < 0.1,
         "at {p} rad, {v} rad/s"
     );
+    let taken = sim.targets_followed();
+    assert!(
+        taken > 500,
+        "{taken} inputs taken up in 1.5 s of one a millisecond"
+    );
 }
 
 #[test]
