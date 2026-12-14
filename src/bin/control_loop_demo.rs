@@ -226,10 +226,10 @@ fn run_cia402(
 static EVENT_LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static SAFE_STOP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 static EVENT_HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-/// The event-log state the operator's typed reset talks to, set once the event log or safe stop is running.
+/// The event-log state the operator's typed reset talks to, set once the event log or safe stop is running; weak, so this static never keeps the log's sink open and the logger thread can finish at exit.
 #[cfg(feature = "socketcan")]
 static OPERATOR_SHARED: std::sync::OnceLock<
-    std::sync::Arc<quantum_control_core::events_tap::Shared<JOINTS>>,
+    std::sync::Weak<quantum_control_core::events_tap::Shared<JOINTS>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(feature = "socketcan")]
@@ -329,7 +329,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 bus,
                 std::io::stdin().lock(),
                 || {
-                    if let Some(shared) = OPERATOR_SHARED.get() {
+                    if let Some(shared) = OPERATOR_SHARED.get().and_then(std::sync::Weak::upgrade) {
                         shared.request_reset();
                     }
                 },
@@ -363,7 +363,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 ..Watch::default()
             },
         );
-        let _ = OPERATOR_SHARED.set(shared.clone());
+        let _ = OPERATOR_SHARED.set(std::sync::Arc::downgrade(&shared));
         let within = cfg.period() * Watch::default().stale_cycles;
         let mut sensor = ObservedSensor::new(
             sensor.observe(),
