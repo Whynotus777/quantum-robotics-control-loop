@@ -1,0 +1,93 @@
+//! The bench bring-up sequence's fail-closed contract: with a failure injected at each stage in turn, every earlier stage passes, that one fails with its detail, every later stage is skipped and its work never runs, and the one JSON report carries the verdict, per-stage status and time, and the stop reason.
+
+use std::cell::Cell;
+
+use quantum_control_core::bench::{Sequence, Status, STAGES};
+
+/// Runs the four stages with 'fail_at' failing (none: all pass); returns the sequence and how many stage bodies ran.
+fn run(fail_at: Option<usize>) -> (Sequence, usize) {
+    let ran = Cell::new(0);
+    let mut seq = Sequence::new();
+    for (i, name) in STAGES.iter().enumerate() {
+        seq.stage(name, || {
+            ran.set(ran.get() + 1);
+            if fail_at == Some(i) {
+                Err(format!("injected failure in {name}"))
+            } else {
+                Ok(format!("{name} ok"))
+            }
+        });
+    }
+    seq.set_stop_reason(if fail_at.is_some() {
+        "stopped: injected"
+    } else {
+        "completed"
+    });
+    (seq, ran.get())
+}
+
+#[test]
+fn a_failure_at_any_stage_skips_every_later_stage_without_running_it() {
+    for (fail, failing) in STAGES.iter().enumerate() {
+        let (seq, ran) = run(Some(fail));
+        assert_eq!(
+            ran,
+            fail + 1,
+            "stage bodies run up to and including the failure only"
+        );
+        assert!(!seq.passed());
+        for (i, s) in seq.stages().iter().enumerate() {
+            let want = match i.cmp(&fail) {
+                std::cmp::Ordering::Less => Status::Pass,
+                std::cmp::Ordering::Equal => Status::Fail,
+                std::cmp::Ordering::Greater => Status::Skipped,
+            };
+            assert_eq!(
+                (s.name, s.status),
+                (STAGES[i], want),
+                "failing at {}",
+                failing
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&seq.to_json()).unwrap();
+        assert_eq!(v["verdict"], "fail");
+        assert_eq!(v["stop_reason"], "stopped: injected");
+        assert_eq!(
+            v["stages"][fail]["detail"],
+            format!("injected failure in {}", failing)
+        );
+        assert!(v["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["ms"].is_f64()));
+    }
+}
+
+#[test]
+fn a_clean_run_passes_every_stage_and_reports_the_stop_reason() {
+    let (seq, ran) = run(None);
+    assert_eq!((ran, seq.passed()), (4, true));
+    let v: serde_json::Value = serde_json::from_str(&seq.to_json()).unwrap();
+    assert_eq!(
+        (v["verdict"].as_str(), v["stop_reason"].as_str()),
+        (Some("pass"), Some("completed"))
+    );
+    assert_eq!(v["schema"], "control.bench_bringup/1");
+}
+
+#[test]
+fn stages_not_offered_are_reported_skipped_and_the_run_is_not_a_pass() {
+    let mut seq = Sequence::new();
+    assert!(seq.stage("bench_check", || Ok("fine".into())));
+    let v: serde_json::Value = serde_json::from_str(&seq.to_json()).unwrap();
+    assert_eq!(v["verdict"], "fail");
+    assert_eq!(v["stages"][3]["status"], "skipped");
+    assert!(v["stop_reason"].is_null());
+}
+
+#[test]
+#[should_panic(expected = "stages run in order")]
+fn a_stage_out_of_order_is_refused() {
+    Sequence::new().stage("move", || Ok(String::new()));
+}
