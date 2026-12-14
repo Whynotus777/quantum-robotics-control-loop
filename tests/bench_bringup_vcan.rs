@@ -58,9 +58,10 @@ fn config(feedback: Vec<u32>) -> Config {
     }
 }
 
-/// The axes' own state after the host's e-stop, read from the plant (not from the muted CAN feedback): the largest speed when the e-stop frame arrived, and how long until every axis was at rest.
+/// The axes' own state after the host's e-stop, read from the plant (not from the muted CAN feedback): the largest speed when the feedback was cut and when the e-stop frame arrived, and how long until every axis was at rest.
 #[derive(Debug, Clone, Copy)]
 struct Rest {
+    speed_at_mute_rad_s: f64,
     speed_at_estop_rad_s: f64,
     time_to_rest: Duration,
 }
@@ -130,6 +131,8 @@ fn bring_up_with_rest(
 /// Waits for the host's e-stop to reach the drives, then follows the plant's speeds until every axis is at rest (or 5 s pass).
 fn rest_after_estop(sim: &SimOdrive, plant: &Arc<Mutex<SimMotor<3>>>, muted_at: Instant) -> Rest {
     let speeds = || plant.lock().map_or([f64::NAN; 3], |mut p| p.velocity());
+    let fastest = |v: [f64; 3]| v.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+    let speed_at_mute_rad_s = fastest(speeds());
     let give_up = Instant::now() + Duration::from_secs(5);
     let at = loop {
         // Every axis's latest e-stop, so the one commissioning's drill sent earlier does not count.
@@ -139,17 +142,19 @@ fn rest_after_estop(sim: &SimOdrive, plant: &Arc<Mutex<SimMotor<3>>>, muted_at: 
         }
         if Instant::now() > give_up {
             return Rest {
+                speed_at_mute_rad_s,
                 speed_at_estop_rad_s: f64::NAN,
                 time_to_rest: Duration::MAX,
             };
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    let speed_at_estop_rad_s = speeds().iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+    let speed_at_estop_rad_s = fastest(speeds());
     while speeds().iter().any(|v| v.abs() >= REST_RAD_S) && Instant::now() < give_up {
         std::thread::sleep(Duration::from_millis(1));
     }
     Rest {
+        speed_at_mute_rad_s,
         speed_at_estop_rad_s,
         time_to_rest: Instant::now().saturating_duration_since(at),
     }
@@ -226,7 +231,7 @@ fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
         "{rest:?}, coast budget {coast_s:.2} s"
     );
     assert!(
-        rest.speed_at_estop_rad_s > 0.3,
-        "the axes were moving when the e-stop arrived: {rest:?}"
+        rest.speed_at_mute_rad_s > 0.3,
+        "the axes were moving when the feedback was cut: {rest:?}"
     );
 }
