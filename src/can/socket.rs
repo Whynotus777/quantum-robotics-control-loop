@@ -134,6 +134,19 @@ impl SocketBus<Interface> {
             )
         })?;
         stamp_arrivals(&fd)?;
+        // Controller error frames (bus-off, restarted, error-passive) reach this socket, so a bus-off is seen as itself and not as silence.
+        let errors: libc::can_err_mask_t =
+            libc::CAN_ERR_BUSOFF | libc::CAN_ERR_RESTARTED | libc::CAN_ERR_CRTL;
+        // SAFETY: the pointer and size describe the error mask.
+        check(unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_CAN_RAW,
+                libc::CAN_RAW_ERR_FILTER,
+                (&raw const errors).cast(),
+                size_of::<libc::can_err_mask_t>() as u32,
+            )
+        })?;
         Ok(Self::new(fd))
     }
 }
@@ -217,6 +230,16 @@ impl<R> SocketBus<R> {
         // SAFETY: `msg` points at buffers that outlive the call and are as large as it says.
         let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, 0) };
         match usize::try_from(n) {
+            // An error frame is never feedback: bus-off fails the read so the loop e-stops with the cause named; any other error is skipped.
+            Ok(n) if n == size && raw.can_id & libc::CAN_ERR_FLAG != 0 => {
+                if raw.can_id & libc::CAN_ERR_BUSOFF != 0 {
+                    Err(IoError {
+                        kind: "CAN bus off",
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
             Ok(n) if n == size => Ok(Some((
                 Frame {
                     id: raw.can_id & EFF_MASK,
@@ -286,6 +309,12 @@ impl<R> FrameBus for SocketBus<R> {
             _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Err(IoError {
                 kind: "CAN tx queue full",
             }),
+            // A controller in bus-off (restart-ms 0, as the bring-up sets it) refuses writes with ENETDOWN.
+            _ if io::Error::last_os_error().raw_os_error() == Some(libc::ENETDOWN) => {
+                Err(IoError {
+                    kind: "CAN bus off",
+                })
+            }
             _ => Err(IoError {
                 kind: "CAN write failed",
             }),
@@ -348,5 +377,43 @@ impl<R> FrameBus for SocketBus<R> {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends one raw frame, with whatever id bits the test needs, to the other end of a socketpair.
+    fn send_raw(to: &SocketBus<Pair>, can_id: u32) {
+        let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
+        raw.can_id = can_id;
+        raw.can_dlc = 8;
+        let n = unsafe {
+            libc::write(
+                to.fd.as_raw_fd(),
+                (&raw const raw).cast(),
+                size_of::<libc::can_frame>(),
+            )
+        };
+        assert_eq!(n as usize, size_of::<libc::can_frame>());
+    }
+
+    /// A bus-off error frame fails the read as "CAN bus off", other error frames are skipped rather than decoded as feedback, and the data frame behind them still arrives.
+    #[test]
+    fn error_frames_are_never_feedback_and_a_bus_off_is_named() {
+        let (mut a, b) = SocketBus::pair().unwrap();
+        send_raw(&b, libc::CAN_ERR_FLAG | libc::CAN_ERR_CRTL | 0x123);
+        assert_eq!(a.recv(Duration::from_millis(50)).unwrap(), None);
+        send_raw(&b, libc::CAN_ERR_FLAG | libc::CAN_ERR_BUSOFF);
+        assert_eq!(
+            a.recv(Duration::from_millis(50)).unwrap_err().kind,
+            "CAN bus off"
+        );
+        send_raw(&b, 0x123);
+        assert_eq!(
+            a.recv(Duration::from_millis(50)).unwrap().unwrap().id,
+            0x123
+        );
     }
 }
