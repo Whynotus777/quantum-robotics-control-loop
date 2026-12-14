@@ -11,7 +11,7 @@ use quantum_control_core::safety::{
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimMotor, SimSensor};
 use quantum_control_core::stats::LoopStats;
 use quantum_control_core::traits::{MotorOutput, SensorInput};
-use quantum_control_core::{run_loop_with, LoopConfig, StopFlag};
+use quantum_control_core::{run_loop, run_loop_with, LoopConfig, StopFlag};
 
 /// Safety config that never e-stops on late cycles, so these tests check the behaviour they
 /// target even when a busy machine delays wake-ups (deadline-miss e-stops have their own tests).
@@ -199,4 +199,38 @@ fn loop_estops_on_sensor_error() {
     );
     assert_eq!(report.estop_reason, Some(EstopReason::SensorError));
     assert!(plant.lock().unwrap().estopped);
+}
+
+#[test]
+fn an_operator_stop_e_stops_the_drives_instead_of_leaving_the_last_command() {
+    let plant = shared_plant::<1>(0.02, 0.05);
+    let stop = StopFlag::new();
+    let stopper = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        stopper.stop();
+    });
+    let cfg = LoopConfig {
+        hz: 500.0,
+        duration: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let (report, cmd, _) = run_loop(
+        &cfg,
+        &mut SimSensor::new(plant.clone()),
+        &mut SharedMotor(plant.clone()),
+        &mut PdController::<1>::uniform(1.0, 0.1),
+        &mut quantum_control_core::Watchdog::new(Default::default()),
+        &mut |_| [1.0],
+        &stop,
+    );
+    assert!(
+        plant.lock().unwrap().estopped,
+        "the drives were not e-stopped: {cmd:?} {}",
+        report.summary
+    );
+    assert!(
+        report.summary.cycles < 2000,
+        "the loop ran its full duration"
+    );
 }

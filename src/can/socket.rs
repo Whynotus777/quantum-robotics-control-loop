@@ -569,16 +569,20 @@ mod operator_line_tests {
     }
 }
 
-/// Reads the operator's lines from input until it ends: a line "reset" asks for the operator reset through on_reset and re-enables the bus after a bus-off once the controller reported its restart, reporting each outcome; nothing else re-enables the bus. The demo runs this on its stdin thread.
+/// Reads the operator's lines from input until it ends: a line "reset" asks for the operator reset through on_reset, a line "stop" asks the loop to stop and e-stop the drives through on_stop, and re-enables the bus after a bus-off once the controller reported its restart, reporting each outcome; nothing else re-enables the bus. The demo runs this on its stdin thread.
 pub fn serve_operator<Role, R: std::io::BufRead>(
     bus: &SocketBus<Role>,
     input: R,
     mut on_reset: impl FnMut(),
+    mut on_stop: impl FnMut(),
     mut report: impl FnMut(&str),
 ) {
     for line in input.lines().map_while(Result::ok) {
         if line.trim() == "reset" {
             on_reset();
+        }
+        if line.trim() == "stop" {
+            on_stop();
         }
         match bus.operator_line(&line) {
             Some(true) => report("bus re-enable after bus-off: granted"),
@@ -622,6 +626,7 @@ mod operator_thread_tests {
                 || {
                     counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 },
+                || {},
                 |line| reports.send(line.to_string()).unwrap(),
             )
         });
@@ -656,5 +661,16 @@ mod operator_thread_tests {
         drop(typed);
         thread.join().unwrap();
         assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// A typed "stop" calls the stop handler once; other lines do not.
+    #[test]
+    fn a_typed_stop_calls_the_stop_handler() {
+        let (sensor, _peer) = SocketBus::pair().unwrap();
+        let bus: SocketBus<Pair> = SocketBus::new(sensor.fd.try_clone().unwrap());
+        let mut stops = 0;
+        let input = std::io::Cursor::new(b"status\nstop\nreset\n  stop  \n".to_vec());
+        serve_operator(&bus, input, || {}, || stops += 1, |_| {});
+        assert_eq!(stops, 2);
     }
 }

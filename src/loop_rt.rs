@@ -310,6 +310,11 @@ where
         }
     }
 
+    // An operator stop ends the loop early: e-stop the drives, so they do not hold the last command until their own watchdog expires.
+    if stop.is_stopped() && !estop_sent && stats.cycles > 0 {
+        let _ = motor.emergency_stop();
+        estop_sent = true;
+    }
     // An e-stop latched by the last cycle's accounting (deadline misses) has not reached the motor yet.
     if watchdog.state() == SafetyState::Estopped && !estop_sent {
         let _ = motor.emergency_stop();

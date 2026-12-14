@@ -320,6 +320,8 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     if let Ok(s) = sensor.read() {
         watchdog.seed(controller.start(&s));
     }
+    let stop = StopFlag::new();
+    let operator_stop = stop.clone();
     // On every CAN run, typing "reset" asks for the operator reset (when the event log or safe stop is on, the motor grants it only when every joint is healthy and reporting). The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
     std::thread::spawn(move || {
         if let Some(bus) = &operator_bus {
@@ -331,6 +333,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                         shared.request_reset();
                     }
                 },
+                || operator_stop.stop(),
                 |line| eprintln!("{line}"),
             );
         }
@@ -389,7 +392,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
             controller,
             watchdog,
             setpoints,
-            &StopFlag::new(),
+            &stop,
         );
         drop(sensor);
         drop(motor);
@@ -407,7 +410,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
         controller,
         watchdog,
         setpoints,
-        &StopFlag::new(),
+        &stop,
     )
 }
 
