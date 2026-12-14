@@ -533,32 +533,38 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
         // An isolated joint released by an operator reset may be e-stopped again if it faults again.
         self.stopped &= faulted;
         let faulted = self.faults.mask();
+        // A send that fails on one bus does not starve the others: every frame is tried and the first error is returned.
+        let mut first_error = None;
         for (joint, &value) in command.iter().enumerate() {
             let bit = 1 << joint;
             if faulted & bit != 0 {
                 if self.stopped & bit == 0 {
-                    self.send(joint, &self.codec.encode_estop(joint))?;
-                    self.stopped |= bit;
+                    match self.send(joint, &self.codec.encode_estop(joint)) {
+                        Ok(()) => self.stopped |= bit,
+                        Err(e) => first_error = first_error.or(Some(e)),
+                    }
                 }
                 continue;
             }
             if self.schedule.due(self.cycle, joint) {
                 let command = JointCommand::setpoint(self.modes[joint], value);
-                self.send(joint, &self.codec.encode_command(joint, &command))?;
+                let frame = self.codec.encode_command(joint, &command);
+                first_error = first_error.or(self.send(joint, &frame).err());
             }
         }
         for bus in 0..self.buses.len() {
             let first = (0..N).find(|&j| usize::from(self.bus_of[j]) == bus);
             let Some(j) = first else { continue };
-            if let Some(sync) = self.codec.sync_frame(j) {
-                self.send(j, &sync)?;
-            }
-            if let Some(beat) = self.codec.heartbeat_frame(j, self.cycle) {
-                self.send(j, &beat)?;
+            let keepalive = [
+                self.codec.sync_frame(j),
+                self.codec.heartbeat_frame(j, self.cycle),
+            ];
+            for f in keepalive.iter().flatten() {
+                first_error = first_error.or(self.send(j, f).err());
             }
         }
         self.cycle += 1;
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Sends one e-stop frame per joint until all are sent; later calls are no-ops. A partial failure

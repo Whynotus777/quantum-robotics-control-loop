@@ -44,3 +44,32 @@ fn mixed_refuses_cia402_filters_that_overlap_odrive_and_accepts_disjoint_pairs()
     )
     .is_ok());
 }
+
+#[test]
+fn the_mixed_codec_sends_the_cia402_joint_its_own_rpdo_with_the_enable_controlword() {
+    use quantum_control_core::can::{ControlMode, Frame, JointCodec, JointCommand};
+    let codec = Mixed::new(
+        ODrive::new([1, 2]).unwrap(),
+        2,
+        Cia402::<1>::new([3], [Units::new(5.0)], Guard { consumer_ms: 100 }, 1000.0).unwrap(),
+    )
+    .unwrap();
+    // TPDO1 of node 3: statusword 0x0237 (Operation enabled, remote), position 0, torque 0.
+    let tpdo = Frame {
+        id: 0x183,
+        len: 8,
+        data: [0x37, 0x02, 0, 0, 0, 0, 0, 0],
+        extended: false,
+    };
+    assert!(codec.decode(&tpdo).is_some());
+    let f = codec.encode_command(2, &JointCommand::setpoint(ControlMode::Position, 0.5));
+    assert_eq!(f.id, 0x203, "RPDO1 of node 3");
+    assert_eq!(u16::from_le_bytes([f.data[0], f.data[1]]), 0x000F, "{f:?}");
+    assert_eq!(
+        i32::from_le_bytes([f.data[2], f.data[3], f.data[4], f.data[5]]),
+        5_000
+    );
+    // The ODrive joints keep their own frames: node 1 and 2 ids, never an RPDO.
+    let o = codec.encode_command(0, &JointCommand::setpoint(ControlMode::Position, 0.5));
+    assert_eq!(o.id >> 5, 1, "{o:?}");
+}
