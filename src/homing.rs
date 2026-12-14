@@ -8,6 +8,8 @@ use crate::can::{ControlMode, JointCommand};
 const STALL_SPEED: f64 = 0.02;
 /// How long a joint must stay stalled against a hard stop before its position counts as the stop.
 const STALL_DWELL: Duration = Duration::from_millis(250);
+/// A joint stalled against a stop must show at least this share of the torque cap.
+const STALL_TORQUE_SHARE: f64 = 0.8;
 /// A measured torque above this multiple of the torque cap aborts the homing.
 const OVERCURRENT_FACTOR: f64 = 1.5;
 
@@ -31,6 +33,10 @@ pub struct Spec {
     /// The most torque a hard-stop approach commands (N m).
     pub torque_nm: f64,
     pub timeout: Duration,
+    /// A hard-stop approach backs off this far from the stop (rad) and takes that position as home; 0 takes the stop itself.
+    pub backoff_rad: f64,
+    /// A hard-stop approach that has turned this far (rad) without finding a stop aborts.
+    pub travel_rad: f64,
 }
 
 /// What the drive reports each cycle of a homing.
@@ -47,6 +53,8 @@ pub struct Reading {
 pub enum Abort {
     Timeout,
     Overcurrent,
+    /// The joint turned its whole travel limit without meeting a stop.
+    Travel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +71,9 @@ pub struct Homer {
     spec: Spec,
     moved: bool,
     stalled_since: Option<Duration>,
+    start: Option<f64>,
+    /// Where the joint stalled, once it has: it is then backing off.
+    stop_at: Option<f64>,
 }
 
 impl Homer {
@@ -71,6 +82,8 @@ impl Homer {
             spec,
             moved: false,
             stalled_since: None,
+            start: None,
+            stop_at: None,
         }
     }
 
@@ -93,17 +106,34 @@ impl Homer {
                 }
             }
             Method::HardStop => {
+                let start = *self.start.get_or_insert(r.position_rad);
                 let speed = r.velocity_rad_s.abs();
-                if speed > 2.0 * STALL_SPEED {
-                    self.moved = true;
-                    self.stalled_since = None;
-                } else if self.moved && speed < STALL_SPEED {
-                    let since = *self.stalled_since.get_or_insert(elapsed);
-                    if elapsed - since >= STALL_DWELL {
+                // A drive that reports its current must show it at the limit; one that does not (NaN) is judged on speed alone.
+                let at_limit =
+                    r.torque_nm.is_nan() || r.torque_nm.abs() >= STALL_TORQUE_SHARE * s.torque_nm;
+                if let Some(stop) = self.stop_at {
+                    if (r.position_rad - stop).abs() >= s.backoff_rad {
                         return Step::Done {
                             zero_rad: r.position_rad,
                         };
                     }
+                } else if (r.position_rad - start).abs() > s.travel_rad {
+                    return Step::Abort(Abort::Travel);
+                } else if speed > 2.0 * STALL_SPEED {
+                    self.moved = true;
+                    self.stalled_since = None;
+                } else if self.moved && speed < STALL_SPEED && at_limit {
+                    let since = *self.stalled_since.get_or_insert(elapsed);
+                    if elapsed - since >= STALL_DWELL {
+                        if s.backoff_rad <= 0.0 {
+                            return Step::Done {
+                                zero_rad: r.position_rad,
+                            };
+                        }
+                        self.stop_at = Some(r.position_rad);
+                    }
+                } else {
+                    self.stalled_since = None;
                 }
             }
             Method::Index => {}
@@ -113,6 +143,9 @@ impl Homer {
         }
         Step::Command(match s.method {
             Method::HardStop if r.velocity_rad_s.abs() > s.speed_rad_s => JointCommand::torque(0.0),
+            Method::HardStop if self.stop_at.is_some() => {
+                JointCommand::torque(-s.direction * s.torque_nm)
+            }
             Method::HardStop => JointCommand::torque(s.direction * s.torque_nm),
             _ => JointCommand::setpoint(ControlMode::Velocity, s.direction * s.speed_rad_s),
         })
@@ -201,6 +234,8 @@ mod tests {
             speed_rad_s: 0.5,
             torque_nm: 0.5,
             timeout: Duration::from_secs(10),
+            backoff_rad: 0.0,
+            travel_rad: f64::INFINITY,
         }
     }
 

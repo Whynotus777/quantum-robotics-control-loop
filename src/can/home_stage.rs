@@ -3,11 +3,14 @@
 use std::time::{Duration, Instant};
 
 use super::cia402;
+use super::home_bus::{home, Homed as Outcome};
 use super::layout::{Joint, Layout, Vendor};
+use super::odrive::AxisState;
 use super::odrive::ODrive;
 use super::odrive_index::home_by_index;
 use super::socket::{RxFilter, SocketBus};
-use super::{CanSensor, FrameBus, JointCodec};
+use super::{CanMotor, CanSensor, ControlMode, FrameBus, JointCodec};
+use crate::clock::SystemClock;
 use crate::homing::Method;
 use crate::traits::SensorInput;
 
@@ -90,13 +93,53 @@ fn home_one(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
             let p = position(iface, ODrive::<1>::new([j.id]).map_err(str::to_string)?)?;
             Ok(("odrive current position".into(), p, p))
         }
-        (_, Some(Method::HardStop), _) => {
-            Err("hard-stop homing is not wired into bring-up yet".into())
-        }
+        (Vendor::Odrive, Some(Method::HardStop), _) => hard_stop(iface, j),
         _ => Err(
             "no homing configured (home=index for an ODrive, home_method= for a CiA 402 drive)"
                 .into(),
         ),
+    }
+}
+
+/// Presses an armed ODrive slowly against its stop at the layout's torque cap and speed cap, backs off the configured distance and takes that as home. The axis is idled afterwards, and on any failure.
+fn hard_stop(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
+    let codec = ODrive::<1>::new([j.id]).map_err(str::to_string)?;
+    let spec = j.setup.homing().ok_or("no homing configured")?;
+    let mut setup =
+        SocketBus::open(iface, &[RxFilter { id: 0, mask: 0 }]).map_err(|e| e.to_string())?;
+    let frames =
+        std::iter::once(codec.clear_errors(0)).chain(codec.arm_frames(0, ControlMode::Torque));
+    for f in frames {
+        setup.send(&f).map_err(|e| e.kind.to_string())?;
+    }
+    let filters: Vec<RxFilter> = codec
+        .feedback_filters()
+        .into_iter()
+        .map(|(id, mask)| RxFilter { id, mask })
+        .collect();
+    let (rx, tx) = SocketBus::open_pair(iface, &filters).map_err(|e| e.to_string())?;
+    let mut sensor = CanSensor::<_, _, 1>::new(rx, codec, Duration::from_millis(50));
+    sensor
+        .wait_for_feedback(Duration::from_secs(2))
+        .map_err(|e| e.kind.to_string())?;
+    let before = sensor.read().map_err(|e| e.kind.to_string())?.values[0];
+    let mut motor = CanMotor::<_, _, 1>::new(tx, codec).with_modes([ControlMode::Torque]);
+    let outcome = home(
+        &SystemClock::default(),
+        &mut sensor,
+        &mut motor,
+        spec,
+        250.0,
+    );
+    let _ = setup.send(&codec.set_axis_state(0, AxisState::Idle));
+    match outcome {
+        Outcome::Done { zero_rad } => Ok((
+            format!("odrive hard stop, backed off {:.3} rad", spec.backoff_rad),
+            before,
+            zero_rad,
+        )),
+        Outcome::Aborted(a) => Err(format!("no hard stop found: {a:?}")),
+        Outcome::Io(e) => Err(format!("bus failed while homing: {e}")),
     }
 }
 

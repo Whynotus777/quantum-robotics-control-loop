@@ -21,7 +21,7 @@ cargo build -q --release --features socketcan --example can_sim_drive --bin cont
 cases="${TMPDIR:-/tmp}/commission_vcan_cases.txt"; rm -f "$cases"
 # The ignored vcan tests are one-shot functional checks; the CI stress loop sets VCAN_TESTS=0 and a separate job runs them once (VCAN_DEMOS=0 skips the demo runs below).
 if [ "${VCAN_TESTS:-1}" = 1 ]; then
-cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan --test index_homing_vcan --test bench_bringup_vcan --test home_cia402_vcan --test rt_claim -- --ignored --test-threads=1 --nocapture || { [ -f "$cases" ] && grep -A6 'FAIL' "$cases"; exit 1; }
+cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan --test index_homing_vcan --test bench_bringup_vcan --test home_cia402_vcan --test home_stop_vcan --test rt_claim -- --ignored --test-threads=1 --nocapture || { [ -f "$cases" ] && grep -A6 'FAIL' "$cases"; exit 1; }
 
 fi
 

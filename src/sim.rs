@@ -29,6 +29,8 @@ pub struct SimMotor<const N: usize> {
     pub stops: [(f64, f64); N],
     /// Mid-travel jam per joint: (position where it seizes, rad; creep speed it keeps, rad/s). None for a free joint.
     pub jam_at: [Option<(f64, f64)>; N],
+    /// A hard stop above which a joint cannot turn: it stops dead against it and can only leave backwards.
+    wall: [Option<f64>; N],
     jammed: [bool; N],
 }
 
@@ -50,6 +52,7 @@ impl<const N: usize> SimMotor<N> {
             disturbance: [0.0; N],
             stops: [(f64::NEG_INFINITY, f64::INFINITY); N],
             jam_at: [None; N],
+            wall: [None; N],
             jammed: [false; N],
         }
     }
@@ -93,6 +96,10 @@ impl<const N: usize> SimMotor<N> {
                 let a = (u + self.disturbance[i] - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
+                if let Some(w) = self.wall[i].filter(|w| self.position[i] >= *w) {
+                    self.position[i] = w;
+                    self.velocity[i] = self.velocity[i].min(0.0);
+                }
                 if let Some((at, creep)) = self.jam_at[i] {
                     self.jammed[i] |= self.position[i].abs() >= at.abs();
                     if self.jammed[i] {
@@ -129,6 +136,11 @@ impl<const N: usize> SimMotor<N> {
     pub fn velocity(&mut self) -> [f64; N] {
         self.integrate(self.now());
         self.velocity
+    }
+
+    /// A hard stop at 'rad' for joint 'joint'.
+    pub fn set_wall(&mut self, joint: usize, rad: f64) {
+        self.wall[joint] = Some(rad);
     }
 
     /// Puts joint 'joint' at 'rad' at rest, as an axis that has swept to its index pulse.

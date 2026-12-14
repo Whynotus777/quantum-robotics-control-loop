@@ -15,6 +15,8 @@ fn spec(method: Method, direction: f64) -> Spec {
         speed_rad_s: 0.3,
         torque_nm: 0.3,
         timeout: Duration::from_secs(5),
+        backoff_rad: 0.0,
+        travel_rad: f64::INFINITY,
     }
 }
 

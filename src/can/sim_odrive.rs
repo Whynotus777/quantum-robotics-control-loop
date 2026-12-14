@@ -69,6 +69,8 @@ pub struct SimOdriveConfig {
     pub index_search: Option<Duration>,
     /// The plant angle (rad) of the encoder's index pulse: a finished search leaves the axis there (none: the axis stays where it is).
     pub index_at_rad: Option<f64>,
+    /// A hard stop for every axis at this plant angle (rad), above which no axis can turn.
+    pub hard_stop_at_rad: Option<f64>,
     /// The drive's position and velocity loops (none: those inputs are ignored).
     pub tracking: Option<Tracking>,
     /// False: the drive never answers Get_Version (an old firmware or a fault), as the firmware gate must handle.
@@ -92,6 +94,7 @@ impl Default for SimOdriveConfig {
             rt: None,
             index_search: None,
             index_at_rad: None,
+            hard_stop_at_rad: None,
             tracking: None,
             answers_version: true,
         }
@@ -203,6 +206,9 @@ impl SimOdrive {
     where
         B: FrameBus + Send + 'static,
     {
+        if let (Some(wall), Ok(mut p)) = (cfg.hard_stop_at_rad, plant.lock()) {
+            (0..N).for_each(|i| p.set_wall(i, wall));
+        }
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             mute_heartbeats: AtomicU64::new(0),
