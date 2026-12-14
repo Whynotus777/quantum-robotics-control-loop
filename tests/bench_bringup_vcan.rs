@@ -58,7 +58,7 @@ fn config(feedback: Vec<u32>) -> Config {
     }
 }
 
-/// Runs the sequence against fresh drives; 'silent_after_rad': once axis 0 has moved that far the drives stop reporting.
+/// Runs the sequence against fresh drives; 'silent_after_rad': once axis 0 is that far out the drives stop reporting. Commissioning's own spins stay within about 0.5 rad of the start and the move goes to 0.8, so 0.65 is reached only in the move.
 fn bring_up(
     firmware: [u8; 3],
     feedback: Vec<u32>,
@@ -167,7 +167,7 @@ fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
-    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(0.2));
+    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(0.65));
     assert_eq!(statuses(&v), ["pass", "pass", "fail", "skipped"], "{v}");
     assert_ne!(v["stop_reason"], "completed", "{v}");
 }
