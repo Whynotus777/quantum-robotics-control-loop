@@ -60,6 +60,12 @@ jobs:
           done
           ip -brief link show type vcan
 
+      - name: Runner pre-flight, so a degraded runner fails here with its numbers instead of as 20x demo failures
+        run: |
+          cargo build -q --release --example runner_probe
+          sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
+          target/release/examples/runner_probe | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: The vcan demo starts cleanly in a row, with real-time scheduling granted and no jog retried
         env:
           REQUIRE_RT: 1
