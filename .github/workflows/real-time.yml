@@ -14,9 +14,10 @@ env:
 
 jobs:
   vcan:
-    name: vcan buses, SocketCAN
+    # One-shot functional checks over vcan: the ignored vcan tests (index homing included) and the commission stages end to end, run once.
+    name: vcan functional, SocketCAN
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,25 +32,54 @@ jobs:
           done
           ip -brief link show type vcan
 
-      - name: SocketCAN over vcan (kernel SO_TIMESTAMPNS stamps must be present, not the read-time fallback)
-        env: { REQUIRE_RT: 1 }
+      - name: The ignored vcan tests and the commission stages (firmware gate, index homing, e-stop check) over vcan
+        env: { REQUIRE_RT: 1, VCAN_DEMOS: 0 }
         run: |
           timeout --kill-after=10s 10m scripts/run_vcan.sh || {
             code=$?
-            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run_vcan.sh did not finish within 10 min; a demo or test is hung"; fi
+            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run_vcan.sh did not finish within 10 min; a test is hung"; fi
             exit "$code"
           }
 
-      - name: The vcan demo starts cleanly in a row, with real-time scheduling granted and no jog retried
+  vcan-stress:
+    # The 20x demo stress, split over 4 parallel shards of 5 runs each; the gate job sums the shards and applies the same thresholds as before.
+    name: vcan stress shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Load vcan and create vcan0..vcan5
+        run: |
+          sudo modprobe vcan || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vcan; }
+          for i in 0 1 2 3 4 5; do
+            sudo ip link add dev "vcan$i" type vcan
+            sudo ip link set up "vcan$i"
+          done
+          ip -brief link show type vcan
+
+      - name: Build, then run this shard's share of the demo runs
         env:
           REQUIRE_RT: 1
           QRCL_RT_CPU: ${{ inputs.rt_cpu }}
           RUNS: ${{ inputs.runs || 20 }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
         run: |
-          pass=0; retried=0; denied=0
-          for i in $(seq "$RUNS"); do
+          cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission
+          per=$(( (RUNS + SHARDS - 1) / SHARDS ))
+          first=$(( (SHARD - 1) * per + 1 )); last=$(( SHARD * per )); [ "$last" -gt "$RUNS" ] && last=$RUNS
+          pass=0; retried=0; denied=0; ran=0
+          for i in $(seq "$first" "$last"); do
             log="$RUNNER_TEMP/vcan-$i.log"
-            code=0; COMMISSION_E2E=$(( i % 5 == 1 ? 1 : 0 )) timeout --kill-after=10s 10m scripts/run_vcan.sh > "$log" 2>&1 || code=$?
+            ran=$((ran + 1))
+            code=0; VCAN_TESTS=0 COMMISSION_E2E=0 timeout --kill-after=10s 10m scripts/run_vcan.sh > "$log" 2>&1 || code=$?
             if [ "$code" -eq 0 ]; then pass=$((pass + 1)); else echo "---- run $i failed (exit $code); last 40 lines:"; tail -40 "$log"; fi
             if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run $i: run_vcan.sh did not finish within 10 min; a demo or test is hung"; exit 1; fi
             grep -q JOG_RETRIED "$log" && retried=$((retried + 1))
@@ -58,17 +88,41 @@ jobs:
           done
           echo "---- every jog: steal, softirq and NET_RX gained per CPU while it ran, next to its worst wake lateness"
           cat "$RUNNER_TEMP/jog_host.txt" || true
-          echo "vcan demo: $pass of $RUNS consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling; QRCL_RT_CPU='$QRCL_RT_CPU'" | tee -a "$GITHUB_STEP_SUMMARY"
-          # On the default pin, every jog_host line must show the loop pinned to the last CPU.
           offpin=0
           if [ -z "$QRCL_RT_CPU" ]; then
-            last=$(( $(nproc) - 1 ))
+            lastcpu=$(( $(nproc) - 1 ))
             offpin=$(grep -c '"jog_host"' "$RUNNER_TEMP/jog_host.txt" || true)
-            onpin=$(grep '"jog_host"' "$RUNNER_TEMP/jog_host.txt" | grep -c "\"pinned_cpu\":$last," || true)
+            onpin=$(grep '"jog_host"' "$RUNNER_TEMP/jog_host.txt" | grep -c "\"pinned_cpu\":$lastcpu," || true)
             offpin=$((offpin - onpin))
           fi
+          mkdir -p counts
+          echo "$ran $pass $retried $denied $offpin $RUNS" > "counts/shard-$SHARD.txt"
+          echo "shard $SHARD: runs $first..$last, $pass of $ran passed; $retried needed a jog retry; $denied ran without real-time scheduling; $offpin jogs ran off the last CPU"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'vcan-counts-${{ matrix.shard }}', path: counts }
+
+  vcan-gate:
+    name: vcan demo 20x gate
+    needs: vcan-stress
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'vcan-counts-*', path: counts, merge-multiple: true }
+
+      - name: Sum the shards; all runs must pass with no jog retry, real-time scheduling always granted and every jog on the last CPU
+        env:
+          QRCL_RT_CPU: ${{ inputs.rt_cpu }}
+        run: |
+          ls counts
+          read -r ran pass retried denied offpin runs < <(awk '{r+=$1; p+=$2; t+=$3; d+=$4; o+=$5; n=$6} END {print r, p, t, d, o, n}' counts/shard-*.txt)
+          shards=$(ls counts/shard-*.txt | wc -l)
+          echo "vcan demo: $pass of $runs consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling; QRCL_RT_CPU='$QRCL_RT_CPU'" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "vcan demo: $offpin jogs ran off the last CPU" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$pass" -eq "$RUNS" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ] && [ "$offpin" -eq 0 ]
+          [ "$shards" -eq 4 ] && [ "$ran" -eq "$runs" ] && [ "$pass" -eq "$runs" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ] && [ "$offpin" -eq 0 ]
 
   real-time:
     name: SCHED_FIFO, 1 kHz
