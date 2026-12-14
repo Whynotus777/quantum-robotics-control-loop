@@ -62,6 +62,7 @@ jobs:
 
       - name: Runner pre-flight, so a degraded runner fails here with its numbers instead of as 20x demo failures
         run: |
+          set -o pipefail # the probe exits 1 on a degraded runner; without this the pipe into tee hides it
           cargo build -q --release --example runner_probe
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
           target/release/examples/runner_probe | tee -a "$GITHUB_STEP_SUMMARY"
