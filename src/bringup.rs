@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use crate::bench::Sequence;
 use crate::bench_check;
+use crate::can::cia402::{self, Cia402, Units};
 use crate::can::driver::{FaultPolicy, JointFaults};
 use crate::can::home_stage;
 use crate::can::layout::Layout;
-use crate::can::odrive::{AxisState, ODrive};
+use crate::can::layout::{Joint, Vendor};
+use crate::can::odrive::ODrive;
 use crate::can::socket::{RxFilter, SocketBus};
-use crate::can::{CanMotor, CanSensor, ControlMode, FrameBus, JointCodec};
+use crate::can::{CanMotor, CanSensor, ControlMode, Frame, FrameBus, JointCodec};
 use crate::commission::{self, Options, SocketSite, Verdict};
 use crate::events::spawn_logger;
 use crate::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Watch};
@@ -192,19 +194,69 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
             "axis {j} has no homed reference, so the move does not start"
         ));
     }
+    let vendor = cfg.layout.joints[0].vendor;
+    if cfg.layout.joints.iter().any(|j| j.vendor != vendor) {
+        return Err("the move takes one vendor on the bus".into());
+    }
     let nodes: [u8; AXES] = std::array::from_fn(|j| cfg.layout.joints[j].id);
-    let codec = ODrive::<AXES>::new(nodes).map_err(str::to_string)?;
     let any = [RxFilter { id: 0, mask: 0 }];
     let mut setup =
         SocketBus::open(&cfg.iface, &any).map_err(|e| format!("cannot open {}: {e}", cfg.iface))?;
-    for j in 0..AXES {
-        let frames = std::iter::once(codec.clear_errors(j))
-            .chain(codec.arm_frames(j, ControlMode::Position));
-        for f in frames {
-            setup.send(&f).map_err(|e| e.kind.to_string())?;
+    let send = |bus: &mut SocketBus, frames: Vec<Frame>| -> Result<(), String> {
+        frames
+            .iter()
+            .try_for_each(|f| bus.send(f).map_err(|e| e.kind.to_string()))
+    };
+    match vendor {
+        Vendor::Odrive => {
+            let codec = ODrive::<AXES>::new(nodes).map_err(str::to_string)?;
+            for j in 0..AXES {
+                let frames = std::iter::once(codec.clear_errors(j))
+                    .chain(codec.arm_frames(j, ControlMode::Position));
+                send(&mut setup, frames.collect())?;
+            }
+            drop(setup);
+            follow(cfg, homed, codec)
         }
+        // Cyclic synchronous position: the target position object (0x607A) in the RPDO, mapped by [cia402::configure] in position mode.
+        Vendor::Cia402 => {
+            let joints = &cfg.layout.joints;
+            let units: [Units; AXES] = {
+                let u = joints
+                    .iter()
+                    .map(Joint::cia_units)
+                    .collect::<Result<Vec<_>, _>>()?;
+                std::array::from_fn(|j| u[j])
+            };
+            let guard = joints[0].cia_guard()?;
+            let codec = Cia402::<AXES>::new(nodes, units, guard, cfg.layout.loop_hz)?;
+            for j in 0..AXES {
+                cia402::configure(
+                    &mut setup,
+                    nodes[j],
+                    ControlMode::Position,
+                    &units[j],
+                    guard,
+                    Duration::from_millis(500),
+                )
+                .map_err(|e| format!("joint {j} did not take the position mapping: {e:?}"))?;
+                send(&mut setup, codec.arm(j, ControlMode::Position))?;
+            }
+            drop(setup);
+            follow(cfg, homed, codec)
+        }
+        other => Err(format!(
+            "the move supports odrive and cia402 joints, not {other:?}"
+        )),
     }
-    drop(setup);
+}
+
+/// Streams the plan through 'codec' (armed in position mode) from where the axes are, under the supervisor.
+fn follow<C: JointCodec + Clone>(
+    cfg: &Config,
+    homed: &[Option<f64>; AXES],
+    codec: C,
+) -> Result<Moved, String> {
     let filters: Vec<RxFilter> = codec
         .feedback_filters()
         .into_iter()
@@ -213,7 +265,7 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
     let (sensor_bus, motor_bus) =
         SocketBus::open_pair(&cfg.iface, &filters).map_err(|e| e.to_string())?;
     let faults = JointFaults::default();
-    let inner = CanSensor::<_, _, AXES>::new(sensor_bus, codec, Duration::from_millis(50))
+    let inner = CanSensor::<_, _, AXES>::new(sensor_bus, codec.clone(), Duration::from_millis(50))
         .with_feedback_timeout(Duration::from_millis(50))
         .with_fault_policy(FaultPolicy::AxisGroups([0, 1, 2]), faults.clone())
         .observe();
@@ -305,9 +357,6 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
                 }
             }
         }
-    }
-    for j in 0..AXES {
-        let _ = codec.set_axis_state(j, AxisState::Idle);
     }
     drop((sensor, motor, follower));
     let _ = logger.join();
