@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 use crate::clock::Clock;
 use crate::traits::{IoError, Sample, SensorInput};
 
+/// How late a wake may be and still leave the cycle its send, compute and the rest of the period.
+pub const WAKE_MARGIN: Duration = Duration::from_micros(200);
+
 /// The share of the period the reads may use. Measured on 180 CI jogs at 1 kHz (de1db2b): the worst send was 123 us and the worst compute 84 us per cycle, and 99.97% of wakes were under 200 us late. 1000 - 123 - 84 - 200 = 593 us, so 0.59 of the period: a cycle that wakes up to 200 us late still sends its command before the next release.
 pub const READ_SHARE: f64 = 0.59;
 

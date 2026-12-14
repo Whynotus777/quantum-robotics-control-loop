@@ -89,6 +89,14 @@ pub fn summary() -> Summary {
 }
 
 impl Summary {
+    /// The longest time any cycle spent in the named phase (us): send, recv, wait or compute.
+    pub fn max_us(&self, name: &str) -> u64 {
+        NAMES
+            .iter()
+            .position(|n| *n == name)
+            .map_or(0, |i| self.phases[i].max_ns / 1000)
+    }
+
     /// The slowest cycle's total time (ns).
     pub fn worst_cycle_ns(&self) -> u64 {
         self.worst[0]

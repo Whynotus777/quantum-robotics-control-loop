@@ -30,6 +30,10 @@ name = "can_sim_drive"
 required-features = ["socketcan"]
 
 [[example]]
+name = "bench_check"
+required-features = ["socketcan"]
+
+[[example]]
 name = "first_motion"
 required-features = ["socketcan"]
 
