@@ -21,6 +21,11 @@ cargo build -q --release --features socketcan --example can_sim_drive --bin cont
 cases="${TMPDIR:-/tmp}/commission_vcan_cases.txt"; rm -f "$cases"
 cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan --test index_homing_vcan -- --ignored --test-threads=1 --nocapture || { [ -f "$cases" ] && grep -A6 'FAIL' "$cases"; exit 1; }
 
+# The commissioning stages (firmware gate, index homing, e-stop check) over real vcan framing against the simulated ODrive, each with a failing case. Slow, so the CI loop runs it every fifth time (COMMISSION_E2E=0 skips it).
+if [ "${COMMISSION_E2E:-1}" = 1 ]; then
+  cargo test -q --release --features socketcan --test commission_stages_vcan -- --ignored --test-threads=1 --nocapture || exit 1
+fi
+
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
 for vendor in generic ak rmd ak-servo cia402; do
   # AK servo mode also runs a position, a speed and a torque joint at once (targets 1 rad, -0.5 rad/s and 0.25 rad).
