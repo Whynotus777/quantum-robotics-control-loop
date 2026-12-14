@@ -47,6 +47,10 @@
 
 pub mod alerts;
 pub mod bench;
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+pub mod bench_check;
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+pub mod bringup;
 pub mod calibration;
 pub mod can;
 pub mod clock;
