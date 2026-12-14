@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quantum_control_core::bringup::{run, Config};
+use quantum_control_core::bringup::{run, Bus, Config};
 use quantum_control_core::can::cia402::Units;
 use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::sim_cia402::SimCia402;
@@ -33,9 +33,11 @@ fn config() -> Config {
         );
     }
     Config {
-        iface: ifname(),
+        buses: vec![Bus {
+            iface: ifname(),
+            feedback: FEEDBACK.to_vec(),
+        }],
         layout: Layout::parse(&text).expect("layout"),
-        feedback: FEEDBACK.to_vec(),
         enforce_timing: false,
         commission: Options {
             yes: true,

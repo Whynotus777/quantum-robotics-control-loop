@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use crate::bench::Sequence;
 use crate::bench_check;
-use crate::can::cia402::{self, Cia402, Units};
+use crate::can::cia402::{self, Cia402, Guard, Units};
 use crate::can::driver::{FaultPolicy, JointFaults};
 use crate::can::home_stage;
 use crate::can::layout::Layout;
 use crate::can::layout::{Joint, Vendor};
 use crate::can::odrive::ODrive;
 use crate::can::socket::{RxFilter, SocketBus};
+use crate::can::Mixed;
 use crate::can::{CanMotor, CanSensor, ControlMode, Frame, FrameBus, JointCodec};
 use crate::commission::{self, Options, SocketSite, Verdict};
 use crate::events::spawn_logger;
@@ -31,11 +32,16 @@ const HOMED_TOL_RAD: f64 = 0.1;
 /// Consecutive 1 ms cycles without feedback after which the host stops the axes itself.
 const SILENT_CYCLES: u32 = 50;
 
-pub struct Config {
+/// One CAN bus of the rig, with the feedback frame ids that must be arriving on it before anything moves.
+pub struct Bus {
     pub iface: String,
-    pub layout: Layout,
-    /// Feedback frame ids that must be arriving before anything moves.
     pub feedback: Vec<u32>,
+}
+
+pub struct Config {
+    /// 'buses[b]' carries the layout's joints with 'bus=b': one vendor per bus, any number of buses.
+    pub buses: Vec<Bus>,
+    pub layout: Layout,
     /// Whether the bench check's timing findings fail the run.
     pub enforce_timing: bool,
     pub commission: Options,
@@ -72,6 +78,20 @@ struct Moved {
     stop: String,
 }
 
+/// The layout as commissioning sees one bus: its joints alone, on bus 0.
+fn on_bus(layout: &Layout, bus: usize) -> Layout {
+    Layout {
+        buses: vec![layout.buses[bus]],
+        joints: layout
+            .joints
+            .iter()
+            .filter(|j| j.bus == bus)
+            .map(|j| Joint { bus: 0, ..*j })
+            .collect(),
+        ..layout.clone()
+    }
+}
+
 /// Runs the whole sequence; 'confirm' answers the commissioning prompts.
 pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
     let mut seq = if cfg.search_first {
@@ -80,48 +100,79 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
         Sequence::new()
     };
     let mut moved: Option<Moved> = None;
+    let ifaces: Vec<String> = cfg.buses.iter().map(|b| b.iface.clone()).collect();
     seq.stage("bench_check", || {
-        bench_check::run(&cfg.iface, &cfg.feedback, cfg.enforce_timing)
-            .map(|r| r.lines().last().unwrap_or("").to_string())
-            .map_err(|f| f.join("; "))
+        if let Some(j) = cfg
+            .layout
+            .joints
+            .iter()
+            .position(|j| j.bus >= cfg.buses.len())
+        {
+            return Err(format!(
+                "joint {j} is on bus {} but {} interface(s) were given",
+                cfg.layout.joints[j].bus,
+                cfg.buses.len()
+            ));
+        }
+        let mut lines = Vec::new();
+        for (b, bus) in cfg.buses.iter().enumerate() {
+            let line = bench_check::run(&bus.iface, &bus.feedback, cfg.enforce_timing)
+                .map(|r| r.lines().last().unwrap_or("").to_string())
+                .map_err(|f| format!("bus {b} ({}): {}", bus.iface, f.join("; ")))?;
+            lines.push(format!("bus {b}: {line}"));
+        }
+        Ok(lines.join("; "))
     });
     // 'search_first' homes before commissioning's drills have moved the axes, so the offset found is the distance from power-up.
     let mut homed = [None; AXES];
     macro_rules! commission_stage {
         () => {
             seq.stage("commission", || {
-                let report = commission::run(
-                    &SocketSite(cfg.iface.clone()),
-                    &cfg.layout,
-                    &cfg.commission,
-                    &cfg.iface,
-                    confirm,
-                );
-                if report.verdict() == Verdict::Pass {
-                    return Ok(report.status_line());
+                let mut lines = Vec::new();
+                for (b, bus) in cfg.buses.iter().enumerate() {
+                    if !cfg.layout.joints.iter().any(|j| j.bus == b) {
+                        continue;
+                    }
+                    let report = commission::run(
+                        &SocketSite(bus.iface.clone()),
+                        &on_bus(&cfg.layout, b),
+                        &cfg.commission,
+                        &bus.iface,
+                        confirm,
+                    );
+                    if report.verdict() == Verdict::Pass {
+                        lines.push(format!("bus {b}: {}", report.status_line()));
+                        continue;
+                    }
+                    let failed: Vec<String> = report
+                        .stages
+                        .iter()
+                        .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
+                        .map(|s| {
+                            let joints: Vec<String> = s
+                                .joints
+                                .iter()
+                                .filter(|j| j.status.name() != "pass")
+                                .map(|j| format!("joint {} {}", j.joint, j.detail))
+                                .collect();
+                            format!("{}: {} [{}]", s.name, s.detail, joints.join("; "))
+                        })
+                        .collect();
+                    return Err(format!(
+                        "bus {b} ({}): {} ({})",
+                        bus.iface,
+                        report.status_line(),
+                        failed.join("; ")
+                    ));
                 }
-                let failed: Vec<String> = report
-                    .stages
-                    .iter()
-                    .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
-                    .map(|s| {
-                        let joints: Vec<String> = s
-                            .joints
-                            .iter()
-                            .filter(|j| j.status.name() != "pass")
-                            .map(|j| format!("joint {} {}", j.joint, j.detail))
-                            .collect();
-                        format!("{}: {} [{}]", s.name, s.detail, joints.join("; "))
-                    })
-                    .collect();
-                Err(format!("{} ({})", report.status_line(), failed.join("; ")))
+                Ok(lines.join("; "))
             });
         };
     }
     macro_rules! home_stage {
         () => {
             seq.stage("home", || {
-                let found = home_stage::run(&cfg.iface, &cfg.layout, cfg.iq)?;
+                let found = home_stage::run_on(&ifaces, &cfg.layout, cfg.iq)?;
                 for h in found.iter().filter(|h| h.joint < AXES) {
                     homed[h.joint] = Some(h.position_rad);
                 }
@@ -194,62 +245,84 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
             "axis {j} has no homed reference, so the move does not start"
         ));
     }
-    let vendor = cfg.layout.joints[0].vendor;
-    if cfg.layout.joints.iter().any(|j| j.vendor != vendor) {
-        return Err("the move takes one vendor on the bus".into());
-    }
-    let nodes: [u8; AXES] = std::array::from_fn(|j| cfg.layout.joints[j].id);
+    let joints = &cfg.layout.joints;
     let any = [RxFilter { id: 0, mask: 0 }];
-    let mut setup =
-        SocketBus::open(&cfg.iface, &any).map_err(|e| format!("cannot open {}: {e}", cfg.iface))?;
-    let send = |bus: &mut SocketBus, frames: Vec<Frame>| -> Result<(), String> {
-        frames
-            .iter()
-            .try_for_each(|f| bus.send(f).map_err(|e| e.kind.to_string()))
-    };
-    match vendor {
-        Vendor::Odrive => {
-            let codec = ODrive::<AXES>::new(nodes).map_err(str::to_string)?;
-            for j in 0..AXES {
-                let frames = std::iter::once(codec.clear_errors(j))
-                    .chain(codec.arm_frames(j, ControlMode::Position));
-                send(&mut setup, frames.collect())?;
+    // Each drive is armed in position mode over its own bus.
+    for (j, joint) in joints.iter().enumerate().take(AXES) {
+        let iface = &cfg.buses[joint.bus].iface;
+        let mut setup =
+            SocketBus::open(iface, &any).map_err(|e| format!("cannot open {iface}: {e}"))?;
+        let frames = match joint.vendor {
+            Vendor::Odrive => {
+                let codec = ODrive::<1>::new([joint.id]).map_err(str::to_string)?;
+                std::iter::once(codec.clear_errors(0))
+                    .chain(codec.arm_frames(0, ControlMode::Position))
+                    .collect()
             }
-            drop(setup);
-            follow(cfg, homed, codec)
-        }
-        // Cyclic synchronous position: the target position object (0x607A) in the RPDO, mapped by [cia402::configure] in position mode.
-        Vendor::Cia402 => {
-            let joints = &cfg.layout.joints;
-            let units: [Units; AXES] = {
-                let u = joints
-                    .iter()
-                    .map(Joint::cia_units)
-                    .collect::<Result<Vec<_>, _>>()?;
-                std::array::from_fn(|j| u[j])
-            };
-            let guard = joints[0].cia_guard()?;
-            let codec = Cia402::<AXES>::new(nodes, units, guard, cfg.layout.loop_hz)?;
-            for j in 0..AXES {
+            // Cyclic synchronous position: the target position object (0x607A) in the RPDO, mapped by [cia402::configure] in position mode.
+            Vendor::Cia402 => {
+                let (units, guard) = (joint.cia_units()?, joint.cia_guard()?);
                 cia402::configure(
                     &mut setup,
-                    nodes[j],
+                    joint.id,
                     ControlMode::Position,
-                    &units[j],
+                    &units,
                     guard,
                     Duration::from_millis(500),
                 )
                 .map_err(|e| format!("joint {j} did not take the position mapping: {e:?}"))?;
-                cia402::seed_target(&mut setup, nodes[j], Duration::from_millis(500))
+                cia402::seed_target(&mut setup, joint.id, Duration::from_millis(500))
                     .map_err(|e| format!("joint {j} did not take its target position: {e:?}"))?;
-                send(&mut setup, codec.arm(j, ControlMode::Position))?;
+                Cia402::<1>::new([joint.id], [units], guard, cfg.layout.loop_hz)?
+                    .arm(0, ControlMode::Position)
             }
-            drop(setup);
+            other => {
+                return Err(format!(
+                    "the move supports odrive and cia402 joints, not {other:?}"
+                ))
+            }
+        };
+        frames
+            .iter()
+            .try_for_each(|f: &Frame| setup.send(f).map_err(|e| e.kind.to_string()))?;
+    }
+    let nodes: [u8; AXES] = std::array::from_fn(|j| joints[j].id);
+    let cia = |j: usize| -> Result<(Units, Guard), String> {
+        Ok((joints[j].cia_units()?, joints[j].cia_guard()?))
+    };
+    let hz = cfg.layout.loop_hz;
+    let order = [joints[0].vendor, joints[1].vendor, joints[2].vendor];
+    use Vendor::{Cia402 as C, Odrive as O};
+    let mix = |e: &'static str| e.to_string();
+    match order {
+        [O, O, O] => follow(cfg, homed, ODrive::<3>::new(nodes).map_err(mix)?),
+        [C, C, C] => {
+            let ((u0, g), (u1, _), (u2, _)) = (cia(0)?, cia(1)?, cia(2)?);
+            follow(cfg, homed, Cia402::<3>::new(nodes, [u0, u1, u2], g, hz)?)
+        }
+        [O, O, C] => {
+            let (u, g) = cia(2)?;
+            let codec = Mixed::new(ODrive::<2>::new([nodes[0], nodes[1]]).map_err(mix)?, 2, Cia402::<1>::new([nodes[2]], [u], g, hz)?).map_err(mix)?;
             follow(cfg, homed, codec)
         }
-        other => Err(format!(
-            "the move supports odrive and cia402 joints, not {other:?}"
-        )),
+        [O, C, C] => {
+            let (u1, g) = cia(1)?;
+            let (u2, _) = cia(2)?;
+            let codec = Mixed::new(ODrive::<1>::new([nodes[0]]).map_err(mix)?, 1, Cia402::<2>::new([nodes[1], nodes[2]], [u1, u2], g, hz)?).map_err(mix)?;
+            follow(cfg, homed, codec)
+        }
+        [C, O, O] => {
+            let (u, g) = cia(0)?;
+            let codec = Mixed::new(Cia402::<1>::new([nodes[0]], [u], g, hz)?, 1, ODrive::<2>::new([nodes[1], nodes[2]]).map_err(mix)?).map_err(mix)?;
+            follow(cfg, homed, codec)
+        }
+        [C, C, O] => {
+            let (u0, g) = cia(0)?;
+            let (u1, _) = cia(1)?;
+            let codec = Mixed::new(Cia402::<2>::new([nodes[0], nodes[1]], [u0, u1], g, hz)?, 2, ODrive::<1>::new([nodes[2]]).map_err(mix)?).map_err(mix)?;
+            follow(cfg, homed, codec)
+        }
+        _ => Err("the move needs each vendor's joints together in the layout (all odrive joints, then all cia402 joints, or the reverse)".into()),
     }
 }
 
@@ -264,19 +337,27 @@ fn follow<C: JointCodec + Clone>(
         .into_iter()
         .map(|(id, mask)| RxFilter { id, mask })
         .collect();
-    let (sensor_bus, motor_bus) =
-        SocketBus::open_pair(&cfg.iface, &filters).map_err(|e| e.to_string())?;
+    let (sensor_buses, motor_buses): (Vec<_>, Vec<_>) = cfg
+        .buses
+        .iter()
+        .map(|b| SocketBus::open_pair(&b.iface, &filters))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .unzip();
+    let bus_of: [u8; AXES] = std::array::from_fn(|j| cfg.layout.joints[j].bus as u8);
     let faults = JointFaults::default();
-    let inner = CanSensor::<_, _, AXES>::new(sensor_bus, codec.clone(), Duration::from_millis(50))
-        .with_feedback_timeout(Duration::from_millis(50))
-        .with_fault_policy(FaultPolicy::AxisGroups([0, 1, 2]), faults.clone())
-        .observe();
+    let inner =
+        CanSensor::<_, _, AXES>::sharded(sensor_buses, codec.clone(), Duration::from_millis(50))
+            .with_feedback_timeout(Duration::from_millis(50))
+            .with_fault_policy(FaultPolicy::AxisGroups([0, 1, 2]), faults.clone())
+            .observe();
     let buffer = Buffer::default();
     let (sink, logger) = spawn_logger(buffer.clone(), 8192);
     let shared = Shared::<AXES>::new(sink, Watch::default());
     let mut sensor = ObservedSensor::new(inner, shared.clone(), tap);
     let mut motor = ObservedMotor::new(
-        CanMotor::<_, _, AXES>::new(motor_bus, codec)
+        CanMotor::<_, _, AXES>::sharded(motor_buses, bus_of, codec)
             .with_modes([ControlMode::Position; AXES])
             .with_faults(faults),
         shared.clone(),

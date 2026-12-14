@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use quantum_control_core::bringup::{run, Config};
+use quantum_control_core::bringup::{run, Bus, Config};
 use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::sim_odrive::{
     sim_flat_endpoints_json, SimOdrive, SimOdriveConfig, Tracking, SIM_WATCHDOG_ENDPOINTS,
@@ -38,9 +38,11 @@ fn config(feedback: Vec<u32>, search_first: bool) -> Config {
         );
     }
     Config {
-        iface: ifname(),
+        buses: vec![Bus {
+            iface: ifname(),
+            feedback,
+        }],
         layout: Layout::parse(&text).expect("layout"),
-        feedback,
         enforce_timing: false,
         commission: Options {
             yes: true,
