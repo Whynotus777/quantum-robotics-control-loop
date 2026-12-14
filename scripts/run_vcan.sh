@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the SocketCAN driver over virtual CAN buses (the ignored vcan tests, one bus and two, then the loop demo against the simulated drive), so the real CAN path is verified with no hardware.
+# Runs the SocketCAN driver over virtual CAN buses (the ignored vcan tests, including the index-homing demo, one bus and two, then the loop demo against the simulated drive), so the real CAN path is verified with no hardware.
 # Usage: scripts/run_vcan.sh   (env: CAN_IF=vcan0 CAN_IF2=vcan1 SECONDS_RUN=3; the second interface is for the two-bus test). Needs root or sudo and the vcan kernel module; prints SKIP and exits 0 when the interface cannot be created.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,7 +19,7 @@ done
 
 cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission
 cases="${TMPDIR:-/tmp}/commission_vcan_cases.txt"; rm -f "$cases"
-cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan -- --ignored --test-threads=1 --nocapture || { [ -f "$cases" ] && grep -A6 'FAIL' "$cases"; exit 1; }
+cargo test -q --release --features socketcan --test can_vcan --test homing_vcan --test extended_frames --test bus_scan_vcan --test cia402_vcan --test commission_vcan --test trajectory_vcan --test index_homing_vcan -- --ignored --test-threads=1 --nocapture || { [ -f "$cases" ] && grep -A6 'FAIL' "$cases"; exit 1; }
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
 for vendor in generic ak rmd ak-servo cia402; do
