@@ -43,6 +43,10 @@ The 'home' stage gives every joint a homed reference before the move, and the mo
 | ODrive | 'home=current' | takes the current position |
 | CiA 402 | 'home_method=<n>' | mode of operation 6, method n in 0x6098, the power state machine up to Operation enabled, the start bit; waits for homing attained and target reached, fails on the homing-error bit or at 'home_timeout' |
 
+**Current for hard-stop homing.** The Get_Iq endpoint id is read from the firmware's own endpoint file, the same source as the watchdog ids: pass '--endpoints flat_endpoints.json' (downloaded from the drive's firmware, or 'bundled' for the vendored files) and '--nm-per-amp KT' (the motor's torque constant). The file is checked against the version the drive reports. With any ODrive joint on 'home=stop', a missing '--endpoints', a missing '--nm-per-amp', a file for another firmware or a file without 'iq_msg_rate_ms' exits 2 before any motion with the reason; without 'home=stop' the flags are optional.
+
+**Search first.** '--search-first' runs the home stage before commissioning's motion drills, so the offset each joint reports is its true distance from the power-up position to the index. Stage order is then bench_check, home, commission, move, safe_stop. The drills then move the axes, so the move starts from wherever they are and skips the 0.1 rad proximity check (the homed frame stays valid because the index reference is kept).
+
 Measured current needs the drive to stream Get_Iq: the firmware's 'iq_msg_rate_ms' endpoint id (from its flat-endpoint file) goes in 'bringup::Config::iq'.
 
 ### Why the offset is not the distance from a cold start
