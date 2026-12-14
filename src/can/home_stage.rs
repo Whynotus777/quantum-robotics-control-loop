@@ -51,6 +51,24 @@ pub fn iq_for(
     }))
 }
 
+/// [iq_for] for a rig with one interface per bus ('ifaces[b]' is bus b): asks the drive that needs the current, on its own bus.
+pub fn iq_for_buses(
+    ifaces: &[String],
+    layout: &Layout,
+    spec: Option<&str>,
+    nm_per_amp: Option<f64>,
+) -> Result<Option<Iq>, String> {
+    let on = layout
+        .joints
+        .iter()
+        .find(|j| j.vendor == Vendor::Odrive && j.setup.home == Some(Method::HardStop))
+        .map_or(0, |j| j.bus);
+    let iface = ifaces
+        .get(on)
+        .ok_or_else(|| format!("bus {on} has no interface"))?;
+    iq_for(iface, layout, spec, nm_per_amp)
+}
+
 /// One joint's homing result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Homed {
@@ -74,12 +92,20 @@ impl Homed {
 
 /// Homes the layout's joints one after another over 'iface'; Err names the first joint that did not home.
 pub fn run(iface: &str, layout: &Layout, iq: Option<Iq>) -> Result<Vec<Homed>, String> {
+    run_on(&[iface.to_string()], layout, iq)
+}
+
+/// [run] for a rig with one interface per bus: each joint homes over the interface of its own bus.
+pub fn run_on(ifaces: &[String], layout: &Layout, iq: Option<Iq>) -> Result<Vec<Homed>, String> {
     layout
         .joints
         .iter()
         .enumerate()
         .map(|(i, j)| {
             let t = Instant::now();
+            let iface = ifaces
+                .get(j.bus)
+                .ok_or_else(|| format!("joint {i} did not home: bus {} has no interface", j.bus))?;
             let (method, before, after) =
                 home_one(iface, j, iq).map_err(|e| format!("joint {i} did not home: {e}"))?;
             Ok(Homed {
