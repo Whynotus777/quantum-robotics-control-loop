@@ -50,6 +50,7 @@ fn config(feedback: Vec<u32>) -> Config {
             yes: true,
             scan_seconds: 0.6,
             hz: 250.0,
+            endpoints: Some(sim_flat_endpoints_json()),
             ..Options::default()
         },
         target_rad: [0.8, -0.4, 0.5],
