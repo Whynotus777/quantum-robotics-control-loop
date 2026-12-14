@@ -43,7 +43,8 @@ fn config() -> Config {
             ..Options::default()
         },
         iq: None,
-        search_first: false,
+        // The simulated servo's homing sets its position object, not the plant the TPDOs report, so the axes sit away from the homed position when the move starts; search-first skips that proximity check.
+        search_first: true,
         target_rad: [0.8, -0.4, 0.5],
         limits: [JointLimits {
             min_rad: -3.0,
@@ -128,6 +129,7 @@ fn per_joint(detail: &str, label: &str) -> Vec<f64> {
 fn a_clean_cia402_bring_up_passes_every_stage_and_reports_each_joints_tracking_error() {
     let v = bring_up(false);
     assert_eq!(statuses(&v), ["pass"; 5], "{v}");
+    assert_eq!(v["stages"][1]["stage"], "home", "{v}");
     assert_eq!(v["stop_reason"], "completed", "{v}");
     let detail = v["stages"][3]["detail"].as_str().unwrap();
     let (max, rms) = (
