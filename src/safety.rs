@@ -233,6 +233,17 @@ pub fn bringup_limit_refusal(max_command: f64, cap: f64) -> Option<String> {
     }
 }
 
+/// The one bring-up clamp check every motion entry point shares: Some(reason) to refuse, None to go ahead. With the override the cap is lifted, but a clamp that is not positive and finite is still refused.
+pub fn bringup_clamp_check(max_command: f64, allow_limits: bool) -> Option<String> {
+    let valid = max_command.is_finite() && max_command > 0.0;
+    let cap = if allow_limits && valid {
+        f64::INFINITY
+    } else {
+        BRINGUP_MAX_COMMAND
+    };
+    bringup_limit_refusal(max_command, cap)
+}
+
 #[cfg(test)]
 mod bringup_limit_tests {
     use super::*;
@@ -246,5 +257,14 @@ mod bringup_limit_tests {
         assert!(bringup_limit_refusal(-1.0, BRINGUP_MAX_COMMAND).is_some());
         assert!(bringup_limit_refusal(f64::NAN, BRINGUP_MAX_COMMAND).is_some());
         assert!(bringup_limit_refusal(f64::INFINITY, BRINGUP_MAX_COMMAND).is_some());
+    }
+
+    #[test]
+    fn the_override_lifts_the_cap_but_never_accepts_an_invalid_clamp() {
+        assert!(bringup_clamp_check(20.0, false).is_some());
+        assert!(bringup_clamp_check(20.0, true).is_none());
+        assert!(bringup_clamp_check(f64::NAN, true).is_some());
+        assert!(bringup_clamp_check(0.0, true).is_some());
+        assert!(bringup_clamp_check(-1.0, true).is_some());
     }
 }

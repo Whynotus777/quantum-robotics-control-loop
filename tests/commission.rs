@@ -236,3 +236,47 @@ fn an_rmd_drive_that_ignores_the_protection_time_fails_the_host_silence_proof() 
     );
     assert_eq!(drill.status, quantum_control_core::commission::Status::Pass);
 }
+
+fn limits(torque_cap_nm: f64, allow_limits: bool, dry_run: bool) -> Report {
+    let (side, layout) = cia();
+    let site = Sim(StepWorld::<3>::with_drive(SimDrive::new(side)));
+    let opts = Options {
+        dry_run,
+        torque_cap_nm,
+        allow_limits,
+        scan_seconds: 0.3,
+        ..Options::default()
+    };
+    run(&site, &layout, &opts, "sim", &mut |_| true)
+}
+
+#[test]
+fn a_torque_cap_above_the_bring_up_cap_or_not_positive_and_finite_is_refused_with_exit_2() {
+    for bad in [20.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let r = limits(bad, false, false);
+        assert_eq!(r.exit_code(), 2, "cap {bad}");
+        assert_eq!(
+            stage(&r, "limits").status,
+            quantum_control_core::commission::Status::Fail
+        );
+        assert!(
+            r.stages.iter().all(|s| s.name != "scan"),
+            "nothing ran before the refusal"
+        );
+    }
+}
+
+#[test]
+fn the_override_lifts_the_cap_but_not_an_invalid_cap_and_a_dry_run_is_unaffected() {
+    assert_ne!(
+        limits(20.0, true, false).exit_code(),
+        2,
+        "the override lifts the cap"
+    );
+    assert_eq!(limits(f64::NAN, true, false).exit_code(), 2);
+    assert_ne!(
+        limits(20.0, false, true).exit_code(),
+        2,
+        "a dry run moves nothing"
+    );
+}

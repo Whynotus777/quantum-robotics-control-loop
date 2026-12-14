@@ -157,6 +157,8 @@ pub struct Options {
     pub hz: f64,
     /// The text of the 'flat_endpoints.json' of the ODrive firmware build on the bus; without it no ODrive parameter is written and host silence cannot be proved.
     pub endpoints: Option<String>,
+    /// Lift the bring-up cap on the torque cap (never accepts one that is not positive and finite).
+    pub allow_limits: bool,
 }
 
 impl Default for Options {
@@ -171,6 +173,7 @@ impl Default for Options {
             inertia_kg_m2: 0.02,
             hz: 1000.0,
             endpoints: None,
+            allow_limits: false,
         }
     }
 }
@@ -1163,6 +1166,13 @@ pub fn run<S: Site>(
     if let Err(e) = preconditions(&joints) {
         refuse(&mut report, "layout", e);
         return report;
+    }
+    if !opts.dry_run {
+        if let Some(why) = crate::safety::bringup_clamp_check(opts.torque_cap_nm, opts.allow_limits)
+        {
+            refuse(&mut report, "limits", why);
+            return report;
+        }
     }
     let scanned = site.rx().and_then(|mut bus| {
         let budget = *layout.buses.first().ok_or("the layout has no bus 0")?;
