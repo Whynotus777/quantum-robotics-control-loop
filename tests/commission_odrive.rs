@@ -8,6 +8,7 @@ use quantum_control_core::can::sim_odrive::{
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::commission::{run, Options, Report, Site};
 use quantum_control_core::sim::shared_plant;
+use std::time::Duration;
 
 struct Mem(MemHub);
 
@@ -27,7 +28,11 @@ impl Site for Mem {
 }
 
 /// The report and how many times the simulated drives' watchdogs expired during the run.
-fn commission_counting(drive_honours_watchdog: bool, endpoints: Option<&str>) -> (Report, u64) {
+fn commission_counting(
+    drive_honours_watchdog: bool,
+    endpoints: Option<&str>,
+    estimate_period: Duration,
+) -> (Report, u64) {
     let hub = MemHub::new();
     let drives = SimOdrive::spawn(
         hub.endpoint(),
@@ -35,6 +40,7 @@ fn commission_counting(drive_honours_watchdog: bool, endpoints: Option<&str>) ->
         shared_plant::<3>(0.02, 0.05),
         SimOdriveConfig {
             watchdog_endpoints: drive_honours_watchdog.then_some(SIM_WATCHDOG_ENDPOINTS),
+            estimate_period,
             ..SimOdriveConfig::default()
         },
     );
@@ -59,7 +65,12 @@ fn commission_counting(drive_honours_watchdog: bool, endpoints: Option<&str>) ->
 }
 
 fn commission(drive_honours_watchdog: bool, endpoints: Option<&str>) -> Report {
-    commission_counting(drive_honours_watchdog, endpoints).0
+    commission_counting(
+        drive_honours_watchdog,
+        endpoints,
+        SimOdriveConfig::default().estimate_period,
+    )
+    .0
 }
 
 #[test]
@@ -112,7 +123,11 @@ fn an_endpoint_file_of_another_build_is_refused_before_anything_is_written() {
 
 #[test]
 fn every_stage_feeds_a_200_ms_watchdog_so_only_the_silence_proof_trips_it() {
-    let (r, trips) = commission_counting(true, Some(&sim_flat_endpoints_json()));
+    let (r, trips) = commission_counting(
+        true,
+        Some(&sim_flat_endpoints_json()),
+        SimOdriveConfig::default().estimate_period,
+    );
     let all: Vec<_> = r.stages.iter().map(|s| (s.name, s.status.name())).collect();
     assert!(
         all.iter().all(|(_, s)| *s != "fail"),
@@ -121,4 +136,19 @@ fn every_stage_feeds_a_200_ms_watchdog_so_only_the_silence_proof_trips_it() {
     );
     // One expiry per joint, each the host-silence stage's own doing; a stage that left a drive unfed would add more.
     assert_eq!(trips, 3, "{all:?}");
+}
+
+#[test]
+fn drives_reporting_every_2_ms_are_commissioned_from_their_freshest_sample() {
+    let (r, _) = commission_counting(
+        true,
+        Some(&sim_flat_endpoints_json()),
+        Duration::from_millis(2),
+    );
+    let all: Vec<_> = r.stages.iter().map(|s| (s.name, s.status.name())).collect();
+    assert!(
+        all.iter().all(|(_, s)| *s != "fail"),
+        "{all:?} {}",
+        r.to_json()
+    );
 }

@@ -1097,10 +1097,19 @@ fn endpoints_lint(joints: &[&Joint], scanned: &Scan, json: &str) -> Stage {
 /// Reads in a row that find nothing new before an ODrive's 'latest' decides the backlog is empty: a read that stops at a fault report or a frame without a measurement (a heartbeat) leaves the sequence unchanged without the backlog being drained. Each empty read costs a bus timeout, which the other callers' virtual time cannot spare, so they use 1.
 const ODRIVE_IDLE_READS: usize = 4;
 
-/// The newest sample waiting on 'sensor' (a drive that streams feedback leaves a backlog behind a silence).
-fn latest(sensor: &mut impl SensorInput<1>, idle_reads: usize) -> Option<Sample<1>> {
+/// The newest sample waiting on 'sensor' (a drive that streams feedback leaves a backlog behind a silence). Once a sample is in hand it stops at 'budget', since a drive reporting every 2 ms delivers a new sample before the idle reads can add up and the freshest one is the one wanted.
+fn latest(
+    sensor: &mut impl SensorInput<1>,
+    idle_reads: usize,
+    clock: &impl Clock,
+    budget: Duration,
+) -> Option<Sample<1>> {
     let (mut last, mut idle): (Option<Sample<1>>, usize) = (None, 0);
+    let end = clock.now() + budget;
     for _ in 0..4000 {
+        if last.is_some() && clock.now() >= end {
+            break;
+        }
         match sensor.read() {
             Ok(s) if last.is_some_and(|l| l.sequence == s.sequence) => {
                 idle += 1;
@@ -1158,7 +1167,7 @@ fn silence_torque<S: Site, C: JointCodec + Copy>(
         next += period;
         clock.sleep_until(next, Duration::ZERO);
         motor.write(&[opts.torque_cap_nm / 2.0]).map_err(io)?;
-        if let Some(s) = latest(&mut sensor, idle_reads) {
+        if let Some(s) = latest(&mut sensor, idle_reads, &clock, period) {
             let start = *origin.get_or_insert(s.values[0]);
             before = s.velocities[0];
             if (s.values[0] - start).abs() > opts.window_rad {
@@ -1174,10 +1183,11 @@ fn silence_torque<S: Site, C: JointCodec + Copy>(
     }
     let silent = Duration::from_millis(u64::from(PROTECT_MS) * 3 + 100);
     clock.sleep_until(clock.now() + silent, Duration::ZERO);
-    let _ = latest(&mut sensor, idle_reads);
+    let _ = latest(&mut sensor, idle_reads, &clock, period * 5);
     motor.write(&[0.0]).map_err(io)?;
     clock.sleep_until(clock.now() + Duration::from_millis(10), Duration::ZERO);
-    let after = latest(&mut sensor, idle_reads).map_or(f64::NAN, |s| s.velocities[0]);
+    let after =
+        latest(&mut sensor, idle_reads, &clock, period * 5).map_or(f64::NAN, |s| s.velocities[0]);
     // Leave the joint at rest, so the drill that follows starts from standstill.
     let mut speed = after;
     for _ in 0..(5.0 * opts.hz) as usize {
@@ -1187,7 +1197,7 @@ fn silence_torque<S: Site, C: JointCodec + Copy>(
         next = clock.now() + period;
         clock.sleep_until(next, Duration::ZERO);
         motor.write(&[0.0]).map_err(io)?;
-        speed = latest(&mut sensor, idle_reads).map_or(speed, |s| s.velocities[0]);
+        speed = latest(&mut sensor, idle_reads, &clock, period).map_or(speed, |s| s.velocities[0]);
     }
     if speed.abs() >= STILL_RAD_S {
         return Err(format!(
