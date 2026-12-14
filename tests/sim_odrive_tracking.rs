@@ -61,7 +61,7 @@ fn config(tracking: Option<Tracking>) -> SimOdriveConfig {
 
 #[test]
 fn a_position_input_is_followed_to_the_target_and_reported() {
-    let (_sim, mut host, codec) = armed(config(Some(tracking())), ControlMode::Position);
+    let (sim, mut host, codec) = armed(config(Some(tracking())), ControlMode::Position);
     let (p, v) = drive_for(
         &mut host,
         &codec,
@@ -75,6 +75,11 @@ fn a_position_input_is_followed_to_the_target_and_reported() {
     assert!(
         (p - 1.0).abs() < 0.02 && v.abs() < 0.1,
         "at {p} rad, {v} rad/s"
+    );
+    let taken = sim.targets_followed();
+    assert!(
+        taken > 500,
+        "{taken} inputs taken up in 1.5 s of one a millisecond"
     );
 }
 

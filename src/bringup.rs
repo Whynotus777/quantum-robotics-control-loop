@@ -1,0 +1,276 @@
+//! The bench bring-up as one call over a real or simulated ODrive bus: bench check, commissioning, a jerk-limited synchronised three-axis move streamed at 1 kHz under the coordinated safe stop, and a rest check, run through the fail-closed [Sequence] so a failed stage stops everything after it and the report carries each stage's result, the tracking error and why the motion stopped.
+
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::bench::Sequence;
+use crate::bench_check;
+use crate::can::driver::{FaultPolicy, JointFaults};
+use crate::can::layout::Layout;
+use crate::can::odrive::{AxisState, ODrive};
+use crate::can::socket::{RxFilter, SocketBus};
+use crate::can::{CanMotor, CanSensor, ControlMode, FrameBus, JointCodec};
+use crate::commission::{self, Options, SocketSite, Verdict};
+use crate::events::spawn_logger;
+use crate::events_tap::{tap, ObservedMotor, ObservedSensor, Shared, Watch};
+use crate::supervisor::Limits;
+use crate::traits::{MotorOutput, SensorInput};
+use crate::trajectory::{Follower, JointLimits, Plan, Tuning};
+
+pub const AXES: usize = 3;
+/// Final position error (rad) within which the move counts as arrived.
+const ARRIVED_RAD: f64 = 0.05;
+/// Speed (rad/s) under which an axis counts as at rest.
+const REST_RAD_S: f64 = 0.05;
+/// Consecutive 1 ms cycles without feedback after which the host stops the axes itself.
+const SILENT_CYCLES: u32 = 50;
+
+pub struct Config {
+    pub iface: String,
+    pub layout: Layout,
+    /// Feedback frame ids that must be arriving before anything moves.
+    pub feedback: Vec<u32>,
+    /// Whether the bench check's timing findings fail the run.
+    pub enforce_timing: bool,
+    pub commission: Options,
+    pub target_rad: [f64; AXES],
+    pub limits: [JointLimits; AXES],
+}
+
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Buffer {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::ErrorKind::Other)?
+            .extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the move left: the largest error against the plan per axis, the final position and how the motion ended.
+struct Moved {
+    max_error_rad: [f64; AXES],
+    rms_error_rad: [f64; AXES],
+    final_rad: [f64; AXES],
+    final_speed_rad_s: [f64; AXES],
+    stop: String,
+}
+
+/// Runs the whole sequence; 'confirm' answers the commissioning prompts.
+pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
+    let mut seq = Sequence::new();
+    let mut moved: Option<Moved> = None;
+    seq.stage("bench_check", || {
+        bench_check::run(&cfg.iface, &cfg.feedback, cfg.enforce_timing)
+            .map(|r| r.lines().last().unwrap_or("").to_string())
+            .map_err(|f| f.join("; "))
+    });
+    seq.stage("commission", || {
+        let report = commission::run(
+            &SocketSite(cfg.iface.clone()),
+            &cfg.layout,
+            &cfg.commission,
+            &cfg.iface,
+            confirm,
+        );
+        if report.verdict() == Verdict::Pass {
+            return Ok(report.status_line());
+        }
+        let failed: Vec<String> = report
+            .stages
+            .iter()
+            .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
+            .map(|s| {
+                let joints: Vec<String> = s
+                    .joints
+                    .iter()
+                    .filter(|j| j.status.name() != "pass")
+                    .map(|j| format!("joint {} {}", j.joint, j.detail))
+                    .collect();
+                format!("{}: {} [{}]", s.name, s.detail, joints.join("; "))
+            })
+            .collect();
+        Err(format!("{} ({})", report.status_line(), failed.join("; ")))
+    });
+    seq.stage("move", || {
+        let (result, m) = motion(cfg);
+        moved = m;
+        result
+    });
+    if let Some(m) = &moved {
+        seq.set_stop_reason(m.stop.clone());
+    }
+    seq.stage("safe_stop", || match &moved {
+        Some(m) if m.final_speed_rad_s.iter().all(|v| v.abs() < REST_RAD_S) => Ok(format!(
+            "all axes at rest, speeds {:?} rad/s",
+            m.final_speed_rad_s
+        )),
+        Some(m) => Err(format!(
+            "axes still moving: {:?} rad/s",
+            m.final_speed_rad_s
+        )),
+        None => Err("no move to stop".into()),
+    });
+    seq
+}
+
+/// The move: arm the axes in position mode, stream the jerk-limited plan at 1 kHz under the supervisor, then idle the axes. Err carries the reason; the second value is what was measured, when anything moved.
+fn motion(cfg: &Config) -> (Result<String, String>, Option<Moved>) {
+    match stream(cfg) {
+        Ok(m) => {
+            let off = (0..AXES)
+                .map(|j| (m.final_rad[j] - cfg.target_rad[j]).abs())
+                .fold(0.0, f64::max);
+            let report = format!(
+                "arrived within {off:.4} rad; max tracking error rad {:?}, rms {:?}; final speed rad/s {:?}",
+                m.max_error_rad.map(|e| (e * 1e4).round() / 1e4),
+                m.rms_error_rad.map(|e| (e * 1e4).round() / 1e4),
+                m.final_speed_rad_s.map(|e| (e * 1e4).round() / 1e4)
+            );
+            let result = if m.stop != "completed" {
+                Err(format!("stopped early ({}); {report}", m.stop))
+            } else if off > ARRIVED_RAD {
+                Err(format!("missed the target by {off:.4} rad; {report}"))
+            } else {
+                Ok(report)
+            };
+            (result, Some(m))
+        }
+        Err(e) => (Err(e), None),
+    }
+}
+
+fn stream(cfg: &Config) -> Result<Moved, String> {
+    let nodes: [u8; AXES] = std::array::from_fn(|j| cfg.layout.joints[j].id);
+    let codec = ODrive::<AXES>::new(nodes).map_err(str::to_string)?;
+    let any = [RxFilter { id: 0, mask: 0 }];
+    let mut setup =
+        SocketBus::open(&cfg.iface, &any).map_err(|e| format!("cannot open {}: {e}", cfg.iface))?;
+    for j in 0..AXES {
+        let frames = std::iter::once(codec.clear_errors(j))
+            .chain(codec.arm_frames(j, ControlMode::Position));
+        for f in frames {
+            setup.send(&f).map_err(|e| e.kind.to_string())?;
+        }
+    }
+    drop(setup);
+    let filters: Vec<RxFilter> = codec
+        .feedback_filters()
+        .into_iter()
+        .map(|(id, mask)| RxFilter { id, mask })
+        .collect();
+    let (sensor_bus, motor_bus) =
+        SocketBus::open_pair(&cfg.iface, &filters).map_err(|e| e.to_string())?;
+    let faults = JointFaults::default();
+    let inner = CanSensor::<_, _, AXES>::new(sensor_bus, codec, Duration::from_millis(50))
+        .with_feedback_timeout(Duration::from_millis(50))
+        .with_fault_policy(FaultPolicy::AxisGroups([0, 1, 2]), faults.clone())
+        .observe();
+    let buffer = Buffer::default();
+    let (sink, logger) = spawn_logger(buffer.clone(), 8192);
+    let shared = Shared::<AXES>::new(sink, Watch::default());
+    let mut sensor = ObservedSensor::new(inner, shared.clone(), tap);
+    let mut motor = ObservedMotor::new(
+        CanMotor::<_, _, AXES>::new(motor_bus, codec)
+            .with_modes([ControlMode::Position; AXES])
+            .with_faults(faults),
+        shared.clone(),
+    )
+    .with_safe_stop(Limits {
+        decel_rad_s2: [3.0; AXES],
+        modes: [ControlMode::Position; AXES],
+        inertia_kg_m2: [0.02; AXES],
+        period_s: 1e-3,
+    })
+    .map_err(|e| format!("safe stop: {e:?}"))?;
+    let start = loop {
+        let _ = motor.write(&[0.0; AXES]);
+        thread::sleep(Duration::from_millis(1));
+        if let Ok(s) = sensor.read() {
+            break s;
+        }
+    };
+    let plan = Plan::trapezoid(&cfg.limits, start.values, cfg.target_rad).map_err(|e| {
+        format!(
+            "plan from measured start {:?} rad to {:?}: {e:?}",
+            start.values, cfg.target_rad
+        )
+    })?;
+    let reference = plan.clone();
+    let total_s = plan.duration_s();
+    let tuning = Tuning {
+        kp: 0.0,
+        kd: 0.0,
+        inertia_kg_m2: 0.02,
+        breach_rad: 0.3,
+    };
+    let mut follower = Follower::new(
+        plan,
+        [ControlMode::Position; AXES],
+        [tuning; AXES],
+        shared,
+        50,
+    );
+    let (t0, mut next, mut cursor, mut silent) = (Instant::now(), Instant::now(), 0, 0u32);
+    let (mut last, mut max_error, mut sum_sq, mut n, mut stop) = (
+        start,
+        [0.0f64; AXES],
+        [0.0f64; AXES],
+        0u32,
+        "completed".to_string(),
+    );
+    while t0.elapsed().as_secs_f64() < total_s + 0.5 {
+        let _ = motor.write(&follower.step(&last));
+        next += Duration::from_millis(1);
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+        match sensor.read() {
+            Ok(s) => {
+                silent = 0;
+                last = s;
+                let want = reference.sample(t0.elapsed().as_secs_f64().min(total_s), &mut cursor);
+                for (j, e) in max_error.iter_mut().enumerate() {
+                    let err = (s.values[j] - want.position[j]).abs();
+                    *e = e.max(err);
+                    sum_sq[j] += err * err;
+                }
+                n += 1;
+            }
+            Err(_) => {
+                silent += 1;
+                if silent >= SILENT_CYCLES {
+                    let _ = motor.emergency_stop();
+                    stop = "comm_loss".into();
+                    break;
+                }
+            }
+        }
+    }
+    for j in 0..AXES {
+        let _ = codec.set_axis_state(j, AxisState::Idle);
+    }
+    drop((sensor, motor, follower));
+    let _ = logger.join();
+    let text =
+        String::from_utf8(buffer.0.lock().map_err(|_| "log poisoned")?.clone()).unwrap_or_default();
+    let engaged = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|l| l["event"] == "supervisor" && l["phase"] == "engaged");
+    if let Some(e) = engaged {
+        stop = e["trigger"].as_str().unwrap_or("supervisor").to_string();
+    }
+    Ok(Moved {
+        max_error_rad: max_error,
+        rms_error_rad: sum_sq.map(|q| (q / f64::from(n.max(1))).sqrt()),
+        final_rad: last.values,
+        final_speed_rad_s: last.velocities,
+        stop,
+    })
+}

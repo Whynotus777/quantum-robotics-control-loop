@@ -147,6 +147,8 @@ struct Shared {
     heartbeats: AtomicU64,
     dropped: AtomicU64,
     applied: AtomicU64,
+    /// Position and velocity inputs the drives' own loops took up.
+    followed: AtomicU64,
     /// Watchdog expiries so far (an enabled watchdog that timed out on an axis in closed loop).
     watchdog_trips: AtomicU64,
     /// Bit i set once axis i has sent an estimate (first word) and a heartbeat (second).
@@ -205,6 +207,7 @@ impl SimOdrive {
             heartbeats: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             applied: AtomicU64::new(0),
+            followed: AtomicU64::new(0),
             watchdog_trips: AtomicU64::new(0),
             reported: [AtomicU64::new(0), AtomicU64::new(0)],
         });
@@ -255,6 +258,11 @@ impl SimOdrive {
     }
 
     /// How many times a watchdog expired so far.
+    /// Position and velocity inputs taken up so far, by any axis (one per host frame): how far into a streamed move the drives are.
+    pub fn targets_followed(&self) -> u64 {
+        self.shared.followed.load(Relaxed)
+    }
+
     pub fn watchdog_trips(&self) -> u64 {
         self.shared.watchdog_trips.load(Relaxed)
     }
@@ -692,7 +700,10 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 self.shared.applied.fetch_add(1, Relaxed);
                 self.drive();
             }
-            Reaction::Target => self.track(),
+            Reaction::Target => {
+                self.shared.followed.fetch_add(1, Relaxed);
+                self.track();
+            }
             Reaction::Idled => self.drive(),
             Reaction::Estop => {
                 self.shared.estop_at.lock().expect("estop_at")[i].get_or_insert_with(Instant::now);
