@@ -30,3 +30,21 @@ One page, run in this order from the repo root with the drives on can0 (1 Mbit/s
 - Does your e-stop circuit make the drive go silent, or report an undervoltage first, and does it cut the logic supply too? The check accepts either.
 - The step 3 layout homes every axis by index: is the encoder index wired on all three? Drop `home=index` from an axis whose encoder has none.
 - Any other firmware than 0.6.12 or 0.6.12-1 stops at step 4; it needs its own endpoints file and a deliberate change to the gate.
+
+
+## Homing stage (between commission and move)
+
+The 'home' stage gives every joint a homed reference before the move, and the move refuses to start more than 0.1 rad from it. The first joint that cannot home fails the stage and skips everything after it. The JSON stage detail has one line per joint: the method, the position the joint reads afterwards, the offset found and the time taken.
+
+| Drive | Layout | What the stage does |
+|---|---|---|
+| ODrive | 'home=index' | clears the latched e-stop, runs the encoder-index search, reports the position after it |
+| ODrive | 'home=stop' | presses slowly toward the stop at 'home_torque' under the 'home_speed' cap, takes the stop when the joint is below 0.02 rad/s for 'home_dwell' ms (default 250) with its measured current at 80 % of the cap or more (a drive that streams no current is judged on speed alone), backs off 'home_backoff' rad (default 0.05) and takes that as home; it aborts after 'home_travel' rad (default 2) without a stop, at 'home_timeout', or above 1.5 times the torque cap |
+| ODrive | 'home=current' | takes the current position |
+| CiA 402 | 'home_method=<n>' | mode of operation 6, method n in 0x6098, the power state machine up to Operation enabled, the start bit; waits for homing attained and target reached, fails on the homing-error bit or at 'home_timeout' |
+
+Measured current needs the drive to stream Get_Iq: the firmware's 'iq_msg_rate_ms' endpoint id (from its flat-endpoint file) goes in 'bringup::Config::iq'.
+
+### Why the offset is not the distance from a cold start
+
+The offset is the change in the joint's reading across the stage: the position after homing minus the position just before it. Commissioning has already run its own index search and its jog and safe-stop drills on the same axes, so by the time the stage runs the joints are not where they started: an ODrive axis is parked at its index by commissioning's search and then moved by the drills, and the stage's second search brings it back, so the offset is the drills' displacement (about -1.04 rad in the simulation), not the distance from an unknown power-up position. A search from a true unknown position would need the stage to run before the commissioning drills or on a freshly powered axis. Until then, read 'position' (the reference the move starts from) as the result and the offset as how far the drills left the axis from it.
