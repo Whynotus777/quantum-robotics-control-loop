@@ -27,7 +27,7 @@ fn home(stop: Option<f64>) -> Result<Vec<home_stage::Homed>, String> {
         },
     );
     let layout = Layout::parse(&format!(
-        "layout 2\nloop_hz 250\ndetection fast1k\nbus 0 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 home=stop home_dir=1 home_speed=0.3 home_torque=0.3 home_timeout=15 home_travel=1.2 home_backoff={BACKOFF_RAD}\n"
+        "layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 home=stop home_dir=1 home_speed=0.3 home_torque=0.3 home_timeout=15 home_travel=1.2 home_backoff={BACKOFF_RAD}\n"
     ))
     .expect("layout");
     home_stage::run(&ifname(), &layout)
