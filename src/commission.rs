@@ -587,7 +587,7 @@ impl<S: Site> Jog<'_, S> {
             .wait_for_feedback(Duration::from_secs(2))
             .map_err(|e| format!("no feedback: {}", e.kind))?;
         let last = LastWrite::new(clock.now());
-        // Several reads per cycle (other drives' frames share each read's wait), cut at the read budget so frames still arriving cost stale data, not an overrun; the stale limit stays FEEDBACK_STALE_S because an ODrive reports only every 10 ms.
+        // Several reads per cycle (other drives' frames share each read's wait), cut at the read budget so frames still arriving cost stale data, not an overrun; the stale limit then follows the drive's measured feedback period (read_budget::stale_limit).
         let sensor = crate::read_budget::Budgeted {
             inner: sensor,
             clock: self.site.clock(),
@@ -629,6 +629,7 @@ impl<S: Site> Jog<'_, S> {
         // A CiA 402 drive holds torque until it is enabled, and a loaded host can take longer than the arming settle to get it there: wait, holding zero, rather than jog a drive that cannot move.
         let mut next = clock.now();
         let (mut ready_for, mut why) = (0, String::new());
+        let mut feedback = crate::read_budget::FeedbackPeriod::default();
         for _ in 0..(READY_WITHIN_S * o.hz) as usize {
             let state = codec.readiness(0);
             ready_for = if state.is_ok() { ready_for + 1 } else { 0 };
@@ -638,7 +639,13 @@ impl<S: Site> Jog<'_, S> {
             next += Duration::from_secs_f64(1.0 / o.hz);
             clock.sleep_until(next, Duration::ZERO);
             motor.write(&[0.0]).map_err(io)?;
-            let read = guard.read().err().map_or("feedback", |e| e.kind);
+            let read = match guard.read() {
+                Ok(s) => {
+                    feedback.observe(s.captured_at);
+                    "feedback"
+                }
+                Err(e) => e.kind,
+            };
             why = format!("{}; last read: {read}", state.err().unwrap_or_default());
         }
         if ready_for == 0 {
@@ -653,7 +660,8 @@ impl<S: Site> Jog<'_, S> {
             guard,
             &mut motor,
             &plan,
-            Duration::from_secs_f64(FEEDBACK_STALE_S),
+            // The drive's own reporting rate sets how long silence may last, measured from the frames of the readiness wait above.
+            crate::read_budget::stale_limit(Duration::from_secs_f64(1.0 / o.hz), feedback.period()),
         )
         .map_err(|r| format!("refused before moving: {r:?}"))?;
         if let (Some(before), Some(after)) = (before, crate::hostload::HostLoad::now()) {
