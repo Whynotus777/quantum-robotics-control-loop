@@ -30,6 +30,18 @@ if [ "${COMMISSION_E2E:-1}" = 1 ]; then
   cargo test -q --release --features socketcan --test commission_stages_vcan -- --ignored --test-threads=1 --nocapture || exit 1
 fi
 
+# The bench bring-up check against the simulated drive (frames heard, host costs measured, timing reported not enforced on a shared runner) and against a bus with no drive, which must fail naming the silence. The stress loop skips it (BENCH_CHECK=0).
+if [ "$(printenv BENCH_CHECK || echo 1)" = 1 ]; then
+  target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds 12 &
+  drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
+  out="$(target/release/examples/bench_check --can "$CAN_IF" --timing report)" || { echo "$out" >&2; kill "$drive" 2>/dev/null || true; echo "FAIL: bench_check on the simulated drive" >&2; exit 1; }
+  echo "$out"; grep -q '^  id 0x' <<<"$out" && grep -q '^PASS' <<<"$out" || { echo "FAIL: bench_check heard no frames or did not pass" >&2; exit 1; }
+  kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
+  if err="$(target/release/examples/bench_check --can "$CAN_IF2" --timing report 2>&1)"; then echo "FAIL: bench_check passed on a bus with no drive" >&2; exit 1; fi
+  grep -q "no frame on $CAN_IF2" <<<"$err" || { echo "$err" >&2; echo "FAIL: bench_check did not name the silent bus" >&2; exit 1; }
+  echo "OK: bench_check over $CAN_IF (passes) and $CAN_IF2 (fails, silent)"
+fi
+
 [ "${VCAN_DEMOS:-1}" = 1 ] || exit 0
 
 # The same loop against each vendor's simulated drive: the vendor-neutral layout, CubeMars AK (MIT mode) and MyActuator RMD-X.
@@ -126,18 +138,6 @@ print("operator reset: granted while healthy, refused while axis 0 is faulted")
 PY
 rm -f "$log"
 echo "OK: stdin reset over $CAN_IF"
-
-# The bench bring-up check against the simulated drive (frames heard, host costs measured, timing reported not enforced on a shared runner) and against a bus with no drive, which must fail naming the silence. The stress loop skips it (BENCH_CHECK=0).
-if [ "$(printenv BENCH_CHECK || echo 1)" = 1 ]; then
-  target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds 12 &
-  drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
-  out="$(target/release/examples/bench_check --can "$CAN_IF" --timing report)" || { echo "$out" >&2; kill "$drive" 2>/dev/null || true; echo "FAIL: bench_check on the simulated drive" >&2; exit 1; }
-  echo "$out"; grep -q '^  id 0x' <<<"$out" && grep -q '^PASS' <<<"$out" || { echo "FAIL: bench_check heard no frames or did not pass" >&2; exit 1; }
-  kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
-  if err="$(target/release/examples/bench_check --can "$CAN_IF2" --timing report 2>&1)"; then echo "FAIL: bench_check passed on a bus with no drive" >&2; exit 1; fi
-  grep -q "no frame on $CAN_IF2" <<<"$err" || { echo "$err" >&2; echo "FAIL: bench_check did not name the silent bus" >&2; exit 1; }
-  echo "OK: bench_check over $CAN_IF (passes) and $CAN_IF2 (fails, silent)"
-fi
 
 # Commissioning with the operator confirm typed on stdin (the other runs use --yes): the report must say so and every stage must pass against the simulated CiA 402 drives.
 target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds 30 &
