@@ -226,6 +226,12 @@ fn run_cia402(
 static EVENT_LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static SAFE_STOP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 static EVENT_HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+/// Registers the event-log state for the operator's typed reset without keeping it alive, so the logger thread can finish once the run drops its own handles.
+#[cfg(feature = "socketcan")]
+fn register_operator(shared: &std::sync::Arc<quantum_control_core::events_tap::Shared<JOINTS>>) {
+    let _ = OPERATOR_SHARED.set(std::sync::Arc::downgrade(shared));
+}
+
 /// The event-log state the operator's typed reset talks to, set once the event log or safe stop is running; weak, so this static never keeps the log's sink open and the logger thread can finish at exit.
 #[cfg(feature = "socketcan")]
 static OPERATOR_SHARED: std::sync::OnceLock<
@@ -363,7 +369,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 ..Watch::default()
             },
         );
-        let _ = OPERATOR_SHARED.set(std::sync::Arc::downgrade(&shared));
+        register_operator(&shared);
         let within = cfg.period() * Watch::default().stale_cycles;
         let mut sensor = ObservedSensor::new(
             sensor.observe(),
@@ -919,5 +925,32 @@ fn main() {
             s.stale_feedback,
             s.estop_seen
         );
+    }
+}
+
+/// The operator's registration must not keep the event-log sink open: once the run drops its handles, the logger thread ends and joins within a bounded time.
+#[cfg(all(test, feature = "socketcan"))]
+mod operator_registration_tests {
+    use super::*;
+
+    #[test]
+    fn the_logger_thread_joins_after_the_run_with_the_operator_registered() {
+        let (sink, logger) = quantum_control_core::events::spawn_logger(std::io::sink(), 64);
+        let shared =
+            quantum_control_core::events_tap::Shared::<JOINTS>::new(sink, Default::default());
+        register_operator(&shared);
+        assert!(OPERATOR_SHARED
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some());
+        drop(shared);
+        let (done, joined) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = logger.join();
+            let _ = done.send(());
+        });
+        joined
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the logger thread did not finish: something still holds the event-log sink");
     }
 }
