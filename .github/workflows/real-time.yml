@@ -127,6 +127,9 @@ jobs:
 
   real-time:
     name: SCHED_FIFO, 1 kHz
+    # Starts once the vcan gate is done: its busy-loop rig would otherwise share the host with the gating shards.
+    needs: vcan-gate
+    if: always()
     runs-on: ubuntu-latest
     # Wall-clock numbers on a shared runner can flake, so this job informs and does not gate.
     continue-on-error: true
