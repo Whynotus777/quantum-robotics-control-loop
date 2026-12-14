@@ -170,6 +170,7 @@ fn stream(cfg: &Config) -> Result<Moved, String> {
         SocketBus::open_pair(&cfg.iface, &filters).map_err(|e| e.to_string())?;
     let faults = JointFaults::default();
     let inner = CanSensor::<_, _, AXES>::new(sensor_bus, codec, Duration::from_millis(50))
+        .with_feedback_timeout(Duration::from_millis(50))
         .with_fault_policy(FaultPolicy::AxisGroups([0, 1, 2]), faults.clone())
         .observe();
     let buffer = Buffer::default();
