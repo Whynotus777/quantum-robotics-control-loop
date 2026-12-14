@@ -96,4 +96,9 @@ fn the_host_load_line_carries_per_cpu_steal_softirq_and_net_rx_as_json() {
     assert_eq!(v["softirq_ticks"].as_array().unwrap().len(), cpus);
     assert_eq!(v["net_rx"].as_array().unwrap().len(), cpus);
     assert_eq!(v["pinned_cpu"], 3);
+    assert!(v["involuntary_switches"].is_u64(), "{line}");
+    assert!(
+        v["thread_run_delay_us"].is_u64() || v["thread_run_delay_us"].is_null(),
+        "{line}"
+    );
 }

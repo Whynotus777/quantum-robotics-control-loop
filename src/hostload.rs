@@ -8,6 +8,10 @@ pub struct HostLoad {
     steal_ticks: Vec<u64>,
     softirq_ticks: Vec<u64>,
     net_rx: Vec<u64>,
+    /// Nanoseconds the calling thread spent waiting for a CPU while runnable (/proc/thread-self/schedstat), None where the kernel does not keep it.
+    run_delay_ns: Option<u64>,
+    /// Involuntary context switches of the calling thread, None where /proc does not say.
+    involuntary: Option<u64>,
 }
 
 impl HostLoad {
@@ -35,10 +39,27 @@ impl HostLoad {
             .skip(1)
             .filter_map(|v| v.parse().ok())
             .collect();
+        let schedstat: Vec<u64> = std::fs::read_to_string("/proc/thread-self/schedstat")
+            .map(|t| {
+                t.split_whitespace()
+                    .filter_map(|v| v.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let run_delay_ns = (schedstat.len() == 3 && schedstat[2] > 0).then(|| schedstat[1]);
+        let involuntary = std::fs::read_to_string("/proc/thread-self/status")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("nonvoluntary_ctxt_switches:"))
+                    .and_then(|v| v.trim().parse().ok())
+            });
         Some(Self {
             steal_ticks,
             softirq_ticks,
             net_rx,
+            run_delay_ns,
+            involuntary,
         })
     }
 
@@ -54,7 +75,7 @@ impl HostLoad {
             a.iter().zip(b).map(|(x, y)| x.saturating_sub(*y)).collect()
         };
         format!(
-            r#"{{"ts":{:.3},"event":"jog_host","ok":{ok},"pinned_cpu":{},"steal_ticks":{},"softirq_ticks":{},"net_rx":{},"wake_max_all_us":{:.0},"longest_overrun_streak":{},"lateness_hist":{}}}"#,
+            r#"{{"ts":{:.3},"event":"jog_host","ok":{ok},"pinned_cpu":{},"steal_ticks":{},"softirq_ticks":{},"net_rx":{},"wake_max_all_us":{:.0},"longest_overrun_streak":{},"lateness_hist":{},"thread_run_delay_us":{},"involuntary_switches":{}}}"#,
             epoch_s(),
             pinned_cpu.map_or("null".to_string(), |c| c.to_string()),
             arr(&diff(&self.steal_ticks, &before.steal_ticks)),
@@ -63,6 +84,13 @@ impl HostLoad {
             timing.wake_max_all_us,
             timing.longest_overrun_streak,
             arr(&timing.lateness),
+            self.run_delay_ns
+                .zip(before.run_delay_ns)
+                .map_or("null".to_string(), |(a, b)| (a.saturating_sub(b) / 1000)
+                    .to_string()),
+            self.involuntary
+                .zip(before.involuntary)
+                .map_or("null".to_string(), |(a, b)| a.saturating_sub(b).to_string()),
         )
     }
 }
