@@ -204,6 +204,11 @@ impl<R> SocketBus<R> {
         self.recovery.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// What the operator's typed "reset" does to the bus: None if no bus-off is outstanding, otherwise whether the re-enable was granted (only after the controller's restart). Nothing but the operator calls this.
+    pub fn operator_reset(&self) -> Option<bool> {
+        (self.bus_recovery() != BUS_OK).then(|| self.reenable_after_bus_off())
+    }
+
     /// Lets commands through again after a bus-off, only once the controller has reported its restart; returns false and changes nothing otherwise. The caller is the operator's explicit re-enable, never the loop itself.
     pub fn reenable_after_bus_off(&self) -> bool {
         self.recovery
@@ -438,7 +443,7 @@ mod tests {
     use super::*;
 
     /// Sends one raw frame, with whatever id bits the test needs, to the other end of a socketpair.
-    fn send_raw(to: &SocketBus<Pair>, can_id: u32) {
+    pub(super) fn send_raw(to: &SocketBus<Pair>, can_id: u32) {
         let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
         raw.can_id = can_id;
         raw.can_dlc = 8;
@@ -507,5 +512,32 @@ mod tests {
         assert!(commander.reenable_after_bus_off());
         assert_eq!(sensor.bus_recovery(), BUS_OK);
         assert!(commander.send(&frame()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod operator_tests {
+    use super::*;
+
+    /// The operator's reset does nothing while the bus is fine, is refused while the bus-off has not been followed by a restart, and re-enables only after the restart; reading frames never re-enables.
+    #[test]
+    fn the_operator_reset_re_enables_only_after_the_restart_and_nothing_does_it_automatically() {
+        let (mut sensor, peer) = SocketBus::pair().unwrap();
+        assert_eq!(sensor.operator_reset(), None);
+        tests::send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_BUSOFF);
+        assert!(sensor.recv(Duration::from_millis(50)).is_err());
+        assert_eq!(sensor.operator_reset(), Some(false));
+        tests::send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_RESTARTED);
+        for _ in 0..3 {
+            let _ = sensor.recv(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sensor.bus_recovery(),
+            BUS_RESTARTED,
+            "no automatic re-enable"
+        );
+        assert_eq!(sensor.operator_reset(), Some(true));
+        assert_eq!(sensor.bus_recovery(), BUS_OK);
+        assert_eq!(sensor.operator_reset(), None);
     }
 }

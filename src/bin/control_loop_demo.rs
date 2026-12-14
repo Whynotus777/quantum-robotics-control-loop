@@ -295,6 +295,8 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     }
     // The motor transmits through the sensor's own socket, so the sensor never hears the host's commands (AK commands share the reply id).
     let mut motor_bus = motor_bus;
+    // A handle for the operator's stdin thread, sharing the bus-off latch with the motor's handle.
+    let operator_bus = motor_bus.try_clone().ok();
     if arm {
         arm_all(&mut motor_bus, &codec, controller.modes());
     }
@@ -338,17 +340,22 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 ..Watch::default()
             },
         );
-        if safe_stop.is_some() {
-            // Typing "reset" asks for the operator reset; the motor grants it only when every joint is healthy and reporting.
-            let shared = shared.clone();
-            std::thread::spawn(move || {
-                for line in std::io::stdin().lines().map_while(Result::ok) {
-                    if line.trim() == "reset" {
-                        shared.request_reset();
+        // Typing "reset" asks for the operator reset; the motor grants it only when every joint is healthy and reporting. The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
+        let operator_shared = shared.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                if line.trim() == "reset" {
+                    operator_shared.request_reset();
+                    match operator_bus.as_ref().and_then(|bus| bus.operator_reset()) {
+                        Some(true) => eprintln!("bus re-enable after bus-off: granted"),
+                        Some(false) => eprintln!(
+                            "bus re-enable after bus-off: refused: the controller has not reported its restart"
+                        ),
+                        None => {}
                     }
                 }
-            });
-        }
+            }
+        });
         let within = cfg.period() * Watch::default().stale_cycles;
         let mut sensor = ObservedSensor::new(
             sensor.observe(),
