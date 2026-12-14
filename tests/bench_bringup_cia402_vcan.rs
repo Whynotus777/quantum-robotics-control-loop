@@ -43,8 +43,7 @@ fn config() -> Config {
             ..Options::default()
         },
         iq: None,
-        // The simulated servo's homing sets its position object, not the plant the TPDOs report, so the axes sit away from the homed position when the move starts; search-first skips that proximity check.
-        search_first: true,
+        search_first: false,
         target_rad: [0.8, -0.4, 0.5],
         limits: [JointLimits {
             min_rad: -3.0,

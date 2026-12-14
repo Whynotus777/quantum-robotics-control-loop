@@ -284,6 +284,10 @@ pub trait DriveSide {
     fn respond(&self, _f: &Frame) -> Option<Frame> {
         None
     }
+    /// Positions (rad) the drive set its joints to since the last ask, for a simulated drive whose homing moves the mechanism with it; none by default.
+    fn placements(&self) -> Vec<(usize, f64)> {
+        Vec::new()
+    }
     /// A second frame sent just before the feedback frame, for a vendor that spreads one measurement over two.
     fn encode_aux(&self, _joint: usize, _fb: &JointFeedback) -> Option<Frame> {
         None

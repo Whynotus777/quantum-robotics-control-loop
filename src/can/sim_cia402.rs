@@ -141,6 +141,8 @@ pub struct SimCia402<const N: usize> {
     ids: [u8; N],
     units: [Units; N],
     inner: Arc<Mutex<Inner<N>>>,
+    /// Where homing put each joint since the plant was last told ([DriveSide::placements]).
+    placed: Arc<Mutex<Vec<(usize, f64)>>>,
 }
 
 /// The device type of a CiA 402 drive: profile 402, servo drive.
@@ -171,6 +173,7 @@ impl<const N: usize> SimCia402<N> {
         Self {
             ids,
             units,
+            placed: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 axes: std::array::from_fn(|_| axis()),
                 synced: false,
@@ -310,6 +313,7 @@ impl<const N: usize> SimCia402<N> {
                                 (Some(at), Some(1..=35)) if !a.home_fault => {
                                     a.position_obj = (at * pos_per_rad) as i32;
                                     a.home_attained = true;
+                                    self.placed.lock().expect("sim").push((axis, at));
                                 }
                                 _ => a.home_error = true,
                             }
@@ -403,6 +407,10 @@ impl<const N: usize> DriveSide for SimCia402<N> {
         let node = (f.id & 0x7F) as u8;
         let axis = self.ids.iter().position(|&i| i == node)?;
         Some(self.sdo(axis, node, f))
+    }
+
+    fn placements(&self) -> Vec<(usize, f64)> {
+        std::mem::take(&mut *self.placed.lock().expect("sim"))
     }
 
     fn feedback_due(&self) -> bool {

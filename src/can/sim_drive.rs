@@ -106,6 +106,9 @@ impl<const N: usize> SimDrive<N> {
             .last_tick
             .replace(now)
             .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        for (j, rad) in self.side.placements().into_iter().filter(|p| p.0 < N) {
+            self.motor.0.lock().expect("plant poisoned").place(j, rad);
+        }
         let mut heard = [false; N];
         for msg in commands {
             if let DriveMsg::Command(j, c) = msg {

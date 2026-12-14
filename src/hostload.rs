@@ -129,3 +129,52 @@ impl HostLoad {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(steal: u64, softirq: u64, run_delay_ns: Option<u64>) -> HostLoad {
+        HostLoad {
+            steal_ticks: vec![steal, 0],
+            softirq_ticks: vec![0, softirq],
+            net_rx: vec![0, 0],
+            run_delay_ns,
+            involuntary: Some(0),
+        }
+    }
+
+    fn timing(late_wakes: u64) -> StatsSummary {
+        StatsSummary {
+            lateness: [1385, 1, 0, 0, late_wakes],
+            wake_max_all_us: 5813.0,
+            ..StatsSummary::default()
+        }
+    }
+
+    #[test]
+    fn one_late_wake_with_an_idle_host_fits_a_host_stall_and_anything_else_does_not() {
+        let before = load(10, 20, Some(1_000_000));
+        let verdict = |after: HostLoad, late| after.stall_brief(&before, &timing(late));
+        let fits = verdict(load(10, 20, Some(1_025_000)), 1);
+        assert!(fits.contains("fits a host stall"), "{fits}");
+        assert!(fits.contains("run delay 25 us"), "{fits}");
+        assert!(
+            fits.contains("1 wake(s) of 1 ms or more (worst 5813 us)"),
+            "{fits}"
+        );
+        for (name, brief) in [
+            ("steal", verdict(load(11, 20, Some(1_025_000)), 1)),
+            ("softirq", verdict(load(10, 21, Some(1_025_000)), 1)),
+            ("run delay", verdict(load(10, 20, Some(6_000_000)), 1)),
+            ("unknown run delay", verdict(load(10, 20, None), 1)),
+            ("two late wakes", verdict(load(10, 20, Some(1_025_000)), 2)),
+            ("no late wake", verdict(load(10, 20, Some(1_025_000)), 0)),
+        ] {
+            assert!(
+                brief.contains("does NOT fit a host stall"),
+                "{name}: {brief}"
+            );
+        }
+    }
+}
