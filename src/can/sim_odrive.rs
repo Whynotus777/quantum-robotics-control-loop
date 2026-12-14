@@ -247,12 +247,12 @@ impl SimOdrive {
         set_bit(&self.shared.mute_heartbeats, axis, mute);
     }
 
-    /// When the first Estop frame reached any axis.
+    /// When the latest Estop frame reached the earliest axis.
     pub fn estop_received_at(&self) -> Option<Instant> {
         self.estop_times().into_iter().flatten().min()
     }
 
-    /// When the first Estop frame reached each axis.
+    /// When the latest Estop frame reached each axis.
     pub fn estop_times(&self) -> Vec<Option<Instant>> {
         self.shared.estop_at.lock().expect("estop_at").clone()
     }
@@ -706,7 +706,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             }
             Reaction::Idled => self.drive(),
             Reaction::Estop => {
-                self.shared.estop_at.lock().expect("estop_at")[i].get_or_insert_with(Instant::now);
+                self.shared.estop_at.lock().expect("estop_at")[i] = Some(Instant::now());
                 self.drive();
             }
         }

@@ -125,7 +125,9 @@ impl<const N: usize> SimMotor<N> {
         self.damping
     }
 
-    pub fn velocity(&self) -> [f64; N] {
+    /// The true speeds now: the plant is integrated up to the present first, since it only moves when something reads or writes it.
+    pub fn velocity(&mut self) -> [f64; N] {
+        self.integrate(self.now());
         self.velocity
     }
 

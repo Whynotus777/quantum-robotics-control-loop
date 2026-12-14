@@ -110,8 +110,9 @@ fn bring_up_with_rest(
             let end = Instant::now() + Duration::from_secs(60);
             while !done.load(Ordering::SeqCst) && Instant::now() < end {
                 if sim.targets_followed() >= inputs {
+                    let muted_at = Instant::now();
                     (0..3).for_each(|i| sim.mute_estimates(i, true));
-                    return Some(rest_after_estop(&sim, &plant));
+                    return Some(rest_after_estop(&sim, &plant, muted_at));
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -127,12 +128,14 @@ fn bring_up_with_rest(
 }
 
 /// Waits for the host's e-stop to reach the drives, then follows the plant's speeds until every axis is at rest (or 5 s pass).
-fn rest_after_estop(sim: &SimOdrive, plant: &Arc<Mutex<SimMotor<3>>>) -> Rest {
-    let speeds = || plant.lock().map_or([f64::NAN; 3], |p| p.velocity());
+fn rest_after_estop(sim: &SimOdrive, plant: &Arc<Mutex<SimMotor<3>>>, muted_at: Instant) -> Rest {
+    let speeds = || plant.lock().map_or([f64::NAN; 3], |mut p| p.velocity());
     let give_up = Instant::now() + Duration::from_secs(5);
     let at = loop {
-        if let Some(at) = sim.estop_received_at() {
-            break at;
+        // Every axis's latest e-stop, so the one commissioning's drill sent earlier does not count.
+        let stops = sim.estop_times();
+        if stops.iter().all(|s| s.is_some_and(|s| s >= muted_at)) {
+            break stops.into_iter().flatten().min().unwrap_or(muted_at);
         }
         if Instant::now() > give_up {
             return Rest {
