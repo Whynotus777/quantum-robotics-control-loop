@@ -10,6 +10,7 @@ use crate::can::cia402::{
     config_writes, configure, read_object, tripped, Cia402, DEFAULT_GUARD_MS, STATE_MASK_HIGH,
     SW_ENABLED,
 };
+use crate::can::estop_check::verify_power_cut;
 use crate::can::layout::{Joint, Layout, Vendor};
 use crate::can::myactuator::RMD_X8_NM_PER_A;
 use crate::can::odrive_endpoints::{lookup, resolve_flat, watchdog_from_flat};
@@ -160,6 +161,12 @@ pub struct Options {
     pub endpoints: Option<String>,
     /// Lift the bring-up cap on the torque cap (never accepts one that is not positive and finite).
     pub allow_limits: bool,
+    /// After the drill, ask the operator to press the hardware e-stop and require every ODrive to lose power (ODrive only).
+    pub verify_estop: bool,
+    /// How long after the operator confirms the e-stop press may take to cut power.
+    pub estop_window: Duration,
+    /// How long a drive must stay silent to count as unpowered.
+    pub estop_silence: Duration,
 }
 
 impl Default for Options {
@@ -175,6 +182,9 @@ impl Default for Options {
             hz: 1000.0,
             endpoints: None,
             allow_limits: false,
+            verify_estop: false,
+            estop_window: Duration::from_secs(15),
+            estop_silence: Duration::from_millis(500),
         }
     }
 }
@@ -1384,7 +1394,47 @@ pub fn run<S: Site>(
         Err(d) => (Status::Fail, d),
     };
     report.stages.push(stage("safe_stop", status, detail));
+    if opts.verify_estop && joints[0].vendor == Vendor::Odrive {
+        report
+            .stages
+            .push(estop_stage(site, &joints, opts, confirm));
+    }
     report
+}
+
+/// The hardware e-stop check: the operator confirms, presses the e-stop, and every drive must show its power cut; no confirmation, no bus or a drive that stays on fails the stage.
+fn estop_stage<S: Site>(
+    site: &S,
+    joints: &[&Joint],
+    opts: &Options,
+    confirm: &mut dyn FnMut(&str) -> bool,
+) -> Stage {
+    let prompt = format!(
+        "Hardware e-stop check: after you type y, press the e-stop within {} s. Every drive must then lose power (silent for {} ms, or a DC-bus undervoltage error). Power the drives back up afterwards.",
+        opts.estop_window.as_secs_f64(),
+        opts.estop_silence.as_millis()
+    );
+    if !confirm(&prompt) {
+        return stage(
+            "estop",
+            Status::Fail,
+            "the operator did not confirm the e-stop check",
+        );
+    }
+    let nodes: Vec<u8> = joints.iter().map(|j| j.id).collect();
+    let outcome = site.rx().and_then(|mut bus| {
+        verify_power_cut(
+            &mut bus,
+            &site.clock(),
+            &nodes,
+            opts.estop_window,
+            opts.estop_silence,
+        )
+    });
+    match outcome {
+        Ok(d) => stage("estop", Status::Pass, d),
+        Err(d) => stage("estop", Status::Fail, d),
+    }
 }
 
 #[cfg(test)]

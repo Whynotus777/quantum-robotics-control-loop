@@ -11,6 +11,7 @@ pub mod cia402;
 pub mod cubemars;
 pub mod detection;
 pub mod driver;
+pub mod estop_check;
 pub mod fleet;
 pub mod generic;
 pub mod home_bus;

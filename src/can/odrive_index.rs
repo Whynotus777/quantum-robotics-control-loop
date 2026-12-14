@@ -60,7 +60,14 @@ pub enum Step {
     Stop(Failure),
 }
 
-/// Pure search logic: homed only after the heartbeat showed the search state and then idle with no error.
+/// Pure search logic: homed only after the heartbeat showed the search state (6) and then idle with no error.
+///
+/// End state, from ODrive's sources and docs: a directly requested state runs as the task chain [requested state, IDLE]
+/// (Firmware/MotorControl/axis.cpp, ODrive 0.5.x, commit f9b5419c, Axis::run_state_machine_loop), a failed step goes to idle
+/// with an error set, and the 0.6.12 hardware-config guide only says the motor turns until the index is found and stops there.
+/// The next-state chaining (offset calibration, closed loop) belongs to STARTUP_SEQUENCE, which this crate never requests, so
+/// idle is the one documented end state and a drive found armed in closed loop is not accepted. The 0.6 documentation does not
+/// say whether the search sets Procedure_Result, so the rule does not rely on it. 0.6.x firmware is closed source: unverified on hardware.
 pub struct IndexSearch {
     timeout: Duration,
     requested: bool,
@@ -211,6 +218,20 @@ mod tests {
         s.step(Duration::ZERO, None);
         assert_eq!(
             s.step(Duration::from_millis(11), Some((0, S))),
+            Step::Stop(Failure::Timeout)
+        );
+    }
+
+    #[test]
+    fn a_drive_that_goes_on_to_closed_loop_after_the_search_is_not_homed() {
+        // Only idle is a documented end state of a directly requested search; an armed axis is refused and the caller idles it.
+        let mut s = IndexSearch::new(Duration::from_millis(10));
+        s.step(Duration::ZERO, None);
+        assert_eq!(s.step(Duration::ZERO, Some((0, S))), Step::Wait);
+        let closed = AxisState::ClosedLoopControl as u8;
+        assert_eq!(s.step(Duration::ZERO, Some((0, closed))), Step::Wait);
+        assert_eq!(
+            s.step(Duration::from_millis(11), Some((0, closed))),
             Step::Stop(Failure::Timeout)
         );
     }

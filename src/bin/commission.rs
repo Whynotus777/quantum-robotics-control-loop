@@ -1,7 +1,7 @@
 //! One-command bring-up of a new CAN bus: scans, checks firmware, configures, asks the operator to confirm, jogs each joint, proves the drive quick-stops on host silence and drills the coordinated safe stop, then writes a schema-versioned JSON report.
 //!
 //! ```text
-//! commission --can can0 --layout robot.layout [--json report.json] [--dry-run] [--yes] [--seconds 1] [--hz 1000] [--endpoints flat_endpoints.json|bundled] [--max-torque NM] [--bringup-allow-limits]
+//! commission --can can0 --layout robot.layout [--json report.json] [--dry-run] [--yes] [--seconds 1] [--hz 1000] [--endpoints flat_endpoints.json|bundled] [--max-torque NM] [--bringup-allow-limits] [--verify-estop [--estop-window S]]
 //! ```
 //!
 //! Exit status: 0 when every stage passes, 1 when one fails, 2 when commissioning was refused (unknown node, id collision, declined confirmation, bad layout or arguments, or a torque cap above the bring-up cap of 5 N m or not positive and finite; `--bringup-allow-limits` lifts the cap only). `--dry-run` scans and checks firmware and moves nothing; `--yes` skips the typed confirmation and is for CI only (the report records it).
@@ -37,6 +37,11 @@ fn main() -> ExitCode {
             hz: number(&args, "--hz", defaults.hz)?,
             torque_cap_nm: number(&args, "--max-torque", defaults.torque_cap_nm)?,
             allow_limits: args.iter().any(|a| a == "--bringup-allow-limits"),
+            verify_estop: args.iter().any(|a| a == "--verify-estop"),
+            estop_window: std::time::Duration::from_secs_f64(
+                number(&args, "--estop-window", defaults.estop_window.as_secs_f64())?
+                    .clamp(0.0, 600.0),
+            ),
             endpoints: arg(&args, "--endpoints")
                 .map(|p| match p.as_str() {
                     quantum_control_core::can::odrive_endpoints::BUNDLED_SPEC => Ok(p),
