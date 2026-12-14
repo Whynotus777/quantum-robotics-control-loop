@@ -9,6 +9,10 @@ pub trait Clock {
     fn now(&self) -> Instant;
     /// Returns once `deadline` has been reached, spinning the last `spin_tail` if it really waits.
     fn sleep_until(&self, deadline: Instant, spin_tail: Duration);
+    /// True only for the system clock, whose loop thread runs in wall-clock time and should ask the OS for real-time scheduling.
+    fn wall_clock(&self) -> bool {
+        false
+    }
 }
 
 /// The monotonic system clock; `absolute` waits with `clock_nanosleep(TIMER_ABSTIME)` instead of a relative sleep.
@@ -30,6 +34,10 @@ impl Clock for SystemClock {
         } else {
             crate::loop_rt::sleep_until(deadline, spin_tail);
         }
+    }
+
+    fn wall_clock(&self) -> bool {
+        true
     }
 }
 

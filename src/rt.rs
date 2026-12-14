@@ -371,3 +371,17 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(5));
     }
 }
+
+/// Tries real-time setup once per process, on the first thread that runs a loop: SCHED_FIFO, mlockall and pinning to the default CPU. A refusal (no privilege) is logged once by [`enter`] and the loop carries on with normal scheduling. Later calls return the first outcome without touching the OS again.
+pub fn enter_once() -> RtOutcome {
+    static OUTCOME: std::sync::OnceLock<RtOutcome> = std::sync::OnceLock::new();
+    OUTCOME
+        .get_or_init(|| {
+            enter(&RtConfig {
+                priority: 80,
+                cpu: default_cpu(),
+                isolated: false,
+            })
+        })
+        .clone()
+}

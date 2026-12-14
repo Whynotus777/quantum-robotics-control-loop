@@ -2,6 +2,18 @@
 
 use std::time::Duration;
 
+/// Upper edges (ns) of the release-lateness histogram buckets; the last bucket holds everything above the last edge.
+pub const LATENESS_EDGES_NS: [u64; 4] = [10_000, 50_000, 200_000, 1_000_000];
+pub const BUCKETS: usize = LATENESS_EDGES_NS.len() + 1;
+
+/// Index of the histogram bucket a release lateness falls in.
+pub fn lateness_bucket(ns: u64) -> usize {
+    LATENESS_EDGES_NS
+        .iter()
+        .position(|&edge| ns <= edge)
+        .unwrap_or(BUCKETS - 1)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LoopStats {
     /// Wake-up latency relative to the scheduled release time (ns).
@@ -21,9 +33,15 @@ pub struct LoopStats {
     /// Cycles that started more than one period late (skipped releases).
     pub late_starts: u64,
     pub cycles: u64,
+    /// Release lateness histogram: cycles whose wake was within 10 us, 50 us, 200 us, 1 ms, or later than 1 ms.
+    pub lateness: [u64; BUCKETS],
+    /// Longest time (ns) spent in each stage of a cycle: sense, control and safety, actuate.
+    pub stage_max_ns: [u64; 3],
+    /// Total time (ns) spent in each stage, for the mean.
+    pub stage_sum_ns: [u64; 3],
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StatsSummary {
     pub cycles: u64,
     pub jitter_min_us: f64,
@@ -44,6 +62,11 @@ pub struct StatsSummary {
     pub coalesced_writes: u64,
     pub overruns: u64,
     pub late_starts: u64,
+    /// Cycles per release-lateness bucket (edges in LATENESS_EDGES_NS), warmup excluded like the percentiles.
+    pub lateness: [u64; BUCKETS],
+    /// Mean microseconds per stage: sense, control and safety, actuate.
+    pub stage_mean_us: [f64; 3],
+    pub stage_max_us: [f64; 3],
 }
 
 fn pct(sorted: &[u64], p: f64) -> f64 {
@@ -92,6 +115,16 @@ impl LoopStats {
         if jitter >= period {
             self.late_starts += 1;
         }
+        self.lateness[lateness_bucket(jitter.as_nanos() as u64)] += 1;
+    }
+
+    /// Adds one cycle's stage durations (sense, control and safety, actuate).
+    pub fn record_stages(&mut self, stages: [Duration; 3]) {
+        for (i, d) in stages.iter().enumerate() {
+            let ns = d.as_nanos() as u64;
+            self.stage_sum_ns[i] += ns;
+            self.stage_max_ns[i] = self.stage_max_ns[i].max(ns);
+        }
     }
 
     /// Skip the first `warmup` samples (cold caches / first-touch page faults).
@@ -122,7 +155,31 @@ impl LoopStats {
             coalesced_writes: self.coalesced_writes,
             overruns: self.overruns,
             late_starts: self.late_starts,
+            lateness: self.jitter_ns[w..].iter().fold([0; BUCKETS], |mut h, &ns| {
+                h[lateness_bucket(ns)] += 1;
+                h
+            }),
+            stage_mean_us: std::array::from_fn(|i| {
+                self.stage_sum_ns[i] as f64 / self.cycles.max(1) as f64 / 1000.0
+            }),
+            stage_max_us: std::array::from_fn(|i| self.stage_max_ns[i] as f64 / 1000.0),
         }
+    }
+}
+
+impl StatsSummary {
+    /// One line of where a run's time went: the lateness histogram, the worst stage costs and the longest overrun streak, for a failure message.
+    pub fn timing_brief(&self) -> String {
+        format!(
+            "lateness {:?} (edges {:?} ns), stage max us sense/control/actuate {:.0}/{:.0}/{:.0}, wake jitter max {:.0} us, longest overrun streak {}",
+            self.lateness,
+            LATENESS_EDGES_NS,
+            self.stage_max_us[0],
+            self.stage_max_us[1],
+            self.stage_max_us[2],
+            self.jitter_max_us,
+            self.longest_overrun_streak
+        )
     }
 }
 

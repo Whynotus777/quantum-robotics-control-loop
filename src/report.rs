@@ -70,6 +70,12 @@ pub(crate) fn json_str(s: &str) -> String {
     out
 }
 
+/// A JSON array of numbers.
+fn arr<T: std::fmt::Display>(v: &[T]) -> String {
+    let items: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+    format!("[{}]", items.join(","))
+}
+
 impl LoopReport {
     /// One `control.loop_report/1` line (no trailing newline). `event` is `soak`, `demo` or `step_response`.
     pub fn to_jsonl(&self, event: &str, host: &HostInfo) -> String {
@@ -87,7 +93,8 @@ impl LoopReport {
                 r#""loadavg_1m":{},"hz":{:.3},"jitter_p50_us":{:.3},"jitter_p99_us":{:.3},"jitter_max_us":{:.3},"#,
                 r#""exec_p99_us":{:.3},"deadline_misses":{},"estop_reason":{},"#,
                 r#""held_cycles":{},"longest_overrun_streak":{},"coalesced_writes":{},"#,
-                r#""compute_p50_us":{},"compute_p99_us":{},"compute_max_us":{}}}"#
+                r#""compute_p50_us":{},"compute_p99_us":{},"compute_max_us":{},"#,
+                r#""lateness_hist":{},"lateness_edges_ns":{},"stage_mean_us":{},"stage_max_us":{}}}"#
             ),
             SCHEMA,
             epoch_s(),
@@ -110,6 +117,10 @@ impl LoopReport {
             compute(s.compute_p50_us),
             compute(s.compute_p99_us),
             compute(s.compute_max_us),
+            arr(&s.lateness),
+            arr(&crate::stats::LATENESS_EDGES_NS),
+            arr(&s.stage_mean_us),
+            arr(&s.stage_max_us),
         )
     }
 

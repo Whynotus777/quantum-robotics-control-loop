@@ -153,6 +153,10 @@ where
     C: Controller<N>,
     T: SetpointSource<N>,
 {
+    // Only a wall-clock loop asks for real-time scheduling; a virtual-time simulation must not lock memory or change its thread.
+    if clock.wall_clock() {
+        crate::rt::enter_once();
+    }
     let period = cfg.period();
     let dt = period.as_secs_f64();
     let total_cycles = (cfg.duration.as_secs_f64() * cfg.hz).round() as u64;
@@ -190,6 +194,8 @@ where
             }
         };
 
+        let sensed = clock.now();
+        let mut controlled = sensed;
         if let Some(s) = sample {
             // A repeated sequence number means no new data arrived.
             if last_sequence != Some(s.sequence) {
@@ -215,6 +221,7 @@ where
                 watchdog.filter(&mut command);
             }
 
+            controlled = clock.now();
             // 4. Actuate
             if watchdog.state() == SafetyState::Estopped {
                 if !estop_sent {
@@ -264,10 +271,16 @@ where
             estop_cycle = Some(k);
         }
 
+        let actuated = clock.now();
         // 5. Timing accounting: deadline = next release.
         let done = clock.now();
         let exec = done.saturating_duration_since(wake);
         stats.record(jitter, exec, period);
+        stats.record_stages([
+            sensed.saturating_duration_since(wake),
+            controlled.saturating_duration_since(sensed),
+            actuated.saturating_duration_since(controlled),
+        ]);
         if let Some(start) = cpu_start {
             stats.record_compute(crate::rt::thread_cpu_time().saturating_sub(start));
         }
