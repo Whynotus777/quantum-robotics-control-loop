@@ -29,16 +29,21 @@ jobs:
           ip -brief link show type vcan
 
       - name: SocketCAN over vcan (kernel SO_TIMESTAMPNS stamps must be present, not the read-time fallback)
+        env: { REQUIRE_RT: 1 }
         run: scripts/run_vcan.sh
 
-      - name: The vcan demo starts cleanly 20 times in a row
+      - name: The vcan demo starts cleanly 20 times in a row, with real-time scheduling granted and no jog retried
+        env: { REQUIRE_RT: 1 }
         run: |
-          pass=0
+          pass=0; retried=0; denied=0
           for i in $(seq 20); do
-            if scripts/run_vcan.sh > "$RUNNER_TEMP/vcan-$i.log" 2>&1; then pass=$((pass + 1)); else echo "---- run $i failed; last 40 lines:"; tail -40 "$RUNNER_TEMP/vcan-$i.log"; fi
+            log="$RUNNER_TEMP/vcan-$i.log"
+            if scripts/run_vcan.sh > "$log" 2>&1; then pass=$((pass + 1)); else echo "---- run $i failed; last 40 lines:"; tail -40 "$log"; fi
+            grep -q JOG_RETRIED "$log" && retried=$((retried + 1))
+            grep -q '"rt_granted":false' "$log" && denied=$((denied + 1))
           done
-          echo "vcan demo: $pass of 20 consecutive runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$pass" -eq 20 ]
+          echo "vcan demo: $pass of 20 consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$pass" -eq 20 ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ]
 
   real-time:
     name: SCHED_FIFO, 1 kHz

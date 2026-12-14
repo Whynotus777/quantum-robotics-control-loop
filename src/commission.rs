@@ -538,11 +538,16 @@ struct Jog<'a, S: Site> {
 }
 
 impl<S: Site> Visit<1> for Jog<'_, S> {
-    /// A jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run again after a pause, up to [JOG_ATTEMPTS] times, so one burst of host load does not fail a healthy drive; the report says which attempt passed.
+    /// A fallback for hosts without real-time scheduling only: there a jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run again after a pause, up to [JOG_ATTEMPTS] times, so one burst of host load does not fail a healthy drive, and the report says which attempt passed. Where SCHED_FIFO is granted a missed deadline is a real fault and the jog is tried once.
     fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
         let clock = self.site.clock();
         let mut result = self.attempt(codec.clone(), &pre);
-        for n in 2..=JOG_ATTEMPTS {
+        let attempts = if crate::rt::enter_once().fifo.is_ok() {
+            1
+        } else {
+            JOG_ATTEMPTS
+        };
+        for n in 2..=attempts {
             if !matches!(&result, Err(e) if e.contains("DeadlineMisses")) {
                 break;
             }

@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 export CAN_IF="${CAN_IF:-vcan0}" CAN_IF2="${CAN_IF2:-vcan1}" SECONDS_RUN="${SECONDS_RUN:-3}"
 
 SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo -n"
+# Real-time scheduling for this script and everything it starts (the loops try SCHED_FIFO and mlockall themselves); REQUIRE_RT=1 makes the demo fail unless it was granted.
+$SUDO prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited 2>/dev/null || echo "NOTE: could not raise the real-time limits; loops will run without SCHED_FIFO"
 for ifc in "$CAN_IF" "$CAN_IF2"; do
   if ! ip link show "$ifc" >/dev/null 2>&1; then
     $SUDO modprobe vcan 2>/dev/null || true
@@ -25,7 +27,12 @@ for vendor in generic ak rmd ak-servo cia402; do
   modes=(); [ "$vendor" = ak-servo ] && modes=(--modes position,velocity,torque)
   target/release/examples/can_sim_drive --can "$CAN_IF" --vendor "$vendor" --seconds $((SECONDS_RUN + 2)) &
   drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
-  out="$(target/release/control_loop_demo --can "$CAN_IF" --vendor "$vendor" --seconds "$SECONDS_RUN" "${modes[@]}")"; echo "$out"
+  errlog="$(mktemp)"
+  out="$(target/release/control_loop_demo --can "$CAN_IF" --vendor "$vendor" --seconds "$SECONDS_RUN" "${modes[@]}" 2>"$errlog")"; echo "$out"; cat "$errlog" >&2
+  if [ "${REQUIRE_RT:-0}" = 1 ] && ! grep -q '"event":"rt_status","rt_granted":true' "$errlog"; then
+    echo "FAIL: real-time scheduling was not granted to the $vendor demo (see its rt_status line above)" >&2; exit 1
+  fi
+  rm -f "$errlog"
   kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
   grep -q 'safety *: Running' <<<"$out" || { echo "FAIL: loop did not finish Running over $CAN_IF with $vendor" >&2; exit 1; }
   if [ "$vendor" = ak-servo ]; then

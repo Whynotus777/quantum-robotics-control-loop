@@ -131,6 +131,9 @@ fn commission(
         .map_err(|e| format!("run commission: {e}"))?;
     let text =
         std::fs::read_to_string(&json).map_err(|e| format!("no report written ({status}): {e}"))?;
+    if text.contains(" of 3: the host missed a deadline") {
+        println!("JOG_RETRIED {tag}");
+    }
     let doc = serde_json::from_str(&text).map_err(|e| format!("report is not JSON: {e}"))?;
     Ok((status.code().unwrap_or(-1), doc))
 }

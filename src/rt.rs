@@ -372,16 +372,44 @@ mod tests {
     }
 }
 
-/// Tries real-time setup once per process, on the first thread that runs a loop: SCHED_FIFO, mlockall and pinning to the default CPU. A refusal (no privilege) is logged once by [`enter`] and the loop carries on with normal scheduling. Later calls return the first outcome without touching the OS again.
+/// Tries real-time setup once on each thread that runs a wall-clock loop: SCHED_FIFO, mlockall and, for the first such thread in the process, pinning to the default CPU (loops sharing one CPU at FIFO priority would starve each other). A refusal is logged once per process by [enter] and the loop carries on with normal scheduling; the first thread's outcome is also logged once as an rt_status line saying whether real-time was granted. Later calls on a thread return its first outcome without touching the OS again.
 pub fn enter_once() -> RtOutcome {
-    static OUTCOME: std::sync::OnceLock<RtOutcome> = std::sync::OnceLock::new();
-    OUTCOME
-        .get_or_init(|| {
-            enter(&RtConfig {
+    use std::cell::OnceCell;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::OnceLock;
+    thread_local! { static THIS_THREAD: OnceCell<RtOutcome> = const { OnceCell::new() }; }
+    static PROCESS: OnceLock<RtOutcome> = OnceLock::new();
+    static CPU_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+    THIS_THREAD.with(|cell| {
+        cell.get_or_init(|| {
+            // A refused SCHED_FIFO is refused for every thread of the process: do not ask or log again.
+            if let Some(first) = PROCESS.get().filter(|f| f.fifo.is_err()) {
+                return first.clone();
+            }
+            let cpu = if CPU_CLAIMED.swap(true, SeqCst) {
+                None
+            } else {
+                default_cpu()
+            };
+            let outcome = enter(&RtConfig {
                 priority: 80,
-                cpu: default_cpu(),
+                cpu,
                 isolated: false,
-            })
+            });
+            PROCESS.get_or_init(|| {
+                eprintln!(
+                    r#"{{"ts":{:.3},"level":"info","component":"control_loop","event":"rt_status","rt_granted":{},"sched_fifo":{},"mlockall":{},"cpu_affinity":{}}}"#,
+                    crate::report::epoch_s(),
+                    outcome.fully_granted(),
+                    outcome.fifo.is_ok(),
+                    outcome.memory_lock.is_ok(),
+                    outcome.affinity.is_ok()
+                );
+                outcome.clone()
+            });
+            outcome
         })
         .clone()
+    })
 }

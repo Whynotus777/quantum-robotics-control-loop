@@ -35,6 +35,25 @@ fn real_time_setup_is_tried_once_and_a_refusal_does_not_stop_the_loop() {
 }
 
 #[test]
+fn every_loop_thread_gets_its_own_setup_and_only_one_claims_the_cpu() {
+    let outcomes: Vec<_> = (0..4)
+        .map(|_| std::thread::spawn(|| (rt::enter_once(), rt::enter_once())))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().expect("a loop thread must not panic on a refusal"))
+        .collect();
+    assert!(
+        outcomes.iter().all(|(a, b)| a == b),
+        "a thread repeats its own outcome"
+    );
+    let pinned = outcomes
+        .iter()
+        .filter(|(a, _)| a.config.cpu.is_some())
+        .count();
+    assert!(pinned <= 1, "{pinned} threads asked for the same CPU");
+}
+
+#[test]
 fn the_lateness_histogram_counts_every_cycle_and_the_stage_costs_are_recorded() {
     let report = run(0.4);
     let s = &report.summary;
