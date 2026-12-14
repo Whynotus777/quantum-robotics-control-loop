@@ -63,11 +63,12 @@ impl HostLoad {
         })
     }
 
-    /// One jog_host JSON line: what each CPU gained since the earlier reading, next to the jog's worst wake lateness, longest overrun streak and the CPU the loop was pinned to.
+    /// One jog_host JSON line: what each CPU gained since the earlier reading, next to the jog's worst wake lateness, longest overrun streak, per-phase cycle timing ([crate::phase]) and the CPU the loop was pinned to.
     pub fn jog_line(
         &self,
         before: &Self,
         timing: &StatsSummary,
+        phases: &crate::phase::Summary,
         pinned_cpu: Option<usize>,
         ok: bool,
     ) -> String {
@@ -75,7 +76,7 @@ impl HostLoad {
             a.iter().zip(b).map(|(x, y)| x.saturating_sub(*y)).collect()
         };
         format!(
-            r#"{{"ts":{:.3},"event":"jog_host","ok":{ok},"pinned_cpu":{},"steal_ticks":{},"softirq_ticks":{},"net_rx":{},"wake_max_all_us":{:.0},"longest_overrun_streak":{},"lateness_hist":{},"thread_run_delay_us":{},"involuntary_switches":{}}}"#,
+            r#"{{"ts":{:.3},"event":"jog_host","ok":{ok},"pinned_cpu":{},"steal_ticks":{},"softirq_ticks":{},"net_rx":{},"wake_max_all_us":{:.0},"longest_overrun_streak":{},"lateness_hist":{},"thread_run_delay_us":{},"involuntary_switches":{},"phases":{}}}"#,
             epoch_s(),
             pinned_cpu.map_or("null".to_string(), |c| c.to_string()),
             arr(&diff(&self.steal_ticks, &before.steal_ticks)),
@@ -91,6 +92,7 @@ impl HostLoad {
             self.involuntary
                 .zip(before.involuntary)
                 .map_or("null".to_string(), |(a, b)| a.saturating_sub(b).to_string()),
+            phases.json(),
         )
     }
 }

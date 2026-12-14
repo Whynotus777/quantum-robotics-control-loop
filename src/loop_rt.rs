@@ -184,6 +184,7 @@ where
         let wake = clock.now();
         let jitter = wake.saturating_duration_since(release);
         let cpu_start = cfg.cpu_time.then(crate::rt::thread_cpu_time);
+        crate::phase::start_cycle();
 
         // 1. Sense
         let sample = match sensor.read() {
@@ -276,6 +277,7 @@ where
         let done = clock.now();
         let exec = done.saturating_duration_since(wake);
         stats.record(jitter, exec, period);
+        crate::phase::end_cycle(exec);
         stats.record_stages([
             sensed.saturating_duration_since(wake),
             controlled.saturating_duration_since(sensed),

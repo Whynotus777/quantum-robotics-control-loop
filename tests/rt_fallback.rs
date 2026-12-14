@@ -98,13 +98,24 @@ fn the_host_load_line_carries_per_cpu_steal_softirq_and_net_rx_as_json() {
         return; // no /proc on this host
     };
     let summary = run(0.2).summary;
-    let line = after.jog_line(&before, &summary, Some(3), true);
+    let line = after.jog_line(
+        &before,
+        &summary,
+        &quantum_control_core::phase::summary(),
+        Some(3),
+        true,
+    );
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     let cpus = v["steal_ticks"].as_array().unwrap().len();
     assert!(cpus >= 1);
     assert_eq!(v["softirq_ticks"].as_array().unwrap().len(), cpus);
     assert_eq!(v["net_rx"].as_array().unwrap().len(), cpus);
     assert_eq!(v["pinned_cpu"], 3);
+    assert_eq!(
+        v["phases"]["edges_us"].as_array().unwrap().len(),
+        3,
+        "{line}"
+    );
     assert!(v["involuntary_switches"].is_u64(), "{line}");
     assert!(
         v["thread_run_delay_us"].is_u64() || v["thread_run_delay_us"].is_null(),

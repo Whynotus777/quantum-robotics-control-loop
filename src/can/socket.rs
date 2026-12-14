@@ -303,7 +303,9 @@ impl<R> SocketBus<R> {
         msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = size_of_val(&control) as _;
         // SAFETY: `msg` points at buffers that outlive the call and are as large as it says.
-        let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, 0) };
+        let n = crate::phase::timed(crate::phase::Phase::Recv, || unsafe {
+            libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, 0)
+        });
         match usize::try_from(n) {
             // An error frame is never feedback: bus-off fails the read so the loop e-stops with the cause named; any other error is skipped.
             Ok(n) if n == size && raw.can_id & libc::CAN_ERR_FLAG != 0 => {
@@ -394,7 +396,9 @@ impl<R> FrameBus for SocketBus<R> {
         raw.data = frame.data;
         let size = size_of::<libc::can_frame>();
         // SAFETY: the pointer and size describe `raw`.
-        let n = unsafe { libc::write(self.fd.as_raw_fd(), (&raw const raw).cast(), size) };
+        let n = crate::phase::timed(crate::phase::Phase::Send, || unsafe {
+            libc::write(self.fd.as_raw_fd(), (&raw const raw).cast(), size)
+        });
         match usize::try_from(n) {
             Ok(n) if n == size => Ok(()),
             _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Err(IoError {
@@ -438,14 +442,14 @@ impl<R> FrameBus for SocketBus<R> {
             tv_nsec: timeout.subsec_nanos() as libc::c_long,
         };
         // SAFETY: `pfds` holds at least `buses.len()` valid entries and `ts` is valid for the call; no signal mask is changed.
-        match unsafe {
+        match crate::phase::timed(crate::phase::Phase::Wait, || unsafe {
             libc::ppoll(
                 pfds.as_mut_ptr(),
                 buses.len() as libc::nfds_t,
                 &ts,
                 std::ptr::null(),
             )
-        } {
+        }) {
             0 => return Ok(None),
             n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {
                 return Ok(None)

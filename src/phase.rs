@@ -1,0 +1,120 @@
+//! Where a control cycle's time goes (CAN send syscall, receive syscall, wait for a frame, everything else), kept in fixed thread-local counters so timing a cycle allocates nothing, with a max and a small histogram per phase and the full split of the slowest cycle, for naming the phase that stalls a missed deadline.
+
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+/// The timed phases; 'compute' is the rest of the cycle and is derived, not timed.
+#[derive(Clone, Copy)]
+pub enum Phase {
+    /// The frame write.
+    Send = 0,
+    /// The nonblocking frame read once one is waiting.
+    Recv = 1,
+    /// The poll that blocks until a frame arrives or the timeout ends.
+    Wait = 2,
+}
+
+const NAMES: [&str; 4] = ["send", "recv", "wait", "compute"];
+/// Histogram edges (ns): a phase took up to 50 us, 500 us, 2 ms, or longer.
+pub const EDGES_NS: [u64; 3] = [50_000, 500_000, 2_000_000];
+
+/// One phase over a run.
+#[derive(Clone, Copy, Default)]
+struct Spread {
+    max_ns: u64,
+    hist: [u64; 4],
+}
+
+/// Everything since the last [reset].
+#[derive(Clone, Copy, Default)]
+pub struct Summary {
+    phases: [Spread; 4],
+    /// The slowest cycle: its total and the four phases' share of it (ns).
+    worst: [u64; 5],
+}
+
+thread_local! {
+    static CYCLE: [Cell<u64>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
+    static RUN: RefCell<Summary> = const { RefCell::new(Summary { phases: [Spread { max_ns: 0, hist: [0; 4] }; 4], worst: [0; 5] }) };
+}
+
+/// Runs 'f' and charges its duration to 'phase' for the current cycle.
+pub fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let out = f();
+    let ns = start.elapsed().as_nanos() as u64;
+    CYCLE.with(|c| c[phase as usize].set(c[phase as usize].get() + ns));
+    out
+}
+
+/// Starts a cycle's accounting from zero.
+pub fn start_cycle() {
+    CYCLE.with(|c| c.iter().for_each(|p| p.set(0)));
+}
+
+/// Closes a cycle that took 'exec' in all: the time not spent in a timed phase is its compute.
+pub fn end_cycle(exec: Duration) {
+    let exec = exec.as_nanos() as u64;
+    let timed: [u64; 3] = CYCLE.with(|c| std::array::from_fn(|i| c[i].get()));
+    let compute = exec.saturating_sub(timed.iter().sum());
+    let split = [timed[0], timed[1], timed[2], compute];
+    RUN.with(|r| {
+        let mut r = r.borrow_mut();
+        for (spread, ns) in r.phases.iter_mut().zip(split) {
+            spread.max_ns = spread.max_ns.max(ns);
+            spread.hist[EDGES_NS.iter().take_while(|e| ns > **e).count()] += 1;
+        }
+        if exec > r.worst[0] {
+            r.worst = [exec, split[0], split[1], split[2], split[3]];
+        }
+    });
+}
+
+/// Forgets what this thread has recorded.
+pub fn reset() {
+    RUN.with(|r| *r.borrow_mut() = Summary::default());
+    start_cycle();
+}
+
+/// What this thread has recorded since [reset].
+pub fn summary() -> Summary {
+    RUN.with(|r| *r.borrow())
+}
+
+impl Summary {
+    /// The slowest cycle's total time (ns).
+    pub fn worst_cycle_ns(&self) -> u64 {
+        self.worst[0]
+    }
+
+    /// The phase that took the most time in the slowest cycle, by name.
+    pub fn worst_cycle_phase(&self) -> &'static str {
+        let top = (1..5).max_by_key(|&i| self.worst[i]).unwrap_or(1);
+        NAMES[top - 1]
+    }
+
+    /// The phases as one JSON object: per phase the max (us) and histogram, and the slowest cycle's split.
+    pub fn json(&self) -> String {
+        let phase = |i: usize| {
+            format!(
+                r#""{}":{{"max_us":{},"hist":{:?}}}"#,
+                NAMES[i],
+                self.phases[i].max_ns / 1000,
+                self.phases[i].hist
+            )
+        };
+        let w = self.worst.map(|ns| ns / 1000);
+        format!(
+            r#"{{"edges_us":[50,500,2000],{},{},{},{},"worst_cycle_us":{{"total":{},"send":{},"recv":{},"wait":{},"compute":{}}}}}"#,
+            phase(0),
+            phase(1),
+            phase(2),
+            phase(3),
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4]
+        )
+    }
+}

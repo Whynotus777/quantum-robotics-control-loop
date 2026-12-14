@@ -56,6 +56,7 @@ pub mod events_tap;
 pub mod homing;
 pub mod hostload;
 pub mod loop_rt;
+pub mod phase;
 pub mod report;
 pub mod rt;
 pub mod safety;
