@@ -58,7 +58,7 @@ fn config(feedback: Vec<u32>) -> Config {
     }
 }
 
-/// Runs the sequence against fresh drives; 'silent_after_inputs': once the drives have taken up that many position inputs (the move is under way: the host streams three per millisecond) they stop reporting.
+/// Runs the sequence against fresh drives; 'silent_after_inputs': once the drives have taken up that many position inputs (the move is under way: the host streams one to three a millisecond) they stop reporting.
 fn bring_up(
     firmware: [u8; 3],
     feedback: Vec<u32>,
@@ -167,7 +167,7 @@ fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
-    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(2100));
+    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(600));
     assert_eq!(statuses(&v), ["pass", "pass", "fail", "skipped"], "{v}");
     assert_ne!(v["stop_reason"], "completed", "{v}");
 }

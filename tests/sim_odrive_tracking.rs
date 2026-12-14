@@ -61,7 +61,7 @@ fn config(tracking: Option<Tracking>) -> SimOdriveConfig {
 
 #[test]
 fn a_position_input_is_followed_to_the_target_and_reported() {
-    let (_sim, mut host, codec) = armed(config(Some(tracking())), ControlMode::Position);
+    let (sim, mut host, codec) = armed(config(Some(tracking())), ControlMode::Position);
     let (p, v) = drive_for(
         &mut host,
         &codec,
