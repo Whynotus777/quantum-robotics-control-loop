@@ -60,7 +60,7 @@ fn main() -> ExitCode {
         }
     };
     let mut confirm = |summary: &str| {
-        print!("{summary}\nType y to move these joints: ");
+        print!("{summary}\nType y to continue: ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line).is_ok() && line.trim() == "y"

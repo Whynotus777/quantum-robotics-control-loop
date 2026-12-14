@@ -1,0 +1,32 @@
+# Bench bring-up: three ODrives, first power-on
+
+One page, run in this order from the repo root with the drives on can0 (1 Mbit/s, node ids 1, 2, 3). Nothing here has run on real hardware; every behaviour named is one the code has and CI exercises against the simulated drive. Do the "Before power" steps of `docs/bench-checklist.md` first, with the hardware e-stop in reach.
+
+## Commands
+
+1. `cargo build --release --features socketcan --bins`
+2. `scripts/can_bringup.sh --if can0 --bitrate 1000000` must end ERROR-ACTIVE.
+3. Layout with index homing on all three axes, then lint it (no bus needed):
+   `sed 's/torque=1$/torque=1 home=index home_timeout=20/' layouts/odrive-3-bringup.layout > /tmp/odrive-3-index.layout`
+   `target/release/control_loop_demo --layout /tmp/odrive-3-index.layout`
+   Pass: `layout /tmp/odrive-3-index.layout: ok`, the plan, `status            : ok (exit 0)`. Fail: `layout ...: refused: <reason>` and `status            : refused (exit 2)`.
+4. Firmware gate and endpoints lint, nothing moves:
+   `target/release/commission --can can0 --layout /tmp/odrive-3-index.layout --endpoints bundled --dry-run --json /tmp/dry.json`
+   Pass: `scan`, `firmware` and `endpoints` show `pass` and the run ends `status            : pass (exit 0)`. The firmware stage passes only for firmware 0.6.12 or 0.6.12-1 (both report 0.6.12), read with Get_Version from each node. Fail: `firmware ... fail` (another release, or no Get_Version reply) or `endpoints ... fail` (file for other firmware or hardware), `status            : fail (exit 1)`, nothing configured; an unreleased build, a missing or extra node or a drive error is `scan ... fail`, `status            : refused (exit 2)`. Per-drive reasons are in `/tmp/dry.json` (the `joints` of each stage).
+5. Full commissioning in one run (it asks for a typed y before anything moves, then runs the index search, the low-clamp jog, the host-silence proof and the safe-stop drill, then asks you to press the hardware e-stop):
+   `target/release/commission --can can0 --layout /tmp/odrive-3-index.layout --endpoints bundled --verify-estop --json /tmp/commission.json`
+   Stages in order: `scan`, `firmware`, `configure` (writes the watchdog), `confirm`, `index`, `jog`, `host_silence`, `safe_stop`, `estop`. Defaults: 0.2 N m torque cap, a stop if a joint strays 0.5 rad, index search limit 20 s per axis (`home_timeout` in the layout).
+   - `index` pass: each axis turned until its encoder index, then idled. Fail: timeout, axis error or bus error; the axis is set idle, `jog`, `host_silence` and `safe_stop` show `skipped`, `status            : fail (exit 1)`.
+   - `jog`, `host_silence`, `safe_stop` pass: each joint moves at most 0.05 rad, the drive's watchdog stops it when the host goes silent, and the coordinated stop decelerates within 5 rad/s^2. Fail: the stage reads `fail` with the failing joint in the JSON.
+   - `estop`: after the drill the prompt says to press the e-stop within 15 s. Pass: every drive goes silent for 500 ms or reports DC_BUS_UNDER_VOLTAGE (0x200). Fail: a drive keeps beating, a drive was never heard, you did not confirm, or another error code arrived; `status            : fail (exit 1)`. Power the drives back up afterwards. Without `--verify-estop` the stage is absent.
+6. Loop run, still low, with the index search first: `target/release/control_loop_demo --can can0 --odrive 1,2,3 --index-layout /tmp/odrive-3-index.layout --seconds 5 --max-torque 1`
+   Pass: `index homing      : ok` then a run ending `bring-up summary  : nodes seen 3/3, heartbeats lost 0, axis errors 0, ...`. Fail: `index homing      : joint N: <reason>; the axis was set idle` and `status            : fail (exit 1)`; a layout whose ids are not 1, 2, 3 exits 2.
+7. Add `--odrive-arm` only after step 6 ran clean. A clamp above 5 is refused with exit 2 unless `--bringup-allow-limits` is given. Type `stop` to e-stop the drives mid-run.
+
+## Open hardware questions
+
+- Which ODrive model and hardware version: the vendored endpoint files cover Pro (4.4.58), S1 (5.2.0) and hardware 6.1.0, 6.2.0, 7.0.0 at firmware 0.6.12-1 only (`vendor/odrive/README.md`).
+- Does the real drive return to idle after a successful ENCODER_INDEX_SEARCH (0.6.x is closed source; the rule follows the 0.5.x source chain [state, IDLE])? How long does the search take, and which way does it turn?
+- Does your e-stop circuit make the drive go silent, or report an undervoltage first, and does it cut the logic supply too? The check accepts either.
+- The step 3 layout homes every axis by index: is the encoder index wired on all three? Drop `home=index` from an axis whose encoder has none.
+- Any other firmware than 0.6.12 or 0.6.12-1 stops at step 4; it needs its own endpoints file and a deliberate change to the gate.

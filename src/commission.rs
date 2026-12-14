@@ -13,7 +13,7 @@ use crate::can::cia402::{
 use crate::can::estop_check::verify_power_cut;
 use crate::can::layout::{Joint, Layout, Vendor};
 use crate::can::myactuator::RMD_X8_NM_PER_A;
-use crate::can::odrive_endpoints::{lookup, resolve_flat, watchdog_from_flat};
+use crate::can::odrive_endpoints::{firmware_gate, lookup, resolve_flat, watchdog_from_flat};
 use crate::can::odrive_index::home_by_index;
 use crate::can::scan::{scan, Finding, Report as Scan};
 use crate::can::{
@@ -875,7 +875,11 @@ fn firmware(joints: &[&Joint], scanned: &Scan) -> Stage {
             (_, None) => Err("did not answer".to_string()),
             (Vendor::Odrive, Some(n)) => n
                 .version
-                .ok_or("no Get_Version reply".to_string())
+                .ok_or(
+                    "no Get_Version reply: the firmware cannot be checked, so nothing will move"
+                        .to_string(),
+                )
+                .and_then(|v| firmware_gate(v).map(|()| v))
                 .and_then(|v| lookup(v).map_err(|e| format!("{e}")))
                 .map(|e| {
                     format!(

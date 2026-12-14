@@ -53,6 +53,8 @@ pub struct SimOdriveConfig {
     pub rt: Option<RtConfig>,
     /// An index search that finds the index this long after it was requested (none: it never finishes unless the test calls 'finish_index_search').
     pub index_search: Option<Duration>,
+    /// False: the drive never answers Get_Version (an old firmware or a fault), as the firmware gate must handle.
+    pub answers_version: bool,
 }
 
 impl Default for SimOdriveConfig {
@@ -71,6 +73,7 @@ impl Default for SimOdriveConfig {
             aligned: false,
             rt: None,
             index_search: None,
+            answers_version: true,
         }
     }
 }
@@ -547,6 +550,9 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             return;
         };
         if msg == HostMsg::GetVersion {
+            if !self.cfg.answers_version {
+                return;
+            }
             let (hw, fw, unreleased) = self.cfg.version;
             let _ = self.buses[usize::from(self.bus_of[i])]
                 .send(&encode_version(node, hw, fw, unreleased));

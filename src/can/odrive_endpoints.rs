@@ -158,6 +158,23 @@ pub fn lookup(version: Version) -> Result<Endpoints, Unknown> {
         .ok_or(Unknown::NotInTable(version))
 }
 
+/// The firmware the vendored endpoint files and the rest of this crate's bring-up were checked against: 0.6.12, whose release and 0.6.12-1 both report 0.6.12.
+pub const GATED_FIRMWARE: [u8; 3] = [0, 6, 12];
+
+/// The commissioning firmware gate: refuses an unreleased build or any firmware other than [GATED_FIRMWARE].
+pub fn firmware_gate(version: Version) -> Result<(), String> {
+    let [a, b, c] = version.fw;
+    match (version.unreleased, version.fw == GATED_FIRMWARE) {
+        (0, true) => Ok(()),
+        (0, false) => Err(format!(
+            "firmware {a}.{b}.{c} is not one this crate was checked against (0.6.12 or 0.6.12-1); update the drive or use another bring-up path"
+        )),
+        _ => Err(format!(
+            "firmware {a}.{b}.{c} is an unreleased build; only the 0.6.12 and 0.6.12-1 releases are accepted"
+        )),
+    }
+}
+
 /// Get_Version request: an empty frame with command id 0x00, as ODrive's own `can_param_access.py` sends it.
 pub fn version_request(node: u8) -> Frame {
     Frame {
