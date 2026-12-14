@@ -568,3 +568,93 @@ mod operator_line_tests {
         assert_eq!(sensor.bus_recovery(), BUS_OK);
     }
 }
+
+/// Reads the operator's lines from input until it ends: a line "reset" asks for the operator reset through on_reset and re-enables the bus after a bus-off once the controller reported its restart, reporting each outcome; nothing else re-enables the bus. The demo runs this on its stdin thread.
+pub fn serve_operator<Role, R: std::io::BufRead>(
+    bus: &SocketBus<Role>,
+    input: R,
+    mut on_reset: impl FnMut(),
+    mut report: impl FnMut(&str),
+) {
+    for line in input.lines().map_while(Result::ok) {
+        if line.trim() == "reset" {
+            on_reset();
+        }
+        match bus.operator_line(&line) {
+            Some(true) => report("bus re-enable after bus-off: granted"),
+            Some(false) => report(
+                "bus re-enable after bus-off: refused: the controller has not reported its restart",
+            ),
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod operator_thread_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// End to end on the operator thread: a bus-off stops commands, the restart alone does not resume them, typing "reset" on the thread's input does, and commands flow again; a "reset" typed before the restart is refused.
+    #[test]
+    fn the_operator_thread_re_enables_the_bus_only_after_bus_off_restart_and_a_typed_reset() {
+        let (mut sensor, peer) = SocketBus::pair().unwrap();
+        let mut commander: SocketBus<Pair> = SocketBus::new(sensor.fd.try_clone().unwrap());
+        commander.recovery = sensor.recovery.clone();
+        let frame = Frame {
+            id: 0x123,
+            len: 0,
+            data: [0; 8],
+            extended: false,
+        };
+        let (mut typed, input) = std::os::unix::net::UnixStream::pair().unwrap();
+        let bus: SocketBus<Pair> = SocketBus::new(sensor.fd.try_clone().unwrap());
+        let recovery = sensor.recovery.clone();
+        let mut bus = bus;
+        bus.recovery = recovery;
+        let (reports, reported) = std::sync::mpsc::channel();
+        let resets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = resets.clone();
+        let thread = std::thread::spawn(move || {
+            serve_operator(
+                &bus,
+                std::io::BufReader::new(input),
+                || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+                |line| reports.send(line.to_string()).unwrap(),
+            )
+        });
+        let wait = |rx: &std::sync::mpsc::Receiver<String>| {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        };
+
+        assert!(commander.send(&frame).is_ok());
+        tests::send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_BUSOFF);
+        assert_eq!(
+            sensor.recv(Duration::from_millis(50)).unwrap_err().kind,
+            "CAN bus off"
+        );
+        assert!(commander.send(&frame).is_err(), "bus-off stops commands");
+
+        writeln!(typed, "reset").unwrap();
+        assert!(wait(&reported).contains("refused"), "no restart yet");
+        assert!(commander.send(&frame).is_err());
+
+        tests::send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_RESTARTED);
+        assert_eq!(sensor.recv(Duration::from_millis(50)).unwrap(), None);
+        assert!(
+            commander.send(&frame).is_err(),
+            "a restart alone never resumes commands"
+        );
+
+        writeln!(typed, "status").unwrap();
+        writeln!(typed, "reset").unwrap();
+        assert!(wait(&reported).contains("granted"));
+        assert!(commander.send(&frame).is_ok(), "commands flow again");
+        assert_eq!(sensor.bus_recovery(), BUS_OK);
+        drop(typed);
+        thread.join().unwrap();
+        assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+}

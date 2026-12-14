@@ -322,19 +322,17 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     }
     // On every CAN run, typing "reset" asks for the operator reset (when the event log or safe stop is on, the motor grants it only when every joint is healthy and reporting). The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
     std::thread::spawn(move || {
-        for line in std::io::stdin().lines().map_while(Result::ok) {
-            if line.trim() == "reset" {
-                if let Some(shared) = OPERATOR_SHARED.get() {
-                    shared.request_reset();
-                }
-            }
-            match operator_bus.as_ref().and_then(|bus| bus.operator_line(&line)) {
-                Some(true) => eprintln!("bus re-enable after bus-off: granted"),
-                Some(false) => eprintln!(
-                    "bus re-enable after bus-off: refused: the controller has not reported its restart"
-                ),
-                None => {}
-            }
+        if let Some(bus) = &operator_bus {
+            quantum_control_core::can::socket::serve_operator(
+                bus,
+                std::io::stdin().lock(),
+                || {
+                    if let Some(shared) = OPERATOR_SHARED.get() {
+                        shared.request_reset();
+                    }
+                },
+                |line| eprintln!("{line}"),
+            );
         }
     });
     if event_log.is_some() || safe_stop.is_some() {
