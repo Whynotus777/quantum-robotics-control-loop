@@ -74,7 +74,7 @@ fn bring_up(
             version: ([4, 4, 58], firmware, 0),
             index_search: Some(Duration::from_millis(300)),
             heartbeat_period: Duration::from_millis(20),
-            estimate_period: Duration::from_millis(2),
+            estimate_period: Duration::from_millis(5),
             watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
             tracking: Some(Tracking {
                 bandwidth_hz: 20.0,
