@@ -1,4 +1,4 @@
-//! The synchronised trapezoid move planner, and its setpoints streamed through the 1 kHz loop's watchdog: joints with different distances and limits leave and arrive together at the shortest duration the tightest joint allows, never exceed a joint's velocity, acceleration or position limit, and bad requests are refused before anything moves.
+//! The synchronised trapezoid and jerk-limited S-curve move planner, and its setpoints streamed through the 1 kHz loop's watchdog: joints with different distances and limits leave and arrive together at the shortest duration the tightest joint allows, never exceed a joint's velocity, acceleration or position limit, and bad requests are refused before anything moves.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -235,4 +235,121 @@ fn streamed_at_1_khz_the_setpoints_are_the_plan_and_a_deadline_miss_stops_the_mo
         stopped,
         "nothing is written after the stop"
     );
+}
+
+const fn jerked(l: JointLimits, jerk_rad_s3: f64) -> JointLimits {
+    JointLimits { jerk_rad_s3, ..l }
+}
+
+/// The three-axis move with a jerk limit on every joint (the slow, tight-acceleration joint has the tightest).
+fn s_curve() -> Plan<3> {
+    let limits = [
+        jerked(LIMITS[0], 30.0),
+        jerked(LIMITS[1], 12.0),
+        jerked(LIMITS[2], 4.0),
+    ];
+    Plan::trapezoid(&limits, START, TARGET).unwrap()
+}
+
+/// One moving joint among resting ones, so the duration has a closed form to check against.
+fn single(distance: f64, velocity: f64, accel: f64, jerk: f64) -> Plan<3> {
+    let l = jerked(limits(velocity, accel), jerk);
+    Plan::trapezoid(&[l; 3], [0.0; 3], [distance, 0.0, 0.0]).unwrap()
+}
+
+#[test]
+fn a_jerk_limit_that_is_unset_changes_nothing() {
+    let unset = [0.0, f64::INFINITY].map(|jerk| {
+        let l = LIMITS.map(|l| jerked(l, jerk));
+        Plan::trapezoid(&l, START, TARGET).unwrap()
+    });
+    let base = plan();
+    for p in &unset {
+        assert!((p.duration_s() - base.duration_s()).abs() < 1e-12);
+        let (a, b) = (p.sample(1.3, &mut 0), base.sample(1.3, &mut 0));
+        assert!((0..3).all(|j| a.position[j] == b.position[j] && a.accel[j] == b.accel[j]));
+    }
+}
+
+#[test]
+fn the_s_curve_duration_matches_the_closed_form_in_each_regime() {
+    // Cruise: ramps of 0.75 s (a/j = 0.25 s jerk phases, 0.25 s flat) cover 0.75 rad of 2, the other 1.25 rad at 1 rad/s.
+    assert!((single(2.0, 1.0, 2.0, 8.0).duration_s() - 2.75).abs() < 1e-9);
+    // No cruise, acceleration reached: peak speed v solves v (v / a + a / j) = d.
+    let v = 0.5 * 2.0 * (-0.25 + (0.0625_f64 + 4.0 * 0.5 / 2.0).sqrt());
+    let t = 2.0 * (v / 2.0 + 0.25);
+    assert!((single(0.5, 1.0, 2.0, 8.0).duration_s() - t).abs() < 1e-9);
+    // Jerk-limited triangle: the acceleration cap is never reached, v^(3/2) = d sqrt(j) / 2.
+    let v = (0.1_f64 * 0.1 * 1.0 / 4.0).cbrt();
+    assert!((single(0.1, 1.0, 2.0, 1.0).duration_s() - 4.0 * (v / 1.0).sqrt()).abs() < 1e-9);
+    // Smoother takes longer: the S-curve is never faster than the trapezoid.
+    assert!(single(2.0, 1.0, 2.0, 8.0).duration_s() > single(2.0, 1.0, 2.0, 0.0).duration_s());
+    assert!(s_curve().duration_s() > plan().duration_s());
+}
+
+#[test]
+fn the_s_curve_keeps_every_joint_in_sync_and_inside_every_limit_including_jerk() {
+    let (plan, mut cursor) = (s_curve(), 0);
+    let total = plan.duration_s();
+    let limits = [30.0, 12.0, 4.0];
+    let dt = 1e-4;
+    let (mut t, mut last) = (0.0, plan.sample(0.0, &mut 0));
+    while t <= total + 0.01 {
+        let r = plan.sample(t, &mut cursor);
+        let shares: Vec<f64> = (0..3)
+            .map(|j| (r.position[j] - START[j]) / (TARGET[j] - START[j]))
+            .collect();
+        if t <= total {
+            assert!(shares.iter().all(|s| (s - shares[0]).abs() < 1e-9), "t {t}");
+        }
+        for j in 0..3 {
+            assert!(
+                r.velocity[j].abs() <= LIMITS[j].velocity_rad_s + 1e-9,
+                "speed {j} at {t}"
+            );
+            assert!(
+                r.accel[j].abs() <= LIMITS[j].accel_rad_s2 + 1e-9,
+                "accel {j} at {t}"
+            );
+            assert!((-3.0..=3.0).contains(&r.position[j]));
+            // Acceleration is continuous and ramps no faster than the jerk limit (a step would show as a jump here).
+            let jerk = (r.accel[j] - last.accel[j]).abs() / dt;
+            assert!(jerk <= limits[j] * (1.0 + 1e-6), "jerk {j} at {t}: {jerk}");
+        }
+        last = r;
+        t += dt;
+    }
+    let end = plan.sample(total, &mut cursor);
+    for j in 0..3 {
+        assert!((end.position[j] - TARGET[j]).abs() < 1e-9, "joint {j}");
+        assert!(end.velocity[j].abs() < 1e-9 && end.accel[j].abs() < 1e-9);
+    }
+    // The tightest joint really uses its jerk limit (the plan is not slower than it must be).
+    let mut cursor = 0;
+    let peak = (0..=(total * 1e4) as usize)
+        .map(|k| {
+            let (a, b) = (
+                plan.sample(k as f64 * 1e-4, &mut cursor),
+                plan.sample(k as f64 * 1e-4 + 1e-4, &mut cursor),
+            );
+            (b.accel[2] - a.accel[2]).abs() / 1e-4
+        })
+        .fold(0.0_f64, f64::max);
+    assert!((peak - 4.0).abs() < 0.05, "{peak}");
+}
+
+#[test]
+fn a_joint_with_no_usable_speed_or_acceleration_limit_is_refused_only_if_it_moves() {
+    let mut l = LIMITS;
+    l[1] = limits(0.0, 4.0);
+    assert!(matches!(
+        Plan::trapezoid(&l, START, TARGET).unwrap_err(),
+        PlanError::Exceeds {
+            joint: 1,
+            quantity: Quantity::Velocity,
+            ..
+        }
+    ));
+    let still = [TARGET[0], START[1], TARGET[2]];
+    assert!(Plan::trapezoid(&l, START, still).is_ok());
 }

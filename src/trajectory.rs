@@ -1,4 +1,4 @@
-//! A vendor-general multi-joint trajectory follower: time-parameterized waypoints become quintic segments shared by all joints (stopping at each waypoint, or passing through it at a blended velocity with zero acceleration), so every joint arrives together; each segment's exact position, velocity, acceleration and jerk peaks are checked against the joint's limits before any motion, and the plan is then followed in each joint's own control mode while the tracking error is logged and a breach trips the coordinated safe stop. A move to joint targets is planned as one synchronised trapezoidal velocity profile ([Plan::trapezoid]).
+//! A vendor-general multi-joint trajectory follower: time-parameterized waypoints become quintic segments shared by all joints (stopping at each waypoint, or passing through it at a blended velocity with zero acceleration), so every joint arrives together; each segment's exact position, velocity, acceleration and jerk peaks are checked against the joint's limits before any motion, and the plan is then followed in each joint's own control mode while the tracking error is logged and a breach trips the coordinated safe stop. A move to joint targets is planned as one synchronised trapezoidal or jerk-limited S-curve velocity profile ([Plan::trapezoid]).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -255,7 +255,7 @@ impl<const N: usize> Plan<N> {
         Ok(Self { segments })
     }
 
-    /// One move from 'start' to 'target' as a trapezoidal velocity profile that every joint shares in time: all joints accelerate for the same 'ta', cruise, and decelerate for 'ta', so they leave and arrive together, at the shortest duration the tightest joint's velocity and acceleration limits allow. Jerk is not limited (the acceleration steps), which is why the jerk limit is not checked here. Refused before anything moves when a start or target is outside a joint's position range or no joint moves.
+    /// One move from 'start' to 'target' as a velocity profile every joint shares in time, so they leave and arrive together at the shortest duration the tightest joint's limits allow: a trapezoid (constant acceleration ramps) when no jerk limit is set, or an S-curve (acceleration itself ramped, so a drive that rejects steps in acceleration is not asked for one) when any moving joint sets 'jerk_rad_s3' above zero. A jerk limit of zero or infinity means unset. Refused before anything moves when a start or target is outside a joint's position range, a moving joint has no positive finite speed or acceleration limit, or no joint moves.
     pub fn trapezoid(
         limits: &[JointLimits; N],
         start: [f64; N],
@@ -286,78 +286,104 @@ impl<const N: usize> Plan<N> {
                 ));
             }
         }
-        // A shared ramp 'r' in a move of duration 'total' gives joint j the speed d / (total - r) and the acceleration that over r. The speed limit caps r from above; the acceleration limit needs r (total - r) >= d / a, which the largest allowed r serves best. Feasibility only improves as 'total' grows, so the shortest duration is found by bisection.
-        let widest = |total: f64| {
-            (0..N)
-                .map(|j| total - dist[j].abs() / limits[j].velocity_rad_s)
-                .fold(total / 2.0, f64::min)
-        };
-        let feasible = |total: f64| {
-            let r = widest(total);
-            r > 0.0
-                && (0..N).all(|j| {
-                    r * (total - r) * (1.0 + 1e-12) >= dist[j].abs() / limits[j].accel_rad_s2
-                })
-        };
-        if dist.iter().all(|d| *d == 0.0) {
+        let moving: Vec<usize> = (0..N).filter(|&j| dist[j] != 0.0).collect();
+        if moving.is_empty() {
             return Err(PlanError::NoMotion);
         }
-        let (mut lo, mut hi) = (0.0, 1.0);
-        while !feasible(hi) {
-            lo = hi;
-            hi *= 2.0;
-        }
-        for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
-            if feasible(mid) {
-                hi = mid;
-            } else {
-                lo = mid;
+        // Every joint follows the same unit-distance shape scaled by its distance d, so its peaks are d times the shape's: the shape's speed, acceleration and jerk are capped by the tightest limit per unit of distance.
+        let (mut vmax, mut amax, mut jmax) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        for &j in &moving {
+            let (l, d) = (&limits[j], dist[j].abs());
+            for (quantity, limit) in [
+                (Quantity::Velocity, l.velocity_rad_s),
+                (Quantity::Acceleration, l.accel_rad_s2),
+            ] {
+                if !(limit > 0.0 && limit.is_finite()) {
+                    return Err(exceeds(j, quantity, f64::INFINITY, limit));
+                }
+            }
+            vmax = vmax.min(l.velocity_rad_s / d);
+            amax = amax.min(l.accel_rad_s2 / d);
+            if l.jerk_rad_s3 > 0.0 && l.jerk_rad_s3.is_finite() {
+                jmax = jmax.min(l.jerk_rad_s3 / d);
             }
         }
-        let total = hi;
-        let ramp = widest(total);
-        let cruise = total - 2.0 * ramp;
-        let speed: [f64; N] = std::array::from_fn(|j| dist[j] / (total - ramp));
-        for j in 0..N {
-            let (v, a) = (speed[j].abs(), speed[j].abs() / ramp);
-            // The shared ramp times were derived from the limits, so a breach here is rounding only.
+        // The shortest ramp to speed v: jerk up and down (tj each, no flat part) when v is reached before the acceleration cap, else with a flat part ta. Two ramps cover v (2 tj + ta) of the unit distance.
+        let ramp = |v: f64| {
+            if v * jmax <= amax * amax {
+                ((v / jmax).sqrt(), 0.0)
+            } else {
+                (amax / jmax, v / amax - amax / jmax)
+            }
+        };
+        let covered = |v: f64| v * (2.0 * ramp(v).0 + ramp(v).1);
+        // Cruise at the speed cap if the distance allows it, else the highest speed whose two ramps use the whole distance (no cruise).
+        let (v, cruise) = if covered(vmax) <= 1.0 {
+            (vmax, (1.0 - covered(vmax)) / vmax)
+        } else {
+            let triangle = (jmax / 4.0).cbrt();
+            let v = if triangle * jmax <= amax * amax {
+                triangle
+            } else {
+                0.5 * amax * ((amax / jmax).powi(2) + 4.0 / amax).sqrt() - 0.5 * amax * amax / jmax
+            };
+            (v, 0.0)
+        };
+        let (tj, ta) = ramp(v);
+        let peak_accel = v / (tj + ta);
+        let jerk = if tj > 1e-12 { peak_accel / tj } else { 0.0 };
+        for &j in &moving {
+            let d = dist[j].abs();
             for (quantity, peak, limit) in [
-                (Quantity::Velocity, v, limits[j].velocity_rad_s),
-                (Quantity::Acceleration, a, limits[j].accel_rad_s2),
+                (Quantity::Velocity, v * d, limits[j].velocity_rad_s),
+                (
+                    Quantity::Acceleration,
+                    peak_accel * d,
+                    limits[j].accel_rad_s2,
+                ),
+                (Quantity::Jerk, jerk * d, limits[j].jerk_rad_s3),
             ] {
-                if peak > limit * (1.0 + 1e-9) {
+                // Rounding only: the shape was derived from the limits. A jerk limit that is not set (zero or infinite) is not checked.
+                let set = quantity != Quantity::Jerk || (limit > 0.0 && limit.is_finite());
+                if set && peak > limit * (1.0 + 1e-9) {
                     return Err(exceeds(j, quantity, peak, limit));
                 }
             }
         }
-        let mut segments = Vec::with_capacity(3);
-        let mut t = 0.0;
-        let mut at = start;
-        for (len, accel_sign) in [(ramp, 1.0), (cruise, 0.0), (ramp, -1.0)] {
+        // Seven phases (jerk up, hold, jerk down, cruise, jerk down, hold, jerk up) as (length, acceleration at its start, jerk); each is a cubic in the segment's own time, scaled by every joint's distance.
+        let phases = [
+            (tj, 0.0, jerk),
+            (ta, peak_accel, 0.0),
+            (tj, peak_accel, -jerk),
+            (cruise, 0.0, 0.0),
+            (tj, 0.0, -jerk),
+            (ta, -peak_accel, 0.0),
+            (tj, -peak_accel, jerk),
+        ];
+        let mut segments = Vec::with_capacity(phases.len());
+        let (mut t, mut p, mut speed) = (0.0, 0.0, 0.0);
+        for (len, a0, jk) in phases {
             if len <= 1e-12 {
                 continue;
             }
             let c = std::array::from_fn(|j| {
-                // Position over the segment in u = (t - t0) / len: p0 + v len u + 0.5 (+-v/ramp) len^2 u^2, starting at the speed the ramp up has reached (v) on cruise and down.
-                let v0 = match accel_sign {
-                    a if a > 0.0 => 0.0,
-                    _ => speed[j],
-                };
-                let a = accel_sign * speed[j] / ramp;
-                [at[j], v0 * len, 0.5 * a * len * len, 0.0, 0.0, 0.0]
+                [
+                    start[j] + dist[j] * p,
+                    dist[j] * speed * len,
+                    dist[j] * a0 * len * len / 2.0,
+                    dist[j] * jk * len * len * len / 6.0,
+                    0.0,
+                    0.0,
+                ]
             });
             segments.push(Segment {
                 t0: t,
                 t1: t + len,
                 c,
             });
-            for j in 0..N {
-                let v0 = if accel_sign > 0.0 { 0.0 } else { speed[j] };
-                let a = accel_sign * speed[j] / ramp;
-                at[j] += v0 * len + 0.5 * a * len * len;
-            }
             t += len;
+            p += speed * len + a0 * len * len / 2.0 + jk * len * len * len / 6.0;
+            speed += a0 * len + jk * len * len / 2.0;
         }
         Ok(Self { segments })
     }
