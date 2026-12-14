@@ -413,23 +413,6 @@ fn arm<C: JointCodec, B: CommandBus, K: Clock, const N: usize>(
     Ok(())
 }
 
-/// Reads the inner sensor several times per read: on a bus with other drives their frames share the sensor's per-read budget, so one read per cycle falls behind and the host would act on old state.
-struct Burst<S>(S);
-
-impl<S: SensorInput<1>> SensorInput<1> for Burst<S> {
-    fn read(&mut self) -> Result<Sample<1>, IoError> {
-        let mut last = self.0.read();
-        for _ in 1..BURST {
-            match (&last, self.0.read()) {
-                (Ok(a), Ok(b)) if a.sequence == b.sequence => break,
-                (_, Ok(b)) => last = Ok(b),
-                _ => break,
-            }
-        }
-        last
-    }
-}
-
 /// Keeps SYNC and the heartbeat going on every read of a sensor, so a CANopen drive reports and stays enabled through the phases of the jog in which the motor writes nothing.
 struct Beat<S, B, C> {
     inner: S,
@@ -604,7 +587,14 @@ impl<S: Site> Jog<'_, S> {
             .wait_for_feedback(Duration::from_secs(2))
             .map_err(|e| format!("no feedback: {}", e.kind))?;
         let last = LastWrite::new(clock.now());
-        let sensor = Burst(sensor);
+        // Several reads per cycle (other drives' frames share each read's wait), cut at the read budget so frames still arriving cost stale data, not an overrun; the stale limit stays FEEDBACK_STALE_S because an ODrive reports only every 10 ms.
+        let sensor = crate::read_budget::Budgeted {
+            inner: sensor,
+            clock: self.site.clock(),
+            budget: Duration::from_secs_f64(crate::read_budget::READ_SHARE / o.hz),
+            per_read: Duration::from_secs_f64(0.25 / o.hz),
+            reads: BURST,
+        };
         let mut motor = Noting {
             inner: CanMotor::<_, _, 1>::new(tx, codec.clone()).with_modes([ControlMode::Torque]),
             last: last.clone(),
