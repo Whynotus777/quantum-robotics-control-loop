@@ -182,6 +182,15 @@ impl Setup {
                     .into(),
             );
         }
+        if self.home_method.is_some() && self.home.is_none() {
+            // A CiA 402 drive homes by its own method; only the time it may take is ours to bound.
+            return match self.home_timeout_s {
+                Some(t) if !(t > 0.0 && t <= 60.0) => {
+                    Err("home_timeout= must be above 0 and at most 60 s".into())
+                }
+                _ => Ok(()),
+            };
+        }
         let Some(method) = self.home else {
             let given = [
                 self.home_dir,
