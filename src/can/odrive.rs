@@ -53,6 +53,8 @@ pub const WATCHDOG_TIMER_EXPIRED: u32 = 0x0100_0000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxisState {
     Idle = 1,
+    /// ENCODER_INDEX_SEARCH: the drive turns the motor until it finds its encoder index, then returns to idle.
+    EncoderIndexSearch = 6,
     ClosedLoopControl = 8,
 }
 
@@ -91,12 +93,26 @@ pub struct ODrive<const N: usize> {
     nm_per_amp: [f64; N],
     /// The flat-endpoint id of `axis.config.can.iq_msg_rate_ms` and the period to set it to, once known: `arm` then writes it so the drive streams Get_Iq.
     iq_stream: Option<(u16, u32)>,
+    /// Joints that must complete an index search before a position move or the closed-loop request, and which have.
+    index_gate: Option<(u64, super::odrive_index::HomedMask)>,
 }
 
 impl<const N: usize> ODrive<N> {
     /// Rejects the unaddressed id `0x3f`, ids above it, and duplicates.
     pub fn new(nodes: [u8; N]) -> Result<Self, &'static str> {
         Self::build(nodes, [1.0; N])
+    }
+
+    /// Fails closed for the joints in 'joints' (bit i is joint i) until 'homed' marks them: no closed-loop request, and a position command becomes an idle request.
+    pub fn requiring_index(mut self, joints: u64, homed: super::odrive_index::HomedMask) -> Self {
+        self.index_gate = Some((joints, homed));
+        self
+    }
+
+    fn unhomed(&self, joint: usize) -> bool {
+        self.index_gate
+            .as_ref()
+            .is_some_and(|(need, homed)| need & (1 << joint) != 0 && !homed.is_homed(joint))
     }
 
     /// Makes `arm` also write `iq_msg_rate_ms` (flat-endpoint id `endpoint` of the drive's firmware) to `rate_ms`, so every axis streams its measured current (Get_Iq) and `Sample::torques` is filled.
@@ -127,6 +143,7 @@ impl<const N: usize> ODrive<N> {
             nodes,
             nm_per_amp,
             iq_stream: None,
+            index_gate: None,
         })
     }
 
@@ -209,6 +226,9 @@ impl<const N: usize> JointCodec for ODrive<N> {
     }
 
     fn encode_command(&self, joint: usize, c: &JointCommand) -> Frame {
+        if c.mode == ControlMode::Position && self.unhomed(joint) {
+            return self.set_axis_state(joint, AxisState::Idle);
+        }
         let node = self.nodes[joint];
         let (pos, vel) = (c.position_rad / TAU, c.velocity_rad_s / TAU);
         let mut d = [0; 8];
@@ -275,6 +295,9 @@ impl<const N: usize> JointCodec for ODrive<N> {
     }
 
     fn arm(&self, joint: usize, mode: ControlMode) -> Vec<Frame> {
+        if self.unhomed(joint) {
+            return Vec::new();
+        }
         let mut frames = self.arm_frames(joint, mode).to_vec();
         if let Some((endpoint, rate_ms)) = self.iq_stream {
             let mut data = [0; 8];
@@ -462,6 +485,14 @@ pub fn encode_estimates(node: u8, position_turns: f32, velocity_turns_per_s: f32
     data[..4].copy_from_slice(&position_turns.to_le_bytes());
     data[4..].copy_from_slice(&velocity_turns_per_s.to_le_bytes());
     frame(id(node, CMD_ENCODER_ESTIMATES), &data)
+}
+
+/// (node, error word, axis state) of a heartbeat frame.
+pub fn decode_heartbeat(f: &Frame) -> Option<(u8, u32, u8)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_HEARTBEAT && f.len >= 5).then(|| {
+        let error = u32::from_le_bytes([f.data[0], f.data[1], f.data[2], f.data[3]]);
+        ((f.id >> 5) as u8, error, f.data[4])
+    })
 }
 
 #[cfg(test)]

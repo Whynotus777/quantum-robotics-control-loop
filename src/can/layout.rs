@@ -17,7 +17,7 @@
 //! A `cia402` joint needs `rated` (the drive's rated torque, N m, object 0x6076) and takes `pos_scale` and `vel_scale` (the drive's user units per rad and per rad/s, default 10000) and `guard` (its consumer heartbeat time in ms, default 100): the units must be finite and above zero,
 //! the joint's limits must fit the PDO fields at those units, and the joint is refused on a bus with an ODrive or RMD joint whose CAN ids overlap the CANopen ones.
 //! Calibration (see [`crate::calibration`]): `offset` is the encoder reading at joint zero (rad), `dir` is `1` or `-1`, and `min` and `max` are soft position limits in joint
-//! radians. Homing (see [`crate::homing`]): `home=current|stop` (`index` is rejected: no codec reports an index flag), with `home_dir`, `home_speed` (rad/s), `home_torque` (N m, hard stop) and `home_timeout` (s).
+//! radians. Homing (see [`crate::homing`]): `home=current|stop` (`index` is accepted for 'odrive' only: it opts the joint into the drive's own index search and the homed-state gate, see 'odrive_index'), with `home_dir`, `home_speed` (rad/s), `home_torque` (N m, hard stop) and `home_timeout` (s).
 //!
 //! A version 1 file has no slots, gains or limits and every joint at `loop_hz`: it loads as the same layout in version 2 ([`Layout::source_version`]
 //! says it was migrated) and [`Layout::to_text`] writes it out as version 2.
@@ -318,13 +318,9 @@ fn syntax(line: usize, what: impl Into<String>) -> LayoutError {
 }
 
 impl Vendor {
-    /// Whether the vendor's codec decodes an encoder-index flag; none does (ODrive's CANSimple messages carry none), so index homing would only time out.
+    /// Whether the drive can find its own encoder index on request. Only ODrive can (axis state ENCODER_INDEX_SEARCH, see 'odrive_index'); no codec decodes an index flag for a host-driven search.
     const fn reports_index(self) -> bool {
-        match self {
-            Self::Odrive | Self::Ak | Self::AkServo | Self::Rmd | Self::Cia402 | Self::Generic => {
-                false
-            }
-        }
+        matches!(self, Self::Odrive)
     }
 
     fn parse(s: &str) -> Option<Self> {
@@ -640,6 +636,15 @@ pub struct Runtime<const N: usize> {
 }
 
 impl Layout {
+    /// Bit i set: joint i has home=index, so its codec must be gated on a completed index search ('ODrive::requiring_index').
+    pub fn index_joints(&self) -> u64 {
+        self.joints
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.setup.home == Some(Method::Index))
+            .fold(0, |m, (i, _)| m | (1 << i))
+    }
+
     /// A shipped preset by name (`mixed-6`, `fd-24x3`, `mixed-rate`), parsed and validated.
     pub fn preset(name: &str) -> Option<Result<Self, LayoutError>> {
         PRESETS

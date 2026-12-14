@@ -347,10 +347,6 @@ fn bad_calibration_and_homing_fields_are_refused() {
             "min= must be below max=",
         ),
         (
-            "odrive id=1 mode=torque bus=0 hz=500 home=index",
-            "does not: use home=stop or home=current",
-        ),
-        (
             "rmd id=1 mode=torque bus=0 hz=500 home=index",
             "home=index needs a drive that reports its encoder index",
         ),
@@ -405,4 +401,23 @@ fn the_odrive_bringup_layout_is_valid_and_within_the_bringup_cap() {
         );
         assert!(!format!("{:?}", j.setup.home).contains("Index"));
     }
+}
+
+#[test]
+fn home_index_is_accepted_for_odrive_only_and_selects_the_gated_joints() {
+    let head = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\n";
+    let odrive = |tail: &str| {
+        Layout::parse(&format!("{head}joint 0 odrive id=1 mode=torque bus=0 hz=500 {tail}\njoint 1 odrive id=2 mode=torque bus=0 hz=500\njoint 2 odrive id=3 mode=torque bus=0 hz=500 home=index\n"))
+    };
+    assert_eq!(
+        odrive("home=index")
+            .expect("odrive may home by index")
+            .index_joints(),
+        0b101
+    );
+    assert_eq!(odrive("home=current").expect("valid").index_joints(), 0b100);
+    assert!(Layout::parse(&format!(
+        "{head}joint 0 rmd id=1 mode=torque bus=0 hz=500 home=index\n"
+    ))
+    .is_err());
 }

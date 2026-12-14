@@ -28,4 +28,8 @@ Every CAN run ends with one line, for example:
 | Typed `stop` | operator stops | `exit: operator stop`, drives e-stopped |
 | More than 5 consecutive deadline misses | deadline misses | `exit: e-stop: deadline misses` |
 
-After any stop an ODrive keeps its e-stop latched until its errors are cleared (checklist step 7). Not covered: encoder index homing, and anything on real hardware.
+After any stop an ODrive keeps its e-stop latched until its errors are cleared (checklist step 7). Not covered: anything on real hardware.
+
+## Encoder index homing (opt-in, software only)
+
+A joint with 'home=index' in the layout (ODrive only) is meant to be gated on a completed index search: 'Layout::index_joints' gives the joints, 'ODrive::requiring_index' makes the codec send no closed-loop request and turn any position command into an idle request until 'run_index_search' has marked the joint homed. The search requests axis state 6 (ENCODER_INDEX_SEARCH) and counts as done only after the heartbeat showed state 6 and then idle with no error. A timeout (the caller's limit), a nonzero axis error or a bus error sends the axis to idle and leaves it unhomed. Tested against the simulated drive only. Unverified on a real drive: that firmware returns to idle after a successful search (a build that goes straight to closed loop would time out and stay disabled, which is safe but needs a firmware-specific rule), and the search's motion and timing. 'control_loop_demo' and 'commission' do not call the search yet.

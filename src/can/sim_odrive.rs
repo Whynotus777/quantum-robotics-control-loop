@@ -117,6 +117,8 @@ struct Shared {
     /// Bit i set: axis i sends no encoder estimates.
     mute_estimates: AtomicU64,
     injected_error: Vec<AtomicU32>,
+    /// Bit i set: axis i's index search has found the index.
+    finish_search: AtomicU64,
     estop_at: Mutex<Vec<Option<Instant>>>,
     estimates: AtomicU64,
     heartbeats: AtomicU64,
@@ -174,6 +176,7 @@ impl SimOdrive {
             mute_heartbeats: AtomicU64::new(0),
             mute_estimates: AtomicU64::new(0),
             injected_error: (0..N).map(|_| AtomicU32::new(0)).collect(),
+            finish_search: AtomicU64::new(0),
             estop_at: Mutex::new(vec![None; N]),
             estimates: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -199,6 +202,11 @@ impl SimOdrive {
     }
 
     /// Raises `bits` in axis `axis`'s error word: it idles at once and its next heartbeat reports the error.
+    /// Axis 'axis' finds its encoder index: a searching axis returns to idle, as the drive does. Never calling this is a search that never ends.
+    pub fn finish_index_search(&self, axis: usize) {
+        self.shared.finish_search.fetch_or(1 << axis, Relaxed);
+    }
+
     pub fn inject_axis_error(&self, axis: usize, bits: u32) {
         self.shared.injected_error[axis].fetch_or(bits, Relaxed);
     }
@@ -332,11 +340,13 @@ impl Axis {
                 Reaction::Nothing
             }
             HostMsg::SetAxisState(state) => {
-                self.state = if state == AxisState::ClosedLoopControl as u32 && self.error == 0 {
-                    AxisState::ClosedLoopControl
-                } else {
-                    AxisState::Idle
+                self.state = match state {
+                    s if self.error != 0 || s == AxisState::Idle as u32 => AxisState::Idle,
+                    s if s == AxisState::ClosedLoopControl as u32 => AxisState::ClosedLoopControl,
+                    s if s == AxisState::EncoderIndexSearch as u32 => AxisState::EncoderIndexSearch,
+                    _ => AxisState::Idle,
                 };
+                self.torque_nm = 0.0;
                 if self.state == AxisState::Idle {
                     self.torque_nm = 0.0;
                     return Reaction::Idled;
@@ -435,6 +445,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let mut heartbeats = Tick::new(self.cfg.heartbeat_period, start);
         while !self.shared.stop.load(Relaxed) {
             self.apply_injected_errors();
+            self.apply_finished_searches();
             self.expire_watchdogs();
             let now = Instant::now();
             let wait = estimates
@@ -474,6 +485,16 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         }
         if any {
             self.drive();
+        }
+    }
+
+    fn apply_finished_searches(&mut self) {
+        for (i, axis) in self.axes.iter_mut().enumerate() {
+            if axis.state == AxisState::EncoderIndexSearch
+                && self.shared.finish_search.fetch_and(!(1 << i), Relaxed) & (1 << i) != 0
+            {
+                axis.state = AxisState::Idle;
+            }
         }
     }
 
