@@ -63,7 +63,7 @@ impl HostLoad {
         })
     }
 
-    /// One jog_host JSON line: what each CPU gained since the earlier reading, next to the jog's worst wake lateness, longest overrun streak, per-phase cycle timing ([crate::phase]) and the CPU the loop was pinned to.
+    /// One jog_host JSON line: what each CPU gained since the earlier reading, next to the jog's worst wake lateness, longest overrun streak, per-phase cycle timing ([crate::phase]), the stop reason (null when the jog ran to the end) and the CPU the loop was pinned to.
     pub fn jog_line(
         &self,
         before: &Self,
@@ -71,12 +71,13 @@ impl HostLoad {
         phases: &crate::phase::Summary,
         pinned_cpu: Option<usize>,
         ok: bool,
+        stop: Option<crate::safety::EstopReason>,
     ) -> String {
         let diff = |a: &[u64], b: &[u64]| -> Vec<u64> {
             a.iter().zip(b).map(|(x, y)| x.saturating_sub(*y)).collect()
         };
         format!(
-            r#"{{"ts":{:.3},"event":"jog_host","ok":{ok},"pinned_cpu":{},"steal_ticks":{},"softirq_ticks":{},"net_rx":{},"wake_max_all_us":{:.0},"longest_overrun_streak":{},"lateness_hist":{},"thread_run_delay_us":{},"involuntary_switches":{},"phases":{}}}"#,
+            r#"{{"ts":{:.3},"event":"jog_host","ok":{ok},"pinned_cpu":{},"steal_ticks":{},"softirq_ticks":{},"net_rx":{},"wake_max_all_us":{:.0},"longest_overrun_streak":{},"lateness_hist":{},"thread_run_delay_us":{},"involuntary_switches":{},"stop":{},"phases":{}}}"#,
             epoch_s(),
             pinned_cpu.map_or("null".to_string(), |c| c.to_string()),
             arr(&diff(&self.steal_ticks, &before.steal_ticks)),
@@ -92,6 +93,7 @@ impl HostLoad {
             self.involuntary
                 .zip(before.involuntary)
                 .map_or("null".to_string(), |(a, b)| a.saturating_sub(b).to_string()),
+            stop.map_or("null".to_string(), |r| format!("\"{r:?}\"")),
             phases.json(),
         )
     }

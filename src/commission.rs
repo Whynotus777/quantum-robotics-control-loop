@@ -674,7 +674,8 @@ impl<S: Site> Jog<'_, S> {
                     &out.timing,
                     &crate::phase::summary(),
                     pinned,
-                    out.estop_reason.is_none()
+                    out.estop_reason.is_none(),
+                    out.estop_reason
                 )
             );
         }

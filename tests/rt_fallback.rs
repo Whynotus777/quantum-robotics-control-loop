@@ -104,6 +104,7 @@ fn the_host_load_line_carries_per_cpu_steal_softirq_and_net_rx_as_json() {
         &quantum_control_core::phase::summary(),
         Some(3),
         true,
+        None,
     );
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     let cpus = v["steal_ticks"].as_array().unwrap().len();
@@ -111,6 +112,7 @@ fn the_host_load_line_carries_per_cpu_steal_softirq_and_net_rx_as_json() {
     assert_eq!(v["softirq_ticks"].as_array().unwrap().len(), cpus);
     assert_eq!(v["net_rx"].as_array().unwrap().len(), cpus);
     assert_eq!(v["pinned_cpu"], 3);
+    assert!(v["stop"].is_null(), "{line}");
     assert_eq!(
         v["phases"]["edges_us"].as_array().unwrap().len(),
         3,

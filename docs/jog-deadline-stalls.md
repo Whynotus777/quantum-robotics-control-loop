@@ -31,3 +31,14 @@ About one jog in 500 has a stall of 3 ms or more (5 of 2614) and two in 2614 rea
 ## Still open
 
 Run the vcan job on a runner that reports steal time, or on the bench machine with the loop on an isolated CPU, to confirm the stall is outside the guest. That cannot be done from a hosted runner.
+
+## Late wakes: what the loop already does (round 44)
+
+The first failing jogs with a 'phases' block (run 49335941649, five failing jogs, all with a clean pre-flight of 0 late wakes in 3000) show the stall inside the reply wait: a 'ppoll' with a 250 us timeout returned 2.3 to 7.3 ms late (wait max 2277, 4674, 7316, 5878 and 2645 us; send, receive and compute stayed under 25 us in the slowest cycle of every jog). The wake from the loop's own sleep was late too in the same jogs (7913, 5737, 3727, 2471 and 4074 us), steal and involuntary switches were 0 and thread run delay was 128 us or less. A timer firing milliseconds late with the thread never runnable is the host not delivering the wake, the same host-stall class as above, now seen at the poll as well as at the sleep.
+
+What the loop does about it, tested on virtual time in 'tests/late_wake.rs':
+- A poll that overshoots ends that cycle's reads at once: the read budget (0.59 of the period) stops the burst after the late read, so a 2.3 ms overshoot costs a 2.8 ms cycle (the read before it and the late one) and two missed periods, not the 4 ms or more of finishing the burst. Nothing further can be saved: the time is already gone.
+- A stall counts one missed period per period it swallowed. 5.4 ms passes with a streak of 5, 5.9 ms is a streak of 6 and the watchdog's stop (more than 5). So a single 7.9 ms stall is a streak of 7 on its own; the streak of 7 in the failing jog above is that one stall, not a cascade of cycles each running long.
+
+So a late wake cannot be made harmless without moving the stop bound: skipping work after a late wake does not give the time back, and not counting the swallowed periods would hide a real stall on the bench. The decision above stands. What changed is the evidence: each 'jog_host' line now also carries the stop reason ('stop': the watchdog's reason, or null), so a stale-feedback stop and a deadline-miss stop can be told apart without the failure text.
+
