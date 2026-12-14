@@ -851,6 +851,21 @@ fn main() {
         check_bus(&args, nodes, hz);
     }
     println!("quantum-control-core demo: {hz} Hz for {seconds} s, {JOINTS} joints, spin tail {spin_us} us");
+    // First bring-up on real drives: refuse a CAN run whose command clamp is above the bring-up cap, unless the operator overrides it.
+    if can_if.is_some() {
+        let allow = args.iter().any(|a| a == "--bringup-allow-limits");
+        let cap = if allow && safety.max_command.is_finite() && safety.max_command > 0.0 {
+            f64::INFINITY
+        } else {
+            quantum_control_core::safety::BRINGUP_MAX_COMMAND
+        };
+        if let Some(why) =
+            quantum_control_core::safety::bringup_limit_refusal(safety.max_command, cap)
+        {
+            eprintln!("refusing to start: {why}");
+            std::process::exit(2);
+        }
+    }
     let (report, last_cmd, last_pos) = match can_if {
         Some(ifname) => run_can(
             &ifname,

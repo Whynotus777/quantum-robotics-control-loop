@@ -214,3 +214,37 @@ impl<const N: usize> Watchdog<N> {
         }
     }
 }
+
+/// Highest command clamp allowed on a first bring-up run, in the unit of the joint's mode (N m, rad/s or rad); the default clamp.
+pub const BRINGUP_MAX_COMMAND: f64 = 5.0;
+
+/// Why a command clamp is unsafe for first bring-up, or None when it is finite, positive and at most the cap.
+pub fn bringup_limit_refusal(max_command: f64, cap: f64) -> Option<String> {
+    if !max_command.is_finite() || max_command <= 0.0 {
+        Some(format!(
+            "command clamp {max_command} is not a positive finite limit"
+        ))
+    } else if max_command > cap {
+        Some(format!(
+            "command clamp {max_command} exceeds the bring-up cap {cap}; lower --max-torque or pass --bringup-allow-limits to override"
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod bringup_limit_tests {
+    use super::*;
+
+    #[test]
+    fn bringup_refuses_clamps_above_the_cap_or_not_positive_and_finite() {
+        assert!(bringup_limit_refusal(5.0, BRINGUP_MAX_COMMAND).is_none());
+        assert!(bringup_limit_refusal(0.5, BRINGUP_MAX_COMMAND).is_none());
+        assert!(bringup_limit_refusal(5.01, BRINGUP_MAX_COMMAND).is_some());
+        assert!(bringup_limit_refusal(0.0, BRINGUP_MAX_COMMAND).is_some());
+        assert!(bringup_limit_refusal(-1.0, BRINGUP_MAX_COMMAND).is_some());
+        assert!(bringup_limit_refusal(f64::NAN, BRINGUP_MAX_COMMAND).is_some());
+        assert!(bringup_limit_refusal(f64::INFINITY, BRINGUP_MAX_COMMAND).is_some());
+    }
+}
