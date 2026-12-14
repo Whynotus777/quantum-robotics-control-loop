@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use quantum_control_core::bench::{Sequence, Status, STAGES};
 
-/// Runs the four stages with 'fail_at' failing (none: all pass); returns the sequence and how many stage bodies ran.
+/// Runs every stage with 'fail_at' failing (none: all pass); returns the sequence and how many stage bodies ran.
 fn run(fail_at: Option<usize>) -> (Sequence, usize) {
     let ran = Cell::new(0);
     let mut seq = Sequence::new();
@@ -67,7 +67,7 @@ fn a_failure_at_any_stage_skips_every_later_stage_without_running_it() {
 #[test]
 fn a_clean_run_passes_every_stage_and_reports_the_stop_reason() {
     let (seq, ran) = run(None);
-    assert_eq!((ran, seq.passed()), (4, true));
+    assert_eq!((ran, seq.passed()), (STAGES.len(), true));
     let v: serde_json::Value = serde_json::from_str(&seq.to_json()).unwrap();
     assert_eq!(
         (v["verdict"].as_str(), v["stop_reason"].as_str()),

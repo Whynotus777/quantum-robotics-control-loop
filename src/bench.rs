@@ -1,11 +1,11 @@
-//! The bench bring-up sequence as one fail-closed run: bench check, commissioning, the synchronised move, the safe stop, each timed and reported, with the first failure skipping every later stage so nothing moves after a check that did not pass, and one JSON report of the lot.
+//! The bench bring-up sequence as one fail-closed run: bench check, commissioning, homing, the synchronised move, the safe stop, each timed and reported, with the first failure skipping every later stage so nothing moves after a check that did not pass, and one JSON report of the lot.
 
 use std::time::Instant;
 
 use crate::report::json_str;
 
 /// The stages, in the only order they run.
-pub const STAGES: [&str; 4] = ["bench_check", "commission", "move", "safe_stop"];
+pub const STAGES: [&str; 5] = ["bench_check", "commission", "home", "move", "safe_stop"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
