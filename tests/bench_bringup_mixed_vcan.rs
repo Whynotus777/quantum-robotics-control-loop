@@ -140,7 +140,7 @@ fn bring_up(silence_in_move: bool) -> serde_json::Value {
         m.join().unwrap();
     }
     let json = seq.to_json();
-    eprintln!("{json}");
+    eprintln!("{json}\n  CiA 402 drive as it saw it: {}", servo.report());
     serde_json::from_str(&json).unwrap()
 }
 

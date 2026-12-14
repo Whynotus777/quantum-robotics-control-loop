@@ -372,8 +372,10 @@ fn follow<C: JointCodec + Clone>(
         period_s: 1e-3,
     })
     .map_err(|e| format!("safe stop: {e:?}"))?;
+    // Until the first sample, every axis is told to hold its homed position: a position-mode drive that goes live on a 0 rad command would drive the axis to 0 before the move.
+    let hold: [f64; AXES] = std::array::from_fn(|j| homed[j].unwrap_or(0.0));
     let start = loop {
-        let _ = motor.write(&[0.0; AXES]);
+        let _ = motor.write(&hold);
         thread::sleep(Duration::from_millis(1));
         if let Ok(s) = sensor.read() {
             break s;
