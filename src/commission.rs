@@ -13,6 +13,7 @@ use crate::can::cia402::{
 use crate::can::layout::{Joint, Layout, Vendor};
 use crate::can::myactuator::RMD_X8_NM_PER_A;
 use crate::can::odrive_endpoints::{lookup, watchdog_from_flat};
+use crate::can::odrive_index::home_by_index;
 use crate::can::scan::{scan, Finding, Report as Scan};
 use crate::can::{
     CanMotor, CanSensor, CommandBus, ControlMode, Frame, FrameBus, JointCodec, ODrive, Observation,
@@ -311,6 +312,15 @@ fn result(j: usize, joint: &Joint, outcome: Result<String, String>) -> JointResu
         status,
         detail,
     }
+}
+
+/// One ODrive's encoder-index search over the bus, gated like a run would be; the axis is left idle on any failure.
+fn index_search<S: Site>(site: &S, j: &Joint) -> Result<String, String> {
+    let codec = ODrive::<1>::new([j.id])?;
+    let mut bus = site.rx()?;
+    home_by_index(codec, 1, &mut bus, j.setup.index_timeout())
+        .map(|_| "encoder index found".into())
+        .map_err(|(_, why)| why.to_string())
 }
 
 /// What a codec-generic stage does once the vendor's codec for its joints is built; 'pre' are the frames that clear a latched e-stop before arming.
@@ -1283,6 +1293,25 @@ pub fn run<S: Site>(
             report.stages.push(skip(name, "not confirmed"));
         }
         return report;
+    }
+
+    // Index homing turns the motor, so it runs only after the operator confirmed; a failure leaves the axis idle and ends the run.
+    let searches: Vec<JointResult> = joints
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| j.homes_by_index())
+        .map(|(i, j)| result(i, j, index_search(site, j)))
+        .collect();
+    if !searches.is_empty() {
+        let stage = per_joint("index", searches);
+        let failed = stage.status == Status::Fail;
+        report.stages.push(stage);
+        if failed {
+            for name in ["jog", "host_silence", "safe_stop"] {
+                report.stages.push(skip(name, "index search failed"));
+            }
+            return report;
+        }
     }
 
     let jog = Jog { site, opts };

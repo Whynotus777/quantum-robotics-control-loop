@@ -120,3 +120,49 @@ fn position_moves_and_arming_are_refused_until_the_joint_is_homed() {
     assert!(!codec.arm(0, ControlMode::Position).is_empty());
     assert_ne!(codec.encode_command(0, &position), idle);
 }
+
+#[test]
+fn a_layout_selects_the_gated_joints_and_must_describe_exactly_the_run_nodes() {
+    use quantum_control_core::can::layout::Layout;
+    use quantum_control_core::can::odrive_index::{home_by_index, index_plan};
+
+    let text = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=500 home=index home_timeout=3\njoint 1 odrive id=2 mode=torque bus=0 hz=500\njoint 2 odrive id=3 mode=torque bus=0 hz=500\n";
+    let layout = Layout::parse(text).expect("layout");
+    assert_eq!(
+        index_plan(&layout, [1, 2, 3]),
+        Ok((0b001, Duration::from_secs(3)))
+    );
+    assert!(
+        index_plan(&layout, [1, 2, 4]).is_err(),
+        "other nodes than the layout's are refused"
+    );
+
+    // The gated codec the run gets back moves in position only after its search finished; a failed search returns the joint and the reason.
+    let position = JointCommand::setpoint(ControlMode::Position, 1.0);
+    let (sim, mut bus) = drive();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            sim.finish_index_search(0);
+        });
+        let codec = home_by_index(
+            ODrive::new([1, 2, 3]).expect("nodes"),
+            0b001,
+            &mut bus,
+            Duration::from_millis(400),
+        )
+        .expect("search");
+        assert_ne!(
+            codec.encode_command(0, &position),
+            codec.set_axis_state(0, AxisState::Idle)
+        );
+    });
+    let (_quiet, mut bus) = drive();
+    let failed = home_by_index(
+        ODrive::new([1, 2, 3]).expect("nodes"),
+        0b001,
+        &mut bus,
+        Duration::from_millis(150),
+    );
+    assert_eq!(failed.err(), Some((0, Failure::Timeout)));
+}

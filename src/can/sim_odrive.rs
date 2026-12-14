@@ -51,6 +51,8 @@ pub struct SimOdriveConfig {
     pub aligned: bool,
     /// Real-time scheduling for the drive thread, which stands in for hardware that never waits for the host's scheduler.
     pub rt: Option<RtConfig>,
+    /// An index search that finds the index this long after it was requested (none: it never finishes unless the test calls 'finish_index_search').
+    pub index_search: Option<Duration>,
 }
 
 impl Default for SimOdriveConfig {
@@ -68,6 +70,7 @@ impl Default for SimOdriveConfig {
             version: ([4, 4, 58], [0, 6, 12], 0),
             aligned: false,
             rt: None,
+            index_search: None,
         }
     }
 }
@@ -400,6 +403,8 @@ struct Dog {
 
 struct Node<B, const N: usize> {
     dogs: [Dog; N],
+    /// When each axis entered its index search.
+    searching_since: [Option<Instant>; N],
     buses: Vec<B>,
     bus_of: [u8; N],
     axes: [Axis; N],
@@ -424,6 +429,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             bus_of,
             axes: nodes.map(Axis::new),
             dogs: [Dog::default(); N],
+            searching_since: [None; N],
             motor: SharedMotor(plant.clone()),
             sensor: SimSensor::new(plant),
             rng: cfg.seed | 1,
@@ -488,11 +494,21 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         }
     }
 
+    /// A searching axis returns to idle once the test finishes it or the configured search time has passed.
     fn apply_finished_searches(&mut self) {
+        let now = Instant::now();
         for (i, axis) in self.axes.iter_mut().enumerate() {
-            if axis.state == AxisState::EncoderIndexSearch
-                && self.shared.finish_search.fetch_and(!(1 << i), Relaxed) & (1 << i) != 0
-            {
+            if axis.state != AxisState::EncoderIndexSearch {
+                self.searching_since[i] = None;
+                continue;
+            }
+            let since = *self.searching_since[i].get_or_insert(now);
+            let timed = self
+                .cfg
+                .index_search
+                .is_some_and(|d| now.duration_since(since) >= d);
+            let told = self.shared.finish_search.fetch_and(!(1 << i), Relaxed) & (1 << i) != 0;
+            if timed || told {
                 axis.state = AxisState::Idle;
             }
         }

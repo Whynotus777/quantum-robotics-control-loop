@@ -137,6 +137,11 @@ impl Setup {
     const HOME_TORQUE: f64 = 0.5;
     const HOME_TIMEOUT_S: f64 = 10.0;
 
+    /// How long an index search may take before it fails: 'home_timeout=' or its default.
+    pub fn index_timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.home_timeout_s.unwrap_or(Self::HOME_TIMEOUT_S))
+    }
+
     fn calibration(&self) -> Calibration {
         Calibration {
             offset_rad: self.offset_rad.unwrap_or(0.0),
@@ -426,6 +431,11 @@ impl Vendor {
 }
 
 impl Joint {
+    /// Whether the joint opted into the drive's own encoder-index search and the homed gate ('home=index').
+    pub fn homes_by_index(&self) -> bool {
+        self.setup.home == Some(Method::Index)
+    }
+
     /// The drive-side scaling of a cia402 joint; its rated torque has no safe default, so 'rated=' is required.
     pub fn cia_units(&self) -> Result<Units, String> {
         let rated_nm = self
@@ -641,7 +651,7 @@ impl Layout {
         self.joints
             .iter()
             .enumerate()
-            .filter(|(_, j)| j.setup.home == Some(Method::Index))
+            .filter(|(_, j)| j.homes_by_index())
             .fold(0, |m, (i, _)| m | (1 << i))
     }
 

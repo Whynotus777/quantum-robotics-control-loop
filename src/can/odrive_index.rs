@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use super::layout::Layout;
 use super::odrive::{decode_heartbeat, AxisState, ODrive};
 use super::FrameBus;
 
@@ -37,6 +38,18 @@ pub enum Failure {
     AxisError(u32),
     /// The bus failed.
     Io,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("the index search did not finish in time"),
+            Self::AxisError(e) => {
+                write!(f, "the axis reported error {e:#x} during the index search")
+            }
+            Self::Io => f.write_str("the bus failed during the index search"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +97,42 @@ impl IndexSearch {
         }
         Step::Wait
     }
+}
+
+/// Gates 'codec' on the joints in 'index_joints' (bit i is joint i) and runs their searches one after another before any position move; the first failure stops there with the joint's index and leaves every searched axis idle.
+pub fn home_by_index<B: FrameBus, const N: usize>(
+    codec: ODrive<N>,
+    index_joints: u64,
+    bus: &mut B,
+    timeout: Duration,
+) -> Result<ODrive<N>, (usize, Failure)> {
+    let homed = HomedMask::new();
+    let gated = codec.requiring_index(index_joints, homed);
+    for joint in (0..N).filter(|j| index_joints & (1 << j) != 0) {
+        run_index_search(&gated, bus, joint, &homed, timeout).map_err(|e| (joint, e))?;
+    }
+    Ok(gated)
+}
+
+/// The joints and the longest search timeout a layout asks for, for a run whose joints are the ODrives 'nodes': refuses a layout that does not describe exactly those drives.
+pub fn index_plan<const N: usize>(
+    layout: &Layout,
+    nodes: [u8; N],
+) -> Result<(u64, Duration), String> {
+    let ids: Vec<u8> = layout.joints.iter().map(|j| j.id).collect();
+    if ids != nodes {
+        return Err(format!(
+            "the layout's joints {ids:?} are not the --odrive nodes {nodes:?}"
+        ));
+    }
+    let timeout = layout
+        .joints
+        .iter()
+        .filter(|j| j.homes_by_index())
+        .map(|j| j.setup.index_timeout())
+        .max()
+        .unwrap_or_default();
+    Ok((layout.index_joints(), timeout))
 }
 
 /// Runs the search on 'joint' over 'bus': marks it homed on success; on any failure sends the axis to idle (disabled) and leaves it unhomed.

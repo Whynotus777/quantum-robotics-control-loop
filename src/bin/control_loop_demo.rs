@@ -60,6 +60,28 @@ type DemoController = ModeController<JOINTS, PdController<JOINTS>>;
 
 type Run = (LoopReport, [f64; JOINTS], Option<[f64; JOINTS]>);
 
+/// The joints and search timeout of '--index-layout NAME|FILE' for the run's ODrive nodes (none without the flag); a layout that does not match the nodes exits 2.
+#[cfg_attr(not(feature = "socketcan"), allow(dead_code))]
+fn index_arg(args: &[String], nodes: [u8; JOINTS]) -> (u64, Duration) {
+    use quantum_control_core::can::layout::Layout;
+
+    let Some(name) = arg(args, "--index-layout") else {
+        return (0, Duration::ZERO);
+    };
+    let layout = match Layout::preset(&name) {
+        Some(preset) => preset,
+        None => Layout::load(&name),
+    };
+    layout
+        .and_then(|l| l.validate().map(|_| l))
+        .map_err(|e| e.to_string())
+        .and_then(|l| quantum_control_core::can::odrive_index::index_plan(&l, nodes))
+        .unwrap_or_else(|e| {
+            eprintln!("--index-layout: {e}\nstatus            : refused (exit 2)");
+            std::process::exit(2);
+        })
+}
+
 /// Validates a layout preset name or file against the bus budget, queuing tolerances and stop bound, prints its plan, and exits non-zero with the reason if it is refused.
 fn check_layout(name_or_path: &str, print_v2: bool) {
     use quantum_control_core::can::layout::Layout;
@@ -115,6 +137,8 @@ struct Odrive {
     nodes: [u8; JOINTS],
     arm: bool,
     detection: Detection,
+    /// The joints (bit i) that must find their encoder index before the loop starts, and the longest a search may take.
+    index: (u64, Duration),
 }
 
 /// The same loop over SocketCAN: feedback must arrive within a quarter period, or the watchdog e-stops.
@@ -182,13 +206,17 @@ fn run_can(
         nodes,
         arm,
         detection,
+        index,
     }) = odrive
     else {
         return run_over(
             ifname, GenericV1, false, None, cfg, controller, watchdog, setpoints,
         );
     };
-    let codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
+    let mut codec = ODrive::new(nodes).unwrap_or_else(|e| panic!("--odrive: {e}"));
+    if index.0 != 0 {
+        codec = index_home(ifname, codec, index);
+    }
     run_over(
         ifname,
         codec,
@@ -199,6 +227,31 @@ fn run_can(
         watchdog,
         setpoints,
     )
+}
+
+/// Runs the encoder-index search of the joints the layout asked for before the loop; a failure leaves the axis idle and exits 1 with the common status line.
+#[cfg(feature = "socketcan")]
+fn index_home(
+    ifname: &str,
+    codec: quantum_control_core::can::ODrive<JOINTS>,
+    (joints, timeout): (u64, Duration),
+) -> quantum_control_core::can::ODrive<JOINTS> {
+    use quantum_control_core::can::odrive_index::home_by_index;
+    use quantum_control_core::can::socket::{RxFilter, SocketBus};
+
+    let mut bus = SocketBus::open(ifname, &[RxFilter { id: 0, mask: 0 }])
+        .unwrap_or_else(|e| panic!("open {ifname}: {e}"));
+    match home_by_index(codec, joints, &mut bus, timeout) {
+        Ok(gated) => {
+            println!("index homing      : ok (joints {joints:#b})");
+            gated
+        }
+        Err((joint, why)) => {
+            eprintln!("index homing      : joint {joint}: {why}; the axis was set idle");
+            eprintln!("status            : fail (exit 1)");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Three CiA 402 servos (nodes 1 to 3, rated 5 N m, 200 ms host-death guard): each is configured over SDO for its joint's mode, then the loop runs as for any other vendor.
@@ -956,6 +1009,7 @@ fn main() {
                 nodes,
                 arm: odrive_arm,
                 detection: detection(&args),
+                index: index_arg(&args, nodes),
             }),
             &cfg,
             &mut controller,
