@@ -98,6 +98,7 @@ jobs:
           mkdir -p counts
           echo "$ran $pass $retried $denied $offpin $RUNS" > "counts/shard-$SHARD.txt"
           echo "shard $SHARD: runs $first..$last, $pass of $ran passed; $retried needed a jog retry; $denied ran without real-time scheduling; $offpin jogs ran off the last CPU"
+          [ "$pass" -eq "$ran" ]
 
       - uses: actions/upload-artifact@v4
         if: always()

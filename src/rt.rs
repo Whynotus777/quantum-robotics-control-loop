@@ -372,14 +372,25 @@ mod tests {
     }
 }
 
-/// Tries real-time setup once on each thread that runs a wall-clock loop: SCHED_FIFO, mlockall and, for the first such thread in the process, pinning to the default CPU (loops sharing one CPU at FIFO priority would starve each other). A refusal is logged once per process by [enter] and the loop carries on with normal scheduling; the first thread's outcome is also logged once as an rt_status line saying whether real-time was granted. Later calls on a thread return its first outcome without touching the OS again.
+/// Tries real-time setup once on each thread that runs a wall-clock loop: SCHED_FIFO, mlockall and, for the first such thread in the process, pinning to the default CPU while no other live thread holds it (loops sharing one CPU at FIFO priority would starve each other; the pin is released when its thread ends). A refusal is logged once per process by [enter] and the loop carries on with normal scheduling; the first thread's outcome is also logged once as an rt_status line saying whether real-time was granted. Later calls on a thread return its first outcome without touching the OS again.
 pub fn enter_once() -> RtOutcome {
-    use std::cell::OnceCell;
+    use std::cell::{Cell, OnceCell};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::OnceLock;
-    thread_local! { static THIS_THREAD: OnceCell<RtOutcome> = const { OnceCell::new() }; }
-    static PROCESS: OnceLock<RtOutcome> = OnceLock::new();
+
+    /// The process's one CPU pin, held by the thread that took it until that thread ends, so a later thread (the next test, the next stage) can take it again.
     static CPU_CLAIMED: AtomicBool = AtomicBool::new(false);
+    struct Claim;
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            CPU_CLAIMED.store(false, SeqCst);
+        }
+    }
+    thread_local! {
+        static THIS_THREAD: OnceCell<RtOutcome> = const { OnceCell::new() };
+        static HELD: Cell<Option<Claim>> = const { Cell::new(None) };
+    }
+    static PROCESS: OnceLock<RtOutcome> = OnceLock::new();
 
     THIS_THREAD.with(|cell| {
         cell.get_or_init(|| {
@@ -393,6 +404,7 @@ pub fn enter_once() -> RtOutcome {
             let cpu = if CPU_CLAIMED.swap(true, SeqCst) {
                 None
             } else {
+                HELD.set(Some(Claim));
                 // QRCL_RT_CPU overrides the pin for experiments: a CPU number, or none to leave the thread unpinned.
                 match std::env::var("QRCL_RT_CPU").as_deref() {
                     Ok("none") => None,

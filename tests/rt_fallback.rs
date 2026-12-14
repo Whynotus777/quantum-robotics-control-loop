@@ -36,8 +36,17 @@ fn real_time_setup_is_tried_once_and_a_refusal_does_not_stop_the_loop() {
 
 #[test]
 fn every_loop_thread_gets_its_own_setup_and_only_one_claims_the_cpu() {
+    // All four stay alive until every one has asked, so none can inherit a pin a finished thread released.
+    let alive = std::sync::Arc::new(std::sync::Barrier::new(4));
     let outcomes: Vec<_> = (0..4)
-        .map(|_| std::thread::spawn(|| (rt::enter_once(), rt::enter_once())))
+        .map(|_| {
+            let alive = alive.clone();
+            std::thread::spawn(move || {
+                let both = (rt::enter_once(), rt::enter_once());
+                alive.wait();
+                both
+            })
+        })
         .collect::<Vec<_>>()
         .into_iter()
         .map(|h| h.join().expect("a loop thread must not panic on a refusal"))
