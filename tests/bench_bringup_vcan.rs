@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use quantum_control_core::bringup::{run, Config};
 use quantum_control_core::can::layout::Layout;
-use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig, Tracking};
+use quantum_control_core::can::sim_odrive::{
+    sim_flat_endpoints_json, SimOdrive, SimOdriveConfig, Tracking,
+};
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::commission::Options;
 use quantum_control_core::sim::shared_plant;

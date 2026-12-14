@@ -85,7 +85,7 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
         let failed: Vec<String> = report
             .stages
             .iter()
-            .filter(|s| s.status.name() == "fail")
+            .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
             .map(|s| format!("{}: {}", s.name, s.detail))
             .collect();
         Err(format!("{} ({})", report.status_line(), failed.join("; ")))
