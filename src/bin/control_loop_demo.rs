@@ -116,6 +116,25 @@ struct Odrive {
 }
 
 /// The same loop over SocketCAN: feedback must arrive within a quarter period, or the watchdog e-stops.
+/// One-line exit summary of a CAN run for bring-up: what the drives and the operator did, and why the run ended.
+#[cfg_attr(not(feature = "socketcan"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn bringup_summary(
+    nodes_seen: u32,
+    nodes: usize,
+    heartbeats_lost: u64,
+    axis_errors: u64,
+    bus_offs: u64,
+    operator_stops: u64,
+    operator_resets: u64,
+    deadline_misses: u64,
+    exit: &str,
+) -> String {
+    format!(
+        "bring-up summary  : nodes seen {nodes_seen}/{nodes}, heartbeats lost {heartbeats_lost}, axis errors {axis_errors}, bus-off events {bus_offs}, operator stops {operator_stops}, resets {operator_resets}, deadline misses {deadline_misses}, exit: {exit}"
+    )
+}
+
 #[cfg(feature = "socketcan")]
 fn run_can(
     ifname: &str,
@@ -281,10 +300,12 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
         .map(|(id, mask)| RxFilter { id, mask })
         .collect();
     // The motor socket only transmits.
+    let bus_counter;
     let (sensor_bus, motor_bus) =
         SocketBus::open_pair(ifname, &filters).unwrap_or_else(|e| panic!("open {ifname}: {e}"));
     // Bus load is counted as the bus carries each frame (exact stuffed length), at the bitrate the load is reported against.
     let budgets = vec![BusBudget::new(cfg.bus_bps as u32, MAX_BUS_UTILISATION)];
+    bus_counter = sensor_bus.try_clone().ok();
     let mut sensor = CanSensor::<_, _, JOINTS>::new(sensor_bus, codec.clone(), cfg.period() / 4)
         .with_budgets(budgets.clone());
     let event_log = event_log_path();
@@ -328,6 +349,9 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     }
     let stop = StopFlag::new();
     let operator_stop = stop.clone();
+    let bringup = sensor.bringup_tally();
+    let resets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let operator_resets = resets.clone();
     // On every CAN run, typing "reset" asks for the operator reset (when the event log or safe stop is on, the motor grants it only when every joint is healthy and reporting). The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
     std::thread::spawn(move || {
         if let Some(bus) = &operator_bus {
@@ -335,6 +359,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 bus,
                 std::io::stdin().lock(),
                 || {
+                    operator_resets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(shared) = OPERATOR_SHARED.get().and_then(std::sync::Weak::upgrade) {
                         shared.request_reset();
                     }
@@ -407,9 +432,41 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
             "event log         : {} records written, {} dropped",
             summary.written, summary.dropped
         );
+        let exit = if stop.is_stopped() {
+            "operator stop"
+        } else if let Some(r) = run.0.estop_reason {
+            match r {
+                quantum_control_core::safety::EstopReason::StaleSensor => "e-stop: stale sensor",
+                quantum_control_core::safety::EstopReason::SensorError => "e-stop: sensor error",
+                quantum_control_core::safety::EstopReason::MotorError => "e-stop: motor error",
+                quantum_control_core::safety::EstopReason::DeadlineMisses => {
+                    "e-stop: deadline misses"
+                }
+                quantum_control_core::safety::EstopReason::NonFiniteCommand => {
+                    "e-stop: non-finite command"
+                }
+                quantum_control_core::safety::EstopReason::External => "e-stop: external",
+            }
+        } else {
+            "duration reached"
+        };
+        println!(
+            "{}",
+            bringup_summary(
+                bringup.nodes_seen(),
+                JOINTS,
+                bringup.heartbeats_lost(),
+                bringup.axis_errors(),
+                bus_counter.as_ref().map_or(0, |b| b.bus_off_events()),
+                u64::from(stop.is_stopped()),
+                resets.load(std::sync::atomic::Ordering::Relaxed),
+                run.0.deadline_misses,
+                exit,
+            )
+        );
         return run;
     }
-    run_loop(
+    let run = run_loop(
         cfg,
         &mut sensor,
         &mut motor,
@@ -417,7 +474,38 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
         watchdog,
         setpoints,
         &stop,
-    )
+    );
+    let exit = if stop.is_stopped() {
+        "operator stop"
+    } else if let Some(r) = run.0.estop_reason {
+        match r {
+            quantum_control_core::safety::EstopReason::StaleSensor => "e-stop: stale sensor",
+            quantum_control_core::safety::EstopReason::SensorError => "e-stop: sensor error",
+            quantum_control_core::safety::EstopReason::MotorError => "e-stop: motor error",
+            quantum_control_core::safety::EstopReason::DeadlineMisses => "e-stop: deadline misses",
+            quantum_control_core::safety::EstopReason::NonFiniteCommand => {
+                "e-stop: non-finite command"
+            }
+            quantum_control_core::safety::EstopReason::External => "e-stop: external",
+        }
+    } else {
+        "duration reached"
+    };
+    println!(
+        "{}",
+        bringup_summary(
+            bringup.nodes_seen(),
+            JOINTS,
+            bringup.heartbeats_lost(),
+            bringup.axis_errors(),
+            bus_counter.as_ref().map_or(0, |b| b.bus_off_events()),
+            u64::from(stop.is_stopped()),
+            resets.load(std::sync::atomic::Ordering::Relaxed),
+            run.0.deadline_misses,
+            exit,
+        )
+    );
+    run
 }
 
 #[cfg(not(feature = "socketcan"))]
@@ -967,5 +1055,18 @@ mod operator_registration_tests {
         joined
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the logger thread did not finish: something still holds the event-log sink");
+    }
+}
+
+#[cfg(test)]
+mod bringup_summary_tests {
+    #[test]
+    fn the_bringup_summary_is_one_line_naming_every_count_and_the_exit() {
+        let line = super::bringup_summary(2, 3, 1, 0, 1, 1, 2, 4, "operator stop");
+        assert_eq!(
+            line,
+            "bring-up summary  : nodes seen 2/3, heartbeats lost 1, axis errors 0, bus-off events 1, operator stops 1, resets 2, deadline misses 4, exit: operator stop"
+        );
+        assert!(!line.contains('\n'));
     }
 }

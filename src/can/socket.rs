@@ -50,6 +50,8 @@ pub struct SocketBus<R = Interface> {
     unstamped: Cell<u64>,
     /// Where the bus is after a bus-off, shared by every handle on the socket: `BUS_OK`, `BUS_OFF` or `BUS_RESTARTED`.
     recovery: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Bus-off events seen on this socket, shared by every handle on it.
+    bus_offs: std::sync::Arc<std::sync::atomic::AtomicU64>,
     role: PhantomData<R>,
 }
 
@@ -190,13 +192,22 @@ impl<R> SocketBus<R> {
             served: 0,
             unstamped: Cell::new(0),
             recovery: Default::default(),
+            bus_offs: Default::default(),
             role: PhantomData,
         }
     }
 
-    fn set_recovery(&self, state: u8) {
-        self.recovery
-            .store(state, std::sync::atomic::Ordering::Release);
+    /// Records a bus-off; counts it only when the bus was not already off, so one event counts once.
+    fn note_bus_off(&self) {
+        use std::sync::atomic::Ordering::AcqRel;
+        if self.recovery.swap(BUS_OFF, AcqRel) != BUS_OFF {
+            self.bus_offs.fetch_add(1, AcqRel);
+        }
+    }
+
+    /// Bus-off events on this socket since it was opened.
+    pub fn bus_off_events(&self) -> u64 {
+        self.bus_offs.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Where the bus is after a bus-off: `BUS_OK`, `BUS_OFF` or `BUS_RESTARTED`.
@@ -239,6 +250,7 @@ impl SocketBus<Shared> {
     pub fn try_clone(&self) -> io::Result<Self> {
         let mut bus = Self::new(self.fd.try_clone()?);
         bus.recovery = self.recovery.clone();
+        bus.bus_offs = self.bus_offs.clone();
         Ok(bus)
     }
 }
@@ -255,6 +267,7 @@ impl SocketBus<Interface> {
     pub fn try_clone(&self) -> io::Result<Commander> {
         let mut bus = SocketBus::new(self.fd.try_clone()?);
         bus.recovery = self.recovery.clone();
+        bus.bus_offs = self.bus_offs.clone();
         Ok(bus)
     }
 }
@@ -281,7 +294,7 @@ impl<R> SocketBus<R> {
             // An error frame is never feedback: bus-off fails the read so the loop e-stops with the cause named; any other error is skipped.
             Ok(n) if n == size && raw.can_id & libc::CAN_ERR_FLAG != 0 => {
                 if raw.can_id & libc::CAN_ERR_BUSOFF != 0 {
-                    self.set_recovery(BUS_OFF);
+                    self.note_bus_off();
                     Err(IoError {
                         kind: "CAN bus off",
                     })
@@ -375,7 +388,7 @@ impl<R> FrameBus for SocketBus<R> {
             }),
             // A controller in bus-off (restart-ms 0, as the bring-up sets it) refuses writes with ENETDOWN.
             _ if io::Error::last_os_error().raw_os_error() == Some(libc::ENETDOWN) => {
-                self.set_recovery(BUS_OFF);
+                self.note_bus_off();
                 Err(IoError {
                     kind: "CAN bus off",
                 })
@@ -486,6 +499,7 @@ mod tests {
     fn handle(bus: &SocketBus<Pair>) -> SocketBus<Pair> {
         let mut h = SocketBus::new(bus.fd.try_clone().unwrap());
         h.recovery = bus.recovery.clone();
+        h.bus_offs = bus.bus_offs.clone();
         h
     }
 
@@ -605,6 +619,7 @@ mod operator_thread_tests {
         let (mut sensor, peer) = SocketBus::pair().unwrap();
         let mut commander: SocketBus<Pair> = SocketBus::new(sensor.fd.try_clone().unwrap());
         commander.recovery = sensor.recovery.clone();
+        commander.bus_offs = sensor.bus_offs.clone();
         let frame = Frame {
             id: 0x123,
             len: 0,
@@ -616,6 +631,7 @@ mod operator_thread_tests {
         let recovery = sensor.recovery.clone();
         let mut bus = bus;
         bus.recovery = recovery;
+        bus.bus_offs = sensor.bus_offs.clone();
         let (reports, reported) = std::sync::mpsc::channel();
         let resets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = resets.clone();

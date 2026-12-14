@@ -40,7 +40,7 @@ use crate::traits::IoError;
 
 pub use ak_servo::AkServo;
 pub use cubemars::Ak;
-pub use driver::{CanMotor, CanSensor};
+pub use driver::{BringupTally, CanMotor, CanSensor};
 pub use generic::{DriveMsg, GenericV1};
 pub use mixed::Mixed;
 pub use myactuator::Rmd;

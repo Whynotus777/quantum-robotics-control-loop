@@ -50,6 +50,29 @@ fn bits_on(budgets: &[BusBudget], bus: usize, frame: &Frame) -> u64 {
         .map_or_else(|| u64::from(frame_bits(frame)), |b| b.wire_bits(frame))
 }
 
+/// Counters for the exit-time bring-up summary, shared between the sensor and the printer: joints heard from, lost-heartbeat detections and drive-fault frames.
+#[derive(Clone, Default)]
+pub struct BringupTally {
+    seen: Arc<AtomicU64>,
+    heartbeat_lost: Arc<AtomicU64>,
+    drive_faults: Arc<AtomicU64>,
+}
+
+impl BringupTally {
+    /// Joints that sent feedback or a heartbeat at least once.
+    pub fn nodes_seen(&self) -> u32 {
+        self.seen.load(Relaxed).count_ones()
+    }
+    /// Lost-heartbeat detections, counted once per joint each time it goes from reporting to silent.
+    pub fn heartbeats_lost(&self) -> u64 {
+        self.heartbeat_lost.load(Relaxed)
+    }
+    /// Drive-fault frames (an ODrive axis error, a CiA 402 fault) received from the drives.
+    pub fn axis_errors(&self) -> u64 {
+        self.drive_faults.load(Relaxed)
+    }
+}
+
 /// Joint feedback from CAN. A read returns a new sample once every joint has reported; otherwise it
 /// waits at most `timeout` and returns the previous sample unchanged (same sequence, old timestamp),
 /// which the loop's watchdog turns into a `StaleSensor` e-stop.
@@ -89,6 +112,10 @@ pub struct CanSensor<B, C, const N: usize> {
     observed: [Option<Observation>; OBSERVED],
     observed_len: usize,
     observing: bool,
+    /// Bring-up tally shared with whoever prints the exit summary.
+    tally: BringupTally,
+    /// Joints counted as having lost their heartbeat and not heard from since.
+    hb_lost: u64,
 }
 
 /// Observations kept per read; later ones are dropped.
@@ -137,6 +164,8 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             observed: [None; OBSERVED],
             observed_len: 0,
             observing: false,
+            tally: BringupTally::default(),
+            hb_lost: 0,
         }
     }
 
@@ -221,6 +250,11 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     }
 
     /// Keep each read's event-log observations (see take_observed).
+    /// A handle on this sensor's bring-up tally, readable after the sensor is dropped.
+    pub fn bringup_tally(&self) -> BringupTally {
+        self.tally.clone()
+    }
+
     pub fn observe(mut self) -> Self {
         self.observing = true;
         self
@@ -316,6 +350,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             }
             match self.codec.decode(&frame) {
                 Some(Rx::Fault(joint)) if joint < N && at >= self.since => {
+                    self.tally.drive_faults.fetch_add(1, Relaxed);
                     self.contain(joint, "drive fault")?
                 }
                 Some(Rx::Feedback(joint, fb)) if joint < N => {
@@ -325,12 +360,15 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                         self.torque[joint] = fb.torque_nm;
                     }
                     self.fresh |= 1 << joint;
+                    self.tally.seen.fetch_or(1 << joint, Relaxed);
                     self.last_feedback[joint] = self.last_feedback[joint].max(at);
                     self.bus_seen[joint] = Some(bus as u8);
                 }
                 Some(Rx::Torque(joint, nm)) if joint < N => self.torque[joint] = nm,
                 Some(Rx::Health(joint)) if joint < N => {
                     self.last_health[joint] = self.last_health[joint].max(at);
+                    self.tally.seen.fetch_or(1 << joint, Relaxed);
+                    self.hb_lost &= !(1 << joint);
                     self.bus_seen[joint] = Some(bus as u8);
                 }
                 _ => {}
@@ -347,6 +385,10 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                     .saturating_duration_since(self.last_health[joint])
                     > limit
                 {
+                    if self.hb_lost & (1 << joint) == 0 {
+                        self.hb_lost |= 1 << joint;
+                        self.tally.heartbeat_lost.fetch_add(1, Relaxed);
+                    }
                     self.contain(joint, "heartbeat lost")?;
                 }
             }
