@@ -48,8 +48,17 @@ pub struct SocketBus<R = Interface> {
     served: u64,
     /// Frames that arrived without a kernel timestamp and were stamped with the read time instead.
     unstamped: Cell<u64>,
+    /// Where the bus is after a bus-off, shared by every handle on the socket: `BUS_OK`, `BUS_OFF` or `BUS_RESTARTED`.
+    recovery: std::sync::Arc<std::sync::atomic::AtomicU8>,
     role: PhantomData<R>,
 }
+
+/// No bus-off outstanding: commands may be sent.
+pub const BUS_OK: u8 = 0;
+/// The controller went bus-off and has not reported a restart.
+pub const BUS_OFF: u8 = 1;
+/// The controller restarted after a bus-off; commands stay refused until an operator calls reenable_after_bus_off.
+pub const BUS_RESTARTED: u8 = 2;
 
 fn check(rc: i32) -> io::Result<()> {
     if rc < 0 {
@@ -180,8 +189,31 @@ impl<R> SocketBus<R> {
             fd,
             served: 0,
             unstamped: Cell::new(0),
+            recovery: Default::default(),
             role: PhantomData,
         }
+    }
+
+    fn set_recovery(&self, state: u8) {
+        self.recovery
+            .store(state, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Where the bus is after a bus-off: `BUS_OK`, `BUS_OFF` or `BUS_RESTARTED`.
+    pub fn bus_recovery(&self) -> u8 {
+        self.recovery.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Lets commands through again after a bus-off, only once the controller has reported its restart; returns false and changes nothing otherwise. The caller is the operator's explicit re-enable, never the loop itself.
+    pub fn reenable_after_bus_off(&self) -> bool {
+        self.recovery
+            .compare_exchange(
+                BUS_RESTARTED,
+                BUS_OK,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     /// How many frames so far carried no kernel arrival stamp (zero on a socket whose `SO_TIMESTAMPNS` works).
@@ -193,7 +225,9 @@ impl<R> SocketBus<R> {
 impl SocketBus<Shared> {
     /// Another command handle on the same socket, for a second bus shard or a second sender.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self::new(self.fd.try_clone()?))
+        let mut bus = Self::new(self.fd.try_clone()?);
+        bus.recovery = self.recovery.clone();
+        Ok(bus)
     }
 }
 
@@ -207,7 +241,9 @@ impl SocketBus<Interface> {
 
     /// A second handle on the same socket, sharing its receive queue and its identity. SocketCAN does not loop a socket's own sends back to itself (CAN_RAW_RECV_OWN_MSGS is off by default), so a motor that transmits through a handle of the sensor's socket cannot have its commands delivered to the sensor, which separate sockets on one interface would allow.
     pub fn try_clone(&self) -> io::Result<Commander> {
-        Ok(SocketBus::new(self.fd.try_clone()?))
+        let mut bus = SocketBus::new(self.fd.try_clone()?);
+        bus.recovery = self.recovery.clone();
+        Ok(bus)
     }
 }
 
@@ -233,10 +269,20 @@ impl<R> SocketBus<R> {
             // An error frame is never feedback: bus-off fails the read so the loop e-stops with the cause named; any other error is skipped.
             Ok(n) if n == size && raw.can_id & libc::CAN_ERR_FLAG != 0 => {
                 if raw.can_id & libc::CAN_ERR_BUSOFF != 0 {
+                    self.set_recovery(BUS_OFF);
                     Err(IoError {
                         kind: "CAN bus off",
                     })
                 } else {
+                    // A restart is recorded but never clears the latch: commands wait for the operator.
+                    if raw.can_id & libc::CAN_ERR_RESTARTED != 0 {
+                        let _ = self.recovery.compare_exchange(
+                            BUS_OFF,
+                            BUS_RESTARTED,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        );
+                    }
                     Ok(None)
                 }
             }
@@ -292,6 +338,12 @@ fn arrival_time(msg: &libc::msghdr) -> Option<Instant> {
 
 impl<R> FrameBus for SocketBus<R> {
     fn send(&mut self, frame: &Frame) -> Result<(), IoError> {
+        // After a bus-off nothing is sent, e-stop frames included, until the operator re-enables: the drives' own watchdogs stop them meanwhile.
+        if self.bus_recovery() != BUS_OK {
+            return Err(IoError {
+                kind: "CAN bus off: waiting for restart and operator re-enable",
+            });
+        }
         // SAFETY: all-zero is a valid `can_frame`.
         let mut raw: libc::can_frame = unsafe { std::mem::zeroed() };
         raw.can_id = if frame.extended {
@@ -311,6 +363,7 @@ impl<R> FrameBus for SocketBus<R> {
             }),
             // A controller in bus-off (restart-ms 0, as the bring-up sets it) refuses writes with ENETDOWN.
             _ if io::Error::last_os_error().raw_os_error() == Some(libc::ENETDOWN) => {
+                self.set_recovery(BUS_OFF);
                 Err(IoError {
                     kind: "CAN bus off",
                 })
@@ -415,5 +468,44 @@ mod tests {
             a.recv(Duration::from_millis(50)).unwrap().unwrap().id,
             0x123
         );
+    }
+
+    /// A second handle on the same socketpair end, sharing its bus-off state, as the commander shares the sensor's on an interface.
+    fn handle(bus: &SocketBus<Pair>) -> SocketBus<Pair> {
+        let mut h = SocketBus::new(bus.fd.try_clone().unwrap());
+        h.recovery = bus.recovery.clone();
+        h
+    }
+
+    fn frame() -> Frame {
+        Frame {
+            id: 0x123,
+            len: 0,
+            data: [0; 8],
+            extended: false,
+        }
+    }
+
+    /// After a bus-off, commands stay refused through the controller's restart, on every handle of the socket, until the operator re-enables; a re-enable before the restart is refused.
+    #[test]
+    fn commands_wait_for_the_restart_and_then_for_the_operator() {
+        let (mut sensor, peer) = SocketBus::pair().unwrap();
+        let mut commander = handle(&sensor);
+        assert!(commander.send(&frame()).is_ok());
+        send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_BUSOFF);
+        assert!(sensor.recv(Duration::from_millis(50)).is_err());
+        assert_eq!(commander.bus_recovery(), BUS_OFF);
+        assert!(commander.send(&frame()).is_err());
+        assert!(!commander.reenable_after_bus_off(), "no restart yet");
+        send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_RESTARTED);
+        assert_eq!(sensor.recv(Duration::from_millis(50)).unwrap(), None);
+        assert_eq!(sensor.bus_recovery(), BUS_RESTARTED);
+        assert!(
+            commander.send(&frame()).is_err(),
+            "a restart alone never resumes commands"
+        );
+        assert!(commander.reenable_after_bus_off());
+        assert_eq!(sensor.bus_recovery(), BUS_OK);
+        assert!(commander.send(&frame()).is_ok());
     }
 }
