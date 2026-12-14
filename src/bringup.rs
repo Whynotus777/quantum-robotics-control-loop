@@ -66,11 +66,12 @@ struct Moved {
 pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
     let mut seq = Sequence::new();
     let mut moved: Option<Moved> = None;
-    let _ = seq.stage("bench_check", || {
+    seq.stage("bench_check", || {
         bench_check::run(&cfg.iface, &cfg.feedback, cfg.enforce_timing)
             .map(|r| r.lines().last().unwrap_or("").to_string())
             .map_err(|f| f.join("; "))
-    }) && seq.stage("commission", || {
+    });
+    seq.stage("commission", || {
         let report = commission::run(
             &SocketSite(cfg.iface.clone()),
             &cfg.layout,
@@ -88,7 +89,8 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
             .map(|s| format!("{}: {}", s.name, s.detail))
             .collect();
         Err(format!("{} ({})", report.status_line(), failed.join("; ")))
-    }) && seq.stage("move", || {
+    });
+    seq.stage("move", || {
         let (result, m) = motion(cfg);
         moved = m;
         result
