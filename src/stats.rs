@@ -62,8 +62,10 @@ pub struct StatsSummary {
     pub coalesced_writes: u64,
     pub overruns: u64,
     pub late_starts: u64,
-    /// Cycles per release-lateness bucket (edges in LATENESS_EDGES_NS), warmup excluded like the percentiles.
+    /// Cycles per release-lateness bucket (edges in LATENESS_EDGES_NS), counted from cycle 0 so a stall in the warmup window shows.
     pub lateness: [u64; BUCKETS],
+    /// Worst wake lateness over every cycle, warmup included.
+    pub wake_max_all_us: f64,
     /// Mean microseconds per stage: sense, control and safety, actuate.
     pub stage_mean_us: [f64; 3],
     pub stage_max_us: [f64; 3],
@@ -155,10 +157,12 @@ impl LoopStats {
             coalesced_writes: self.coalesced_writes,
             overruns: self.overruns,
             late_starts: self.late_starts,
-            lateness: self.jitter_ns[w..].iter().fold([0; BUCKETS], |mut h, &ns| {
-                h[lateness_bucket(ns)] += 1;
-                h
-            }),
+            lateness: self.lateness,
+            wake_max_all_us: self
+                .jitter_ns
+                .iter()
+                .max()
+                .map_or(0.0, |v| *v as f64 / 1000.0),
             stage_mean_us: std::array::from_fn(|i| {
                 self.stage_sum_ns[i] as f64 / self.cycles.max(1) as f64 / 1000.0
             }),

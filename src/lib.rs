@@ -54,6 +54,7 @@ pub mod controller;
 pub mod events;
 pub mod events_tap;
 pub mod homing;
+pub mod hostload;
 pub mod loop_rt;
 pub mod report;
 pub mod rt;

@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runs: { description: How many times the vcan demo is run in a row, default: '20' }
+      rt_cpu: { description: 'QRCL_RT_CPU for the loops: a CPU number, none for unpinned, empty for the last CPU', default: '' }
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,18 +35,24 @@ jobs:
         env: { REQUIRE_RT: 1 }
         run: scripts/run_vcan.sh
 
-      - name: The vcan demo starts cleanly 20 times in a row, with real-time scheduling granted and no jog retried
-        env: { REQUIRE_RT: 1 }
+      - name: The vcan demo starts cleanly in a row, with real-time scheduling granted and no jog retried
+        env:
+          REQUIRE_RT: 1
+          QRCL_RT_CPU: ${{ inputs.rt_cpu }}
+          RUNS: ${{ inputs.runs || 20 }}
         run: |
           pass=0; retried=0; denied=0
-          for i in $(seq 20); do
+          for i in $(seq "$RUNS"); do
             log="$RUNNER_TEMP/vcan-$i.log"
             if scripts/run_vcan.sh > "$log" 2>&1; then pass=$((pass + 1)); else echo "---- run $i failed; last 40 lines:"; tail -40 "$log"; fi
             grep -q JOG_RETRIED "$log" && retried=$((retried + 1))
             grep -q '"rt_granted":false' "$log" && denied=$((denied + 1))
+            grep -h '"event":"jog_host"' "$log" | sed "s/^/run $i /" >> "$RUNNER_TEMP/jog_host.txt" || true
           done
-          echo "vcan demo: $pass of 20 consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$pass" -eq 20 ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ]
+          echo "---- every jog: steal, softirq and NET_RX gained per CPU while it ran, next to its worst wake lateness"
+          cat "$RUNNER_TEMP/jog_host.txt" || true
+          echo "vcan demo: $pass of $RUNS consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling; QRCL_RT_CPU='$QRCL_RT_CPU'" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$pass" -eq "$RUNS" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ]
 
   real-time:
     name: SCHED_FIFO, 1 kHz

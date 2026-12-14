@@ -385,12 +385,20 @@ pub fn enter_once() -> RtOutcome {
         cell.get_or_init(|| {
             // A refused SCHED_FIFO is refused for every thread of the process: do not ask or log again.
             if let Some(first) = PROCESS.get().filter(|f| f.fifo.is_err()) {
-                return first.clone();
+                // Its CPU claim belongs to the first thread alone.
+                let mut outcome = first.clone();
+                outcome.config.cpu = None;
+                return outcome;
             }
             let cpu = if CPU_CLAIMED.swap(true, SeqCst) {
                 None
             } else {
-                default_cpu()
+                // QRCL_RT_CPU overrides the pin for experiments: a CPU number, or none to leave the thread unpinned.
+                match std::env::var("QRCL_RT_CPU").as_deref() {
+                    Ok("none") => None,
+                    Ok(n) => n.parse().ok().or_else(default_cpu),
+                    Err(_) => default_cpu(),
+                }
             };
             let outcome = enter(&RtConfig {
                 priority: 80,
@@ -399,12 +407,17 @@ pub fn enter_once() -> RtOutcome {
             });
             PROCESS.get_or_init(|| {
                 eprintln!(
-                    r#"{{"ts":{:.3},"level":"info","component":"control_loop","event":"rt_status","rt_granted":{},"sched_fifo":{},"mlockall":{},"cpu_affinity":{}}}"#,
+                    r#"{{"ts":{:.3},"level":"info","component":"control_loop","event":"rt_status","rt_granted":{},"sched_fifo":{},"mlockall":{},"cpu_affinity":{},"pinned_cpu":{}}}"#,
                     crate::report::epoch_s(),
                     outcome.fully_granted(),
                     outcome.fifo.is_ok(),
                     outcome.memory_lock.is_ok(),
-                    outcome.affinity.is_ok()
+                    outcome.affinity.is_ok(),
+                    outcome
+                        .config
+                        .cpu
+                        .filter(|_| outcome.affinity.is_ok())
+                        .map_or("null".to_string(), |c| c.to_string())
                 );
                 outcome.clone()
             });

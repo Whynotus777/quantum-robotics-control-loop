@@ -624,6 +624,7 @@ impl<S: Site> Jog<'_, S> {
                 "the drive was not ready to act on commands within {READY_WITHIN_S} s ({why})"
             ));
         }
+        let before = crate::hostload::HostLoad::now();
         let out = first_motion_timed(
             &clock,
             guard,
@@ -632,6 +633,14 @@ impl<S: Site> Jog<'_, S> {
             Duration::from_secs_f64(FEEDBACK_STALE_S),
         )
         .map_err(|r| format!("refused before moving: {r:?}"))?;
+        if let (Some(before), Some(after)) = (before, crate::hostload::HostLoad::now()) {
+            let rt = crate::rt::enter_once();
+            let pinned = rt.config.cpu.filter(|_| rt.affinity.is_ok());
+            eprintln!(
+                "{}",
+                after.jog_line(&before, &out.timing, pinned, out.estop_reason.is_none())
+            );
+        }
         let decel = f64::from_bits(worst.load(Relaxed));
         let moved = format!(
             "moved {:.3} rad at most inside a {} rad window, decel {decel:.2} against {} rad/s^2",

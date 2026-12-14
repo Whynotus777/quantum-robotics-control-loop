@@ -57,8 +57,9 @@ fn every_loop_thread_gets_its_own_setup_and_only_one_claims_the_cpu() {
 fn the_lateness_histogram_counts_every_cycle_and_the_stage_costs_are_recorded() {
     let report = run(0.4);
     let s = &report.summary;
-    // The percentiles and the histogram both skip the loop's 50 warmup cycles.
-    assert_eq!(s.lateness.iter().sum::<u64>(), s.cycles - 50, "{s}");
+    // The histogram counts from cycle 0; only the percentiles skip the 50 warmup cycles.
+    assert_eq!(s.lateness.iter().sum::<u64>(), s.cycles, "{s}");
+    assert!(s.wake_max_all_us >= s.jitter_max_us);
     assert!(s.stage_max_us.iter().all(|&m| m >= 0.0));
     assert!(s.stage_mean_us.iter().sum::<f64>() > 0.0, "{s}");
     let line = report.to_jsonl("test", &quantum_control_core::report::HostInfo::detect());
@@ -79,4 +80,20 @@ fn lateness_buckets_split_at_their_edges() {
         .map(|&ns| lateness_bucket(ns))
         .collect();
     assert_eq!(got, [0, 0, 1, 1, 2, 3, 4]);
+}
+
+#[test]
+fn the_host_load_line_carries_per_cpu_steal_softirq_and_net_rx_as_json() {
+    use quantum_control_core::hostload::HostLoad;
+    let (Some(before), Some(after)) = (HostLoad::now(), HostLoad::now()) else {
+        return; // no /proc on this host
+    };
+    let summary = run(0.2).summary;
+    let line = after.jog_line(&before, &summary, Some(3), true);
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let cpus = v["steal_ticks"].as_array().unwrap().len();
+    assert!(cpus >= 1);
+    assert_eq!(v["softirq_ticks"].as_array().unwrap().len(), cpus);
+    assert_eq!(v["net_rx"].as_array().unwrap().len(), cpus);
+    assert_eq!(v["pinned_cpu"], 3);
 }

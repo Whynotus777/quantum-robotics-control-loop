@@ -71,7 +71,7 @@ pub(crate) fn json_str(s: &str) -> String {
 }
 
 /// A JSON array of numbers.
-fn arr<T: std::fmt::Display>(v: &[T]) -> String {
+pub(crate) fn arr<T: std::fmt::Display>(v: &[T]) -> String {
     let items: Vec<String> = v.iter().map(|x| x.to_string()).collect();
     format!("[{}]", items.join(","))
 }
