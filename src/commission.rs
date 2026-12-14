@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::can::bringup::{first_motion_timed, Plan};
 use crate::can::cia402::{
@@ -743,6 +743,7 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
         let budget = (6.0 * o.hz) as usize;
         let mut start: Option<[f64; N]> = None;
         let mut speeds: Vec<[f64; N]> = Vec::new();
+        let mut stamps: Vec<Instant> = Vec::new();
         let mut engage = None;
         let mut next = clock.now();
         let mut failure = None;
@@ -771,6 +772,7 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
                     break;
                 }
                 speeds.push(s.velocities);
+                stamps.push(s.captured_at);
                 if engage.is_none() && s.velocities.iter().all(|v| v.abs() >= MOVING_RAD_S) {
                     shared.operator_stop(0);
                     engage = Some(speeds.len());
@@ -800,13 +802,14 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             return Err(f);
         }
         let engage = engage.ok_or("the drill never reached the stop")?;
-        judge_stop(&speeds, engage, o)
+        judge_stop(&speeds, &stamps, engage, o)
     }
 }
 
 /// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged over five periods plus twice the longest stretch a moving joint repeated one reading, so a drive that reports slower than the loop is not read as braking in one lump; tolerance as in the vcan check).
 fn judge_stop<const N: usize>(
     speeds: &[[f64; N]],
+    stamps: &[Instant],
     engage: usize,
     o: &Options,
 ) -> Result<String, String> {
@@ -822,7 +825,9 @@ fn judge_stop<const N: usize>(
     let rest = (engage..speeds.len())
         .find(|&k| speeds[k..].iter().flatten().all(|v| v.abs() < STILL_RAD_S))
         .ok_or("the joints did not come to rest")?;
-    let took = (rest - engage) as f64 / o.hz;
+    // Time is the samples' own capture times, not the nominal period: a loop tick that ran late stretches the gap between two readings, and dividing by the nominal gap would read that as braking harder.
+    let secs = |a: usize, b: usize| stamps[b].saturating_duration_since(stamps[a]).as_secs_f64();
+    let took = secs(engage, rest);
     let allowed = peak / o.decel_rad_s2 + 0.5;
     let repeats = (0..N)
         .map(|j| {
@@ -844,7 +849,10 @@ fn judge_stop<const N: usize>(
     let window = 5 + 2 * repeats;
     let worst = (engage + window..speeds.len())
         .flat_map(|k| (0..N).map(move |j| (j, k)))
-        .map(|(j, k)| (speeds[k - window][j] - speeds[k][j]).abs() / (window as f64 / o.hz))
+        .map(|(j, k)| {
+            (speeds[k - window][j] - speeds[k][j]).abs()
+                / secs(k - window, k).max(0.2 * window as f64 / o.hz)
+        })
         .fold(0.0_f64, f64::max);
     let detail = format!(
         "from {peak:.2} rad/s to rest in {took:.2} s (allowed {allowed:.2} s), decel {worst:.2} against {} rad/s^2",
@@ -1469,5 +1477,47 @@ mod tests {
             reader.quiet_for(t0 - Duration::from_millis(1)),
             Duration::ZERO
         );
+    }
+}
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+
+    /// A stop from 'v0' at 'decel' rad/s^2 sampled at 1 kHz, the sample at index 'late' taken 'by' s later than its slot (and every one after it).
+    fn stop(decel: f64, late: Option<(usize, f64)>) -> (Vec<[f64; 1]>, Vec<Instant>, usize) {
+        let t0 = Instant::now();
+        let (mut speeds, mut stamps) = (Vec::new(), Vec::new());
+        for k in 0..400 {
+            let shift = late.map_or(0.0, |(at, by)| if k >= at { by } else { 0.0 });
+            let t = k as f64 * 1e-3 + shift;
+            speeds.push([(0.3 + (k % 2) as f64 * 1e-4 - decel * (t - 0.1).max(0.0)).max(0.0)]);
+            stamps.push(t0 + Duration::from_secs_f64(t));
+        }
+        (speeds, stamps, 100)
+    }
+
+    #[test]
+    fn a_late_tick_in_a_stop_at_the_limit_is_not_read_as_braking_harder() {
+        let o = Options::default();
+        let (v, t, e) = stop(o.decel_rad_s2, Some((130, 1.4e-3)));
+        let nominal: Vec<Instant> = (0..v.len())
+            .map(|k| t[0] + Duration::from_secs_f64(k as f64 * 1e-3))
+            .collect();
+        assert!(
+            judge_stop(&v, &nominal, e, &o).is_err(),
+            "on nominal time the late tick reads as over 1.25x the limit"
+        );
+        assert!(
+            judge_stop(&v, &t, e, &o).is_ok(),
+            "on capture times it is the 5 rad/s^2 stop it was"
+        );
+    }
+
+    #[test]
+    fn a_stop_that_really_brakes_too_hard_still_fails() {
+        let o = Options::default();
+        let (v, t, e) = stop(8.0, None);
+        assert!(judge_stop(&v, &t, e, &o).is_err());
     }
 }
