@@ -154,8 +154,12 @@ fn main() {
     let late: u64 = s.lateness[3..].iter().sum();
     let share = late as f64 / s.cycles.max(1) as f64;
     println!(
-        "host, {} cycles at 1 kHz, loop CPU {:?}: send max {} us, recv max {} us, compute max {} us, wake max {:.0} us, {late} wakes over {} us late ({:.3}%), SCHED_FIFO {}",
-        s.cycles, rt.config.cpu, ph.max_us("send"), ph.max_us("recv"), ph.max_us("compute"), s.wake_max_all_us, WAKE_MARGIN.as_micros(), share * 100.0, if rt.fifo.is_ok() { "granted" } else { "refused" }
+        "host, {} cycles at 1 kHz, loop CPU {:?}: send max {} us, recv max {} us, compute max {} us, SCHED_FIFO {}",
+        s.cycles, rt.config.cpu, ph.max_us("send"), ph.max_us("recv"), ph.max_us("compute"), if rt.fifo.is_ok() { "granted" } else { "refused" }
+    );
+    println!(
+        "wake lateness us: p99 {:.0}, p99.9 {:.0}, max {:.0}; margin {} us; {late} of {} wakes over it ({:.3}%); fails at more than {:.1}% (tested with --timing {})",
+        s.jitter_p99_us, s.jitter_p999_us, s.wake_max_all_us, WAKE_MARGIN.as_micros(), s.cycles, share * 100.0, LATE_SHARE * 100.0, if enforce { "enforce" } else { "report" }
     );
     let timing = if enforce { &mut failed } else { &mut noted };
     if rt.fifo.is_err() {
