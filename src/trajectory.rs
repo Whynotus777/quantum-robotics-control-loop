@@ -1,4 +1,4 @@
-//! A vendor-general multi-joint trajectory follower: time-parameterized waypoints become quintic segments shared by all joints (stopping at each waypoint, or passing through it at a blended velocity with zero acceleration), so every joint arrives together; each segment's exact position, velocity, acceleration and jerk peaks are checked against the joint's limits before any motion, and the plan is then followed in each joint's own control mode while the tracking error is logged and a breach trips the coordinated safe stop.
+//! A vendor-general multi-joint trajectory follower: time-parameterized waypoints become quintic segments shared by all joints (stopping at each waypoint, or passing through it at a blended velocity with zero acceleration), so every joint arrives together; each segment's exact position, velocity, acceleration and jerk peaks are checked against the joint's limits before any motion, and the plan is then followed in each joint's own control mode while the tracking error is logged and a breach trips the coordinated safe stop. A move to joint targets is planned as one synchronised trapezoidal velocity profile ([Plan::trapezoid]).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,6 +37,8 @@ pub enum Quantity {
 pub enum PlanError {
     /// No waypoints.
     Empty,
+    /// A trapezoid move whose targets equal the start on every joint.
+    NoMotion,
     /// A time or position is not finite, or a waypoint is not later than the one before (the first must be after 0).
     NotIncreasing { waypoint: usize },
     /// The joint starts outside its own position range.
@@ -253,6 +255,113 @@ impl<const N: usize> Plan<N> {
         Ok(Self { segments })
     }
 
+    /// One move from 'start' to 'target' as a trapezoidal velocity profile that every joint shares in time: all joints accelerate for the same 'ta', cruise, and decelerate for 'ta', so they leave and arrive together, at the shortest duration the tightest joint's velocity and acceleration limits allow. Jerk is not limited (the acceleration steps), which is why the jerk limit is not checked here. Refused before anything moves when a start or target is outside a joint's position range or no joint moves.
+    pub fn trapezoid(
+        limits: &[JointLimits; N],
+        start: [f64; N],
+        target: [f64; N],
+    ) -> Result<Self, PlanError> {
+        let exceeds = |joint, quantity, peak, limit| PlanError::Exceeds {
+            joint,
+            waypoint: 0,
+            quantity,
+            peak,
+            limit,
+        };
+        let dist: [f64; N] = std::array::from_fn(|j| target[j] - start[j]);
+        for (j, l) in limits.iter().enumerate() {
+            if !start[j].is_finite() || !(l.min_rad..=l.max_rad).contains(&start[j]) {
+                return Err(PlanError::Start { joint: j });
+            }
+            if !target[j].is_finite() || !(l.min_rad..=l.max_rad).contains(&target[j]) {
+                return Err(exceeds(
+                    j,
+                    Quantity::Position,
+                    target[j],
+                    if target[j] < l.min_rad {
+                        l.min_rad
+                    } else {
+                        l.max_rad
+                    },
+                ));
+            }
+        }
+        // A shared ramp 'r' in a move of duration 'total' gives joint j the speed d / (total - r) and the acceleration that over r. The speed limit caps r from above; the acceleration limit needs r (total - r) >= d / a, which the largest allowed r serves best. Feasibility only improves as 'total' grows, so the shortest duration is found by bisection.
+        let widest = |total: f64| {
+            (0..N)
+                .map(|j| total - dist[j].abs() / limits[j].velocity_rad_s)
+                .fold(total / 2.0, f64::min)
+        };
+        let feasible = |total: f64| {
+            let r = widest(total);
+            r > 0.0
+                && (0..N).all(|j| {
+                    r * (total - r) * (1.0 + 1e-12) >= dist[j].abs() / limits[j].accel_rad_s2
+                })
+        };
+        if dist.iter().all(|d| *d == 0.0) {
+            return Err(PlanError::NoMotion);
+        }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        while !feasible(hi) {
+            lo = hi;
+            hi *= 2.0;
+        }
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if feasible(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let total = hi;
+        let ramp = widest(total);
+        let cruise = total - 2.0 * ramp;
+        let speed: [f64; N] = std::array::from_fn(|j| dist[j] / (total - ramp));
+        for j in 0..N {
+            let (v, a) = (speed[j].abs(), speed[j].abs() / ramp);
+            // The shared ramp times were derived from the limits, so a breach here is rounding only.
+            for (quantity, peak, limit) in [
+                (Quantity::Velocity, v, limits[j].velocity_rad_s),
+                (Quantity::Acceleration, a, limits[j].accel_rad_s2),
+            ] {
+                if peak > limit * (1.0 + 1e-9) {
+                    return Err(exceeds(j, quantity, peak, limit));
+                }
+            }
+        }
+        let mut segments = Vec::with_capacity(3);
+        let mut t = 0.0;
+        let mut at = start;
+        for (len, accel_sign) in [(ramp, 1.0), (cruise, 0.0), (ramp, -1.0)] {
+            if len <= 1e-12 {
+                continue;
+            }
+            let c = std::array::from_fn(|j| {
+                // Position over the segment in u = (t - t0) / len: p0 + v len u + 0.5 (+-v/ramp) len^2 u^2, starting at the speed the ramp up has reached (v) on cruise and down.
+                let v0 = match accel_sign {
+                    a if a > 0.0 => 0.0,
+                    _ => speed[j],
+                };
+                let a = accel_sign * speed[j] / ramp;
+                [at[j], v0 * len, 0.5 * a * len * len, 0.0, 0.0, 0.0]
+            });
+            segments.push(Segment {
+                t0: t,
+                t1: t + len,
+                c,
+            });
+            for j in 0..N {
+                let v0 = if accel_sign > 0.0 { 0.0 } else { speed[j] };
+                let a = accel_sign * speed[j] / ramp;
+                at[j] += v0 * len + 0.5 * a * len * len;
+            }
+            t += len;
+        }
+        Ok(Self { segments })
+    }
+
     pub fn duration_s(&self) -> f64 {
         self.segments.last().map_or(0.0, |s| s.t1)
     }
@@ -273,10 +382,12 @@ impl<const N: usize> Plan<N> {
             let a = 2.0 * c[2] + u * (6.0 * c[3] + u * (12.0 * c[4] + u * 20.0 * c[5]));
             (p, v / d, a / (d * d))
         };
+        // After the last waypoint the reference is at rest: a plan that ends mid-ramp (a trapezoid) must not keep asking for its last acceleration.
+        let done = t >= s.t1 && *cursor + 1 == self.segments.len();
         Reference {
             position: std::array::from_fn(|j| at(j).0),
-            velocity: std::array::from_fn(|j| at(j).1),
-            accel: std::array::from_fn(|j| at(j).2),
+            velocity: std::array::from_fn(|j| if done { 0.0 } else { at(j).1 }),
+            accel: std::array::from_fn(|j| if done { 0.0 } else { at(j).2 }),
         }
     }
 }

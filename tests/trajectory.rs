@@ -261,9 +261,13 @@ fn limits() -> Limits<2> {
 
 type Take = fn(&mut CanSensor<StepBus<2>, Cia402<2>, 2>, &mut [Observation; 64]) -> Tapped;
 
-/// Two CiA 402 position joints following the route; 'each' runs before every command (a test's way to disturb the plant).
-fn run_cia(cycles: usize, each: &mut dyn FnMut(usize, &Arc<Mutex<SimMotor<2>>>)) -> Trace {
-    let drive = SimDrive::new(Box::new(SimCia402::new([1, 2], [UNITS; 2])));
+/// A test's way to disturb the plant before a command: the cycle, the plant and the drive.
+type Disturb<'a> = &'a mut dyn FnMut(usize, &Arc<Mutex<SimMotor<2>>>, &SimCia402<2>);
+
+/// Two CiA 402 position joints following 'plan'; 'each' runs before every command (a test's way to disturb the plant).
+fn run_cia(cycles: usize, plan: Plan<2>, each: Disturb) -> Trace {
+    let sim = SimCia402::new([1, 2], [UNITS; 2]);
+    let drive = SimDrive::new(Box::new(sim.clone()));
     let plant = drive.plant();
     let world = StepWorld::<2>::with_drive(drive);
     let codec = Cia402::new([1, 2], [UNITS; 2], GUARD, 1000.0).unwrap();
@@ -303,7 +307,7 @@ fn run_cia(cycles: usize, each: &mut dyn FnMut(usize, &Arc<Mutex<SimMotor<2>>>))
     )
     .with_safe_stop(limits())
     .unwrap();
-    let mut follower = Follower::new(plan(), [ControlMode::Position; 2], [TUNING; 2], shared, 50);
+    let mut follower = Follower::new(plan, [ControlMode::Position; 2], [TUNING; 2], shared, 50);
     let clock = world.clone();
     let samples = follow(
         &mut sensor,
@@ -311,7 +315,7 @@ fn run_cia(cycles: usize, each: &mut dyn FnMut(usize, &Arc<Mutex<SimMotor<2>>>))
         &mut follower,
         &mut || clock.sleep_until(clock.now() + MS, Duration::ZERO),
         cycles,
-        &mut |k| each(k, &plant),
+        &mut |k| each(k, &plant, &sim),
     );
     drop((sensor, motor, follower));
     logger.join().unwrap();
@@ -323,7 +327,7 @@ fn run_cia(cycles: usize, each: &mut dyn FnMut(usize, &Arc<Mutex<SimMotor<2>>>))
 
 #[test]
 fn joints_with_different_distances_arrive_at_each_waypoint_together_and_log_their_tracking_error() {
-    let t = run_cia(4300, &mut |_, _| {});
+    let t = run_cia(4300, plan(), &mut |_, _, _| {});
     for (cycle, goal) in [(2100, [0.5, -0.3]), (4200, [0.0, 0.4])] {
         let s = &t.samples[cycle];
         for (j, g) in goal.iter().enumerate() {
@@ -356,7 +360,7 @@ fn joints_with_different_distances_arrive_at_each_waypoint_together_and_log_thei
 #[test]
 fn a_tracking_breach_trips_the_coordinated_safe_stop_and_every_joint_comes_to_rest() {
     // From 1 s on, joint 1 is pulled back by 4 N m: the drive cannot hold the path.
-    let t = run_cia(4300, &mut |k, plant| {
+    let t = run_cia(4300, plan(), &mut |k, plant, _| {
         if k == 1000 {
             plant.lock().unwrap().disturbance[1] = -4.0;
         }
@@ -394,6 +398,66 @@ fn a_tracking_breach_trips_the_coordinated_safe_stop_and_every_joint_comes_to_re
     );
     // Joint 0 was stopped short of its goal instead of finishing the route.
     assert!(t.samples.last().unwrap().values[0] < 0.45);
+}
+
+/// Joint 0 is fast, joint 1 slow: its 0.3 rad at 0.2 rad/s sets the pace of the synchronised move.
+const SLOW: JointLimits = JointLimits {
+    velocity_rad_s: 0.2,
+    ..LIMITS
+};
+const MOVE_TARGET: [f64; 2] = [0.9, -0.3];
+
+fn trapezoid() -> Plan<2> {
+    Plan::trapezoid(&[LIMITS, SLOW], [0.0; 2], MOVE_TARGET).unwrap()
+}
+
+#[test]
+fn a_synchronised_move_arrives_together_within_the_limits_through_the_drives() {
+    let plan = trapezoid();
+    let total = plan.duration_s();
+    let t = run_cia(2400, plan, &mut |_, _, _| {});
+    for (k, s) in t.samples.iter().enumerate() {
+        let share: Vec<f64> = (0..2).map(|j| s.values[j] / MOVE_TARGET[j]).collect();
+        assert!((share[0] - share[1]).abs() < 0.05, "cycle {k}: {share:?}");
+        for j in 0..2 {
+            assert!(s.velocities[j].abs() < [LIMITS, SLOW][j].velocity_rad_s * 1.1 + 0.03);
+            assert!(s.values[j].abs() <= 3.0);
+        }
+    }
+    // Neither joint is early: both are still short of the target 0.2 s before the planned arrival, and both are there 0.1 s after it.
+    let before = &t.samples[((total - 0.2) * 1e3) as usize];
+    assert!((0..2).all(|j| before.values[j] / MOVE_TARGET[j] < 0.98));
+    let after = &t.samples[((total + 0.1) * 1e3) as usize];
+    assert!((0..2).all(|j| (after.values[j] - MOVE_TARGET[j]).abs() < 0.01));
+    assert!(t.events("tracking_breach").is_empty() && t.events("supervisor").is_empty());
+}
+
+#[test]
+fn a_drive_fault_mid_move_stops_both_joints_short_of_the_target() {
+    let t = run_cia(3000, trapezoid(), &mut |k, _, sim| {
+        if k == 700 {
+            sim.inject_fault(0);
+        }
+    });
+    let engaged: Vec<_> = t
+        .events("supervisor")
+        .into_iter()
+        .filter(|l| l["phase"] == "engaged")
+        .collect();
+    assert_eq!(engaged.len(), 1, "one coordinated stop");
+    assert_eq!(engaged[0]["trigger"], "emergency");
+    let cycle = engaged[0]["cycle"].as_u64().unwrap() as usize;
+    assert!((700..720).contains(&cycle), "engaged at {cycle}");
+    let tail = &t.samples[cycle + 1500..];
+    // The healthy joint is brought to rest; the faulted drive holds still (its own feedback freezes) and neither moves again.
+    assert!(tail.iter().all(|s| s.velocities[1].abs() < 0.05));
+    let (first, last) = (tail[0].values, tail[tail.len() - 1].values);
+    assert!(
+        (0..2).all(|j| (last[j] - first[j]).abs() < 0.005),
+        "{first:?} {last:?}"
+    );
+    let end = t.samples.last().unwrap().values;
+    assert!(end[0] < 0.8 && end[1] > -0.27, "stopped short: {end:?}");
 }
 
 /// A CiA 402 axis (joint 0) and an ODrive axis (joint 1), each on its own simulated bus, read and written as one two-joint rig.
