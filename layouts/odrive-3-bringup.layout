@@ -1,0 +1,8 @@
+# Three ODrive axes on one classic 1 Mbit/s bus at a 500 Hz loop, for the first power-on: low torque caps, torque mode, and ids 1 to 3 to match the drive defaults the operator sets.
+layout 2
+loop_hz 500
+detection fast
+bus 0 classic 1000000
+joint 0 odrive id=1 mode=torque bus=0 hz=500 kp=20 kd=1 torque=1
+joint 1 odrive id=2 mode=torque bus=0 hz=500 kp=20 kd=1 torque=1
+joint 2 odrive id=3 mode=torque bus=0 hz=500 kp=20 kd=1 torque=1

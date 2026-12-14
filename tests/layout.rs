@@ -382,3 +382,27 @@ fn bad_calibration_and_homing_fields_are_refused() {
         assert!(message.contains(expect), "{expect:?} not in {message:?}");
     }
 }
+
+/// The first-power-on ODrive layout loads, validates, has three torque joints with caps at or under the bring-up cap, and none asks for index homing.
+#[test]
+fn the_odrive_bringup_layout_is_valid_and_within_the_bringup_cap() {
+    use quantum_control_core::can::layout::Layout;
+    use quantum_control_core::safety::BRINGUP_MAX_COMMAND;
+    let l = Layout::load(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/layouts/odrive-3-bringup.layout"
+    ))
+    .unwrap();
+    l.validate().unwrap();
+    assert_eq!(l.joints.len(), 3);
+    for j in &l.joints {
+        assert_eq!(format!("{:?}", j.vendor), "Odrive");
+        let cap = j.limits.torque_nm.expect("every joint names a torque cap");
+        assert!(
+            cap > 0.0 && cap <= BRINGUP_MAX_COMMAND,
+            "joint {} cap {cap}",
+            j.id
+        );
+        assert!(!format!("{:?}", j.setup.home).contains("Index"));
+    }
+}
