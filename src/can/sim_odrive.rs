@@ -2,8 +2,10 @@
 //!
 //! Each axis follows the documented state machine: it powers up in idle and velocity control, applies torque
 //! commands only in closed loop with the torque control mode, goes idle on any axis error, latches an e-stop until
-//! Clear_Errors, and reports errors in its next heartbeat. Position and velocity inputs are ignored: the host
-//! loop commands torque, and a real drive would close those loops itself. Axes are independent: an error or an
+//! Clear_Errors, and reports errors in its next heartbeat. With 'tracking' set, a position or velocity input in the matching
+//! control mode is followed by the drive's own loop (a second-order position and a first-order velocity response of a
+//! configured bandwidth, with torque and speed limits) and the encoder estimates report the result; without it those inputs
+//! are ignored and the host loop commands torque. Axes are independent: an error or an
 //! Estop on one leaves the others running. All axes share one thread and one send time per period, so their frames
 //! leave in bursts and the bus's arbitration is not modelled (see `bus_load`).
 
@@ -24,8 +26,20 @@ use crate::traits::{MotorOutput, SensorInput};
 const TAU: f64 = std::f64::consts::TAU;
 const CONTROL_TORQUE: u32 = 1;
 const CONTROL_VELOCITY: u32 = 2;
+const CONTROL_POSITION: u32 = 3;
 /// Longest the node sleeps, so injected faults take effect promptly.
 const POLL: Duration = Duration::from_millis(1);
+
+/// The simulated drive's own position and velocity loops.
+#[derive(Debug, Clone, Copy)]
+pub struct Tracking {
+    /// Closed-loop bandwidth: position is critically damped at this frequency, velocity is first order at it.
+    pub bandwidth_hz: f64,
+    /// The drive never commands more torque than this (N m).
+    pub torque_limit_nm: f64,
+    /// The drive adds no torque in the direction of motion beyond this speed (rad/s).
+    pub velocity_limit_rad_s: f64,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SimOdriveConfig {
@@ -53,6 +67,8 @@ pub struct SimOdriveConfig {
     pub rt: Option<RtConfig>,
     /// An index search that finds the index this long after it was requested (none: it never finishes unless the test calls 'finish_index_search').
     pub index_search: Option<Duration>,
+    /// The drive's position and velocity loops (none: those inputs are ignored).
+    pub tracking: Option<Tracking>,
     /// False: the drive never answers Get_Version (an old firmware or a fault), as the firmware gate must handle.
     pub answers_version: bool,
 }
@@ -73,6 +89,7 @@ impl Default for SimOdriveConfig {
             aligned: false,
             rt: None,
             index_search: None,
+            tracking: None,
             answers_version: true,
         }
     }
@@ -297,9 +314,18 @@ pub(crate) enum Reaction {
     Nothing,
     /// A torque command was applied.
     Torque,
+    /// A position or velocity target was set.
+    Target,
     /// The axis dropped out of closed loop.
     Idled,
     Estop,
+}
+
+/// What the drive's own loop is following.
+#[derive(Clone, Copy)]
+enum Target {
+    Position { rad: f64, velocity_rad_s: f64 },
+    Velocity { rad_s: f64 },
 }
 
 /// One drive's CANSimple state machine, shared by the threaded node and the simulated-time world.
@@ -309,6 +335,7 @@ pub(crate) struct Axis {
     pub(crate) error: u32,
     control_mode: u32,
     pub(crate) torque_nm: f64,
+    target: Option<Target>,
 }
 
 impl Axis {
@@ -319,7 +346,31 @@ impl Axis {
             error: 0,
             control_mode: CONTROL_VELOCITY,
             torque_nm: 0.0,
+            target: None,
         }
+    }
+
+    /// The torque the drive's loop commands for its target on a joint at 'position_rad' moving at 'velocity_rad_s' (inertia kg m^2, damping N m s/rad): the response of 'trk', cancelling the plant's damping, within its limits.
+    fn tracking_torque(
+        &self,
+        trk: &Tracking,
+        position_rad: f64,
+        velocity_rad_s: f64,
+        inertia: f64,
+        damping: f64,
+    ) -> Option<f64> {
+        let w = TAU * trk.bandwidth_hz;
+        let accel = match self.target? {
+            Target::Position {
+                rad,
+                velocity_rad_s: ff,
+            } => w * w * (rad - position_rad) + 2.0 * w * (ff - velocity_rad_s),
+            Target::Velocity { rad_s } => w * (rad_s - velocity_rad_s),
+        };
+        let nm = (inertia * accel + damping * velocity_rad_s)
+            .clamp(-trk.torque_limit_nm, trk.torque_limit_nm);
+        let past = velocity_rad_s.abs() >= trk.velocity_limit_rad_s && nm * velocity_rad_s > 0.0;
+        Some(if past { 0.0 } else { nm })
     }
 
     /// An axis with an error drops out of closed loop and stops driving torque.
@@ -328,6 +379,7 @@ impl Axis {
         if faulted {
             self.state = AxisState::Idle;
             self.torque_nm = 0.0;
+            self.target = None;
         }
         faulted
     }
@@ -341,8 +393,31 @@ impl Axis {
                 self.torque_nm = nm;
                 Reaction::Torque
             }
+            HostMsg::Position {
+                turns,
+                velocity_ff_turns_per_s,
+                ..
+            } if self.state == AxisState::ClosedLoopControl
+                && self.control_mode == CONTROL_POSITION =>
+            {
+                self.target = Some(Target::Position {
+                    rad: turns * TAU,
+                    velocity_rad_s: velocity_ff_turns_per_s * TAU,
+                });
+                Reaction::Target
+            }
+            HostMsg::Velocity { turns_per_s, .. }
+                if self.state == AxisState::ClosedLoopControl
+                    && self.control_mode == CONTROL_VELOCITY =>
+            {
+                self.target = Some(Target::Velocity {
+                    rad_s: turns_per_s * TAU,
+                });
+                Reaction::Target
+            }
             HostMsg::SetControllerMode { control_mode, .. } => {
                 self.control_mode = control_mode;
+                self.target = None;
                 Reaction::Nothing
             }
             HostMsg::SetAxisState(state) => {
@@ -353,6 +428,7 @@ impl Axis {
                     _ => AxisState::Idle,
                 };
                 self.torque_nm = 0.0;
+                self.target = None;
                 if self.state == AxisState::Idle {
                     self.torque_nm = 0.0;
                     return Reaction::Idled;
@@ -463,6 +539,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 .saturating_duration_since(now)
                 .min(POLL);
             let mut next = B::recv_many(&mut self.buses, wait);
+            self.track();
             // Handle everything queued before reporting state, so a heartbeat never lags a command already received.
             while let Ok(Some(frame)) = next {
                 self.handle(&frame);
@@ -537,6 +614,38 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         self.drive();
     }
 
+    /// Runs each axis's own position or velocity loop against the plant and applies the torques, as a drive does between host frames.
+    fn track(&mut self) {
+        let Some(trk) = self.cfg.tracking else {
+            return;
+        };
+        if self
+            .axes
+            .iter()
+            .all(|a| a.target.is_none() || a.state != AxisState::ClosedLoopControl)
+        {
+            return;
+        }
+        let Ok(s) = self.sensor.read() else {
+            return;
+        };
+        let (inertia, damping) = self
+            .motor
+            .0
+            .lock()
+            .map_or((1.0, 0.0), |p| (p.inertia(), p.damping()));
+        for (i, axis) in self.axes.iter_mut().enumerate() {
+            if axis.state == AxisState::ClosedLoopControl {
+                if let Some(nm) =
+                    axis.tracking_torque(&trk, s.values[i], s.velocities[i], inertia, damping)
+                {
+                    axis.torque_nm = nm;
+                }
+            }
+        }
+        self.drive();
+    }
+
     fn drive(&mut self) {
         let torques = std::array::from_fn(|i| self.axes[i].torque_nm);
         let _ = self.motor.write(&torques);
@@ -583,6 +692,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 self.shared.applied.fetch_add(1, Relaxed);
                 self.drive();
             }
+            Reaction::Target => self.track(),
             Reaction::Idled => self.drive(),
             Reaction::Estop => {
                 self.shared.estop_at.lock().expect("estop_at")[i].get_or_insert_with(Instant::now);

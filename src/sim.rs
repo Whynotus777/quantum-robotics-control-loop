@@ -117,6 +117,14 @@ impl<const N: usize> SimMotor<N> {
         self.position[joint] <= lower || self.position[joint] >= upper
     }
 
+    pub fn inertia(&self) -> f64 {
+        self.inertia
+    }
+
+    pub fn damping(&self) -> f64 {
+        self.damping
+    }
+
     pub fn position(&self) -> [f64; N] {
         self.position
     }
