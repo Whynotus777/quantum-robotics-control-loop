@@ -57,6 +57,7 @@ impl std::io::Write for Buffer {
 /// What the move left: the largest error against the plan per axis, the final position and how the motion ended.
 struct Moved {
     max_error_rad: [f64; AXES],
+    rms_error_rad: [f64; AXES],
     final_rad: [f64; AXES],
     final_speed_rad_s: [f64; AXES],
     stop: String,
@@ -120,8 +121,9 @@ fn motion(cfg: &Config) -> (Result<String, String>, Option<Moved>) {
                 .map(|j| (m.final_rad[j] - cfg.target_rad[j]).abs())
                 .fold(0.0, f64::max);
             let report = format!(
-                "arrived within {off:.4} rad; max tracking error rad {:?}; final speed rad/s {:?}",
+                "arrived within {off:.4} rad; max tracking error rad {:?}, rms {:?}; final speed rad/s {:?}",
                 m.max_error_rad.map(|e| (e * 1e4).round() / 1e4),
+                m.rms_error_rad.map(|e| (e * 1e4).round() / 1e4),
                 m.final_speed_rad_s.map(|e| (e * 1e4).round() / 1e4)
             );
             let result = if m.stop != "completed" {
@@ -186,8 +188,12 @@ fn stream(cfg: &Config) -> Result<Moved, String> {
             break s;
         }
     };
-    let plan = Plan::trapezoid(&cfg.limits, start.values, cfg.target_rad)
-        .map_err(|e| format!("plan: {e:?}"))?;
+    let plan = Plan::trapezoid(&cfg.limits, start.values, cfg.target_rad).map_err(|e| {
+        format!(
+            "plan from measured start {:?} rad to {:?}: {e:?}",
+            start.values, cfg.target_rad
+        )
+    })?;
     let reference = plan.clone();
     let total_s = plan.duration_s();
     let tuning = Tuning {
@@ -204,7 +210,13 @@ fn stream(cfg: &Config) -> Result<Moved, String> {
         50,
     );
     let (t0, mut next, mut cursor, mut silent) = (Instant::now(), Instant::now(), 0, 0u32);
-    let (mut last, mut max_error, mut stop) = (start, [0.0f64; AXES], "completed".to_string());
+    let (mut last, mut max_error, mut sum_sq, mut n, mut stop) = (
+        start,
+        [0.0f64; AXES],
+        [0.0f64; AXES],
+        0u32,
+        "completed".to_string(),
+    );
     while t0.elapsed().as_secs_f64() < total_s + 0.5 {
         let _ = motor.write(&follower.step(&last));
         next += Duration::from_millis(1);
@@ -215,8 +227,11 @@ fn stream(cfg: &Config) -> Result<Moved, String> {
                 last = s;
                 let want = reference.sample(t0.elapsed().as_secs_f64().min(total_s), &mut cursor);
                 for (j, e) in max_error.iter_mut().enumerate() {
-                    *e = e.max((s.values[j] - want.position[j]).abs());
+                    let err = (s.values[j] - want.position[j]).abs();
+                    *e = e.max(err);
+                    sum_sq[j] += err * err;
                 }
+                n += 1;
             }
             Err(_) => {
                 silent += 1;
@@ -244,6 +259,7 @@ fn stream(cfg: &Config) -> Result<Moved, String> {
     }
     Ok(Moved {
         max_error_rad: max_error,
+        rms_error_rad: sum_sq.map(|q| (q / f64::from(n.max(1))).sqrt()),
         final_rad: last.values,
         final_speed_rad_s: last.velocities,
         stop,

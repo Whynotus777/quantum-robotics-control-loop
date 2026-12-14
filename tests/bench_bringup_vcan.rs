@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use quantum_control_core::bringup::{run, Config};
 use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::sim_odrive::{
-    sim_flat_endpoints_json, SimOdrive, SimOdriveConfig, Tracking,
+    sim_flat_endpoints_json, SimOdrive, SimOdriveConfig, Tracking, SIM_WATCHDOG_ENDPOINTS,
 };
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::commission::Options;
@@ -75,6 +75,7 @@ fn bring_up(
             index_search: Some(Duration::from_millis(300)),
             heartbeat_period: Duration::from_millis(20),
             estimate_period: Duration::from_millis(2),
+            watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
             tracking: Some(Tracking {
                 bandwidth_hz: 20.0,
                 torque_limit_nm: 5.0,
