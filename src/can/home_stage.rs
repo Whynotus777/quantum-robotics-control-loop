@@ -7,7 +7,7 @@ use super::layout::{Joint, Layout, Vendor};
 use super::odrive::ODrive;
 use super::odrive_index::home_by_index;
 use super::socket::{RxFilter, SocketBus};
-use super::{CanSensor, JointCodec};
+use super::{CanSensor, FrameBus, JointCodec};
 use crate::homing::Method;
 use crate::traits::SensorInput;
 
@@ -61,6 +61,10 @@ fn home_one(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
             let codec = ODrive::<1>::new([j.id]).map_err(str::to_string)?;
             let before = position(iface, codec)?;
             let mut bus = SocketBus::open(iface, &any).map_err(|e| e.to_string())?;
+            // Commissioning's e-stop drill leaves the e-stop latched; the search is refused until it is cleared.
+            bus.send(&codec.clear_errors(0))
+                .map_err(|e| e.kind.to_string())?;
+            std::thread::sleep(Duration::from_millis(30));
             home_by_index(codec, 1, &mut bus, j.setup.index_timeout())
                 .map_err(|(_, why)| format!("no encoder index: {why}"))?;
             Ok((
