@@ -664,9 +664,11 @@ impl<S: Site> Jog<'_, S> {
             crate::read_budget::stale_limit(Duration::from_secs_f64(1.0 / o.hz), feedback.period()),
         )
         .map_err(|r| format!("refused before moving: {r:?}"))?;
+        let mut host = String::new();
         if let (Some(before), Some(after)) = (before, crate::hostload::HostLoad::now()) {
             let rt = crate::rt::enter_once();
             let pinned = rt.config.cpu.filter(|_| rt.affinity.is_ok());
+            host = format!("; {}", after.stall_brief(&before, &out.timing));
             eprintln!(
                 "{}",
                 after.jog_line(
@@ -690,7 +692,7 @@ impl<S: Site> Jog<'_, S> {
             )),
             (SafetyState::Running, _) => Ok(moved),
             (_, reason) => Err(format!(
-                "stopped ({reason:?}) after {moved}; {}",
+                "stopped ({reason:?}) after {moved}; {}{host}",
                 out.timing.timing_brief()
             )),
         }

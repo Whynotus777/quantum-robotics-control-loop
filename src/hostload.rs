@@ -97,4 +97,35 @@ impl HostLoad {
             phases.json(),
         )
     }
+
+    /// What the host did during the jog, in one line for a failure message, and whether it fits a host stall: exactly one wake of 1 ms or more, the thread runnable for under 1 ms, no steal or softirq ticks on any CPU (docs/jog-deadline-stalls.md). A failure that fits is the virtual CPU not running beneath the guest; one that does not is for the code to explain.
+    pub fn stall_brief(&self, before: &Self, timing: &StatsSummary) -> String {
+        let gained = |a: &[u64], b: &[u64]| -> u64 {
+            a.iter().zip(b).map(|(x, y)| x.saturating_sub(*y)).sum()
+        };
+        let steal = gained(&self.steal_ticks, &before.steal_ticks);
+        let softirq = gained(&self.softirq_ticks, &before.softirq_ticks);
+        let run_delay_us = self
+            .run_delay_ns
+            .zip(before.run_delay_ns)
+            .map(|(a, b)| a.saturating_sub(b) / 1000);
+        let switches = self
+            .involuntary
+            .zip(before.involuntary)
+            .map(|(a, b)| a.saturating_sub(b));
+        let late_wakes = timing.lateness.last().copied().unwrap_or(0);
+        let fits =
+            late_wakes == 1 && steal == 0 && softirq == 0 && run_delay_us.is_some_and(|d| d < 1000);
+        format!(
+            "host: steal {steal} ticks, softirq {softirq} ticks, thread run delay {} us, involuntary switches {}, {late_wakes} wake(s) of 1 ms or more (worst {:.0} us): {}",
+            run_delay_us.map_or("unknown".into(), |d| d.to_string()),
+            switches.map_or("unknown".into(), |s| s.to_string()),
+            timing.wake_max_all_us,
+            if fits {
+                "fits a host stall (docs/jog-deadline-stalls.md)"
+            } else {
+                "does NOT fit a host stall: look in the code"
+            }
+        )
+    }
 }
