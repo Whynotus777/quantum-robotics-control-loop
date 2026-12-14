@@ -62,6 +62,8 @@ pub struct Outcome {
     pub final_rad: f64,
     pub safety: SafetyState,
     pub estop_reason: Option<EstopReason>,
+    /// The loop's own timing during the move, so a stopped run says which stage was slow.
+    pub timing: crate::stats::StatsSummary,
 }
 
 /// A sensor stuck on one sample: the watchdog must call it stale.
@@ -226,5 +228,6 @@ pub fn first_motion_timed<K: Clock, S: SensorInput<1>, M: MotorOutput<1>>(
         final_rad,
         safety: report.final_safety,
         estop_reason: report.estop_reason,
+        timing: report.summary,
     })
 }

@@ -40,6 +40,10 @@ const BURST: usize = 8;
 /// How long a jog waits for the drive to reach a state in which it acts on commands (the silence stage waits 3 s for the same state).
 const READY_WITHIN_S: f64 = 3.0;
 
+/// How many times a jog stopped by the host's own missed deadlines is tried, and the pause before each retry so it does not land in the same burst of host load.
+const JOG_ATTEMPTS: u32 = 3;
+const JOG_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
 /// A jog that moves the joint less than this proved nothing (the plan asks for 0.05 rad; the real-time vcan run moves 0.017).
 const MIN_JOG_RAD: f64 = 0.01;
 
@@ -534,14 +538,20 @@ struct Jog<'a, S: Site> {
 }
 
 impl<S: Site> Visit<1> for Jog<'_, S> {
-    /// A jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run once more; the report says so.
+    /// A jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run again after a pause, up to [JOG_ATTEMPTS] times, so one burst of host load does not fail a healthy drive; the report says which attempt passed.
     fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
-        match self.attempt(codec.clone(), &pre) {
-            Err(e) if e.contains("DeadlineMisses") => self
-                .attempt(codec, &pre)
-                .map(|d| format!("{d} (second attempt: the host missed a deadline on the first)")),
-            r => r,
+        let clock = self.site.clock();
+        let mut result = self.attempt(codec.clone(), &pre);
+        for n in 2..=JOG_ATTEMPTS {
+            if !matches!(&result, Err(e) if e.contains("DeadlineMisses")) {
+                break;
+            }
+            clock.sleep_until(clock.now() + JOG_RETRY_PAUSE, Duration::ZERO);
+            result = self.attempt(codec.clone(), &pre).map(|d| {
+                format!("{d} (attempt {n} of {JOG_ATTEMPTS}: the host missed a deadline before)")
+            });
         }
+        result
     }
 }
 
@@ -627,7 +637,10 @@ impl<S: Site> Jog<'_, S> {
                 "the joint did not move ({moved}), so nothing was proven"
             )),
             (SafetyState::Running, _) => Ok(moved),
-            (_, reason) => Err(format!("stopped ({reason:?}) after {moved}")),
+            (_, reason) => Err(format!(
+                "stopped ({reason:?}) after {moved}; {}",
+                out.timing.timing_brief()
+            )),
         }
     }
 }
