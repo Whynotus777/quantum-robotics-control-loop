@@ -486,6 +486,9 @@ The split does **not** fix this: under busy loops the threaded simulated drives 
 
 **Real-time rig on a CI runner** (`.github/workflows/real-time.yml`, [run 49078597261](https://github.com/Whynotus777/quantum-robotics-control-loop/actions/runs/49078597261)). A GitHub-hosted `ubuntu-latest` VM (Ubuntu 26.04, kernel 7.0.0-1018-aws, 4 cores, Intel Xeon 6975P-C) has passwordless sudo, so the job loads `vcan`, creates `vcan0..vcan5`, runs the vcan tests and `scripts/run_vcan.sh`, raises RLIMIT_RTPRIO and RLIMIT_MEMLOCK with `prlimit`, and runs `scripts/real_time_report.sh`; the demo logged `SCHED_FIFO 80 granted; mlockall granted; pin to cpu 3 granted` with no `rt_degraded` warning. The vcan arrival-stamp test passed with `unstamped_frames() == 0`, so those arrivals carry the kernel's `SO_TIMESTAMPNS` stamp, not the read-time fallback. Healthy runs under 4 busy loops (one per core), 24 axes, 40 runs of 3 s per row:
 
+**Which CPU the loop is pinned to (CI, 20 runs each, real-time granted).** Pinning the jogs to CPU 0 passed 20/20 with a worst wake of 791 us and no jog over 1 ms, so it did not reproduce the 6 to 7 ms stalls of the earlier 17/20. The last CPU (3) passed 20/20 twice, with worst wakes of 182 and 429 us. Unpinned passed 20/20 but reached 4,378 us, with 5 jogs over 1 ms. The 17/20 is therefore read as runner noise, and the default pin stays the last CPU.
+
+
 | Setup | Healthy runs tripped |
 |---|---|
 | 500 Hz, FAST, 4 buses | 0 of 40 |

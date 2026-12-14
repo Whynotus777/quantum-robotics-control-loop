@@ -52,7 +52,16 @@ jobs:
           echo "---- every jog: steal, softirq and NET_RX gained per CPU while it ran, next to its worst wake lateness"
           cat "$RUNNER_TEMP/jog_host.txt" || true
           echo "vcan demo: $pass of $RUNS consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling; QRCL_RT_CPU='$QRCL_RT_CPU'" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$pass" -eq "$RUNS" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ]
+          # On the default pin, every jog_host line must show the loop pinned to the last CPU.
+          offpin=0
+          if [ -z "$QRCL_RT_CPU" ]; then
+            last=$(( $(nproc) - 1 ))
+            offpin=$(grep -c '"jog_host"' "$RUNNER_TEMP/jog_host.txt" || true)
+            onpin=$(grep '"jog_host"' "$RUNNER_TEMP/jog_host.txt" | grep -c "\"pinned_cpu\":$last," || true)
+            offpin=$((offpin - onpin))
+          fi
+          echo "vcan demo: $offpin jogs ran off the last CPU" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$pass" -eq "$RUNS" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ] && [ "$offpin" -eq 0 ]
 
   real-time:
     name: SCHED_FIFO, 1 kHz

@@ -106,7 +106,7 @@ pub fn thread_cpu_time() -> Duration {
     sys::thread_cpu_time()
 }
 
-/// The highest-numbered CPU this process may run on, a good default for a dedicated loop CPU.
+/// The highest-numbered CPU this process may run on, a good default for a dedicated loop CPU. On the CI runner, jogs pinned to CPU 0 (worst wake 791 us) were no worse than the stalls of 6 to 7 ms seen earlier, so the earlier 17/20 was runner noise rather than the pin; the last CPU stays the default (worst wake 182 and 429 us).
 pub fn default_cpu() -> Option<usize> {
     sys::allowed_cpus().into_iter().max()
 }
