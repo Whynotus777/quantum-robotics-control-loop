@@ -135,6 +135,8 @@ pub struct Setup {
     /// How far a hard-stop home backs off the stop (rad), and how far it may turn looking for it.
     pub home_backoff_rad: Option<f64>,
     pub home_travel_rad: Option<f64>,
+    /// How long (ms) a hard-stop approach must stay stalled at the torque cap to count the stop.
+    pub home_dwell_ms: Option<f64>,
 }
 
 impl Setup {
@@ -143,6 +145,7 @@ impl Setup {
     const HOME_TIMEOUT_S: f64 = 10.0;
     const HOME_BACKOFF_RAD: f64 = 0.05;
     const HOME_TRAVEL_RAD: f64 = 2.0;
+    const HOME_DWELL_MS: f64 = 250.0;
 
     /// How long an index search may take before it fails: 'home_timeout=' or its default.
     pub fn index_timeout(&self) -> Duration {
@@ -167,6 +170,7 @@ impl Setup {
             timeout: Duration::from_secs_f64(self.home_timeout_s.unwrap_or(Self::HOME_TIMEOUT_S)),
             backoff_rad: self.home_backoff_rad.unwrap_or(Self::HOME_BACKOFF_RAD),
             travel_rad: self.home_travel_rad.unwrap_or(Self::HOME_TRAVEL_RAD),
+            dwell: Duration::from_secs_f64(self.home_dwell_ms.unwrap_or(Self::HOME_DWELL_MS) / 1e3),
         })
     }
 
@@ -206,6 +210,7 @@ impl Setup {
                 self.home_timeout_s,
                 self.home_backoff_rad,
                 self.home_travel_rad,
+                self.home_dwell_ms,
             ];
             return match given.iter().any(Option::is_some) {
                 true => Err("home_dir=, home_speed=, home_torque= and home_timeout= need home=current or stop".into()),
@@ -232,6 +237,9 @@ impl Setup {
                 "home_torque= must be above 0 and at most the {} N m command clamp",
                 safety.max_command
             ));
+        }
+        if !(20.0..=5000.0).contains(&self.home_dwell_ms.unwrap_or(Self::HOME_DWELL_MS)) {
+            return Err("home_dwell= must be from 20 to 5000 ms".into());
         }
         if !(0.0..=1.0).contains(&self.home_backoff_rad.unwrap_or(Self::HOME_BACKOFF_RAD)) {
             return Err("home_backoff= must be from 0 to 1 rad".into());
@@ -755,6 +763,7 @@ impl Layout {
                 ("home_method", j.setup.home_method.map(f64::from)),
                 ("home_backoff", j.setup.home_backoff_rad),
                 ("home_travel", j.setup.home_travel_rad),
+                ("home_dwell", j.setup.home_dwell_ms),
             ] {
                 if let Some(v) = value {
                     let _ = write!(out, " {key}={v}");
@@ -1259,7 +1268,7 @@ fn parse_joint(
                     return Err(syntax(line, "hz must be above zero"));
                 }
             }
-            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "rated" | "pos_scale" | "vel_scale" | "guard" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout" | "home_method" | "home_backoff" | "home_travel"
+            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "rated" | "pos_scale" | "vel_scale" | "guard" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout" | "home_method" | "home_backoff" | "home_travel" | "home_dwell"
                 if version < 2 =>
             {
                 return Err(syntax(line, format!("{key}= needs layout version 2")))
@@ -1285,6 +1294,7 @@ fn parse_joint(
             "home_timeout" => joint.setup.home_timeout_s = Some(float()?),
             "home_backoff" => joint.setup.home_backoff_rad = Some(float()?),
             "home_travel" => joint.setup.home_travel_rad = Some(float()?),
+            "home_dwell" => joint.setup.home_dwell_ms = Some(float()?),
             "home_method" => {
                 let m = float()?;
                 if m.fract() != 0.0 || !(-128.0..=127.0).contains(&m) {

@@ -17,6 +17,7 @@ fn spec(method: Method, direction: f64) -> Spec {
         timeout: Duration::from_secs(5),
         backoff_rad: 0.0,
         travel_rad: f64::INFINITY,
+        dwell: Duration::from_millis(250),
     }
 }
 

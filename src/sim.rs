@@ -31,6 +31,8 @@ pub struct SimMotor<const N: usize> {
     pub jam_at: [Option<(f64, f64)>; N],
     /// A hard stop above which a joint cannot turn: it stops dead against it and can only leave backwards.
     wall: [Option<f64>; N],
+    /// From this angle on (rad) a joint has Coulomb friction of this much torque (N m): it holds still under less, and loses that much when turning.
+    friction: [Option<(f64, f64)>; N],
     jammed: [bool; N],
 }
 
@@ -53,6 +55,7 @@ impl<const N: usize> SimMotor<N> {
             stops: [(f64::NEG_INFINITY, f64::INFINITY); N],
             jam_at: [None; N],
             wall: [None; N],
+            friction: [None; N],
             jammed: [false; N],
         }
     }
@@ -88,11 +91,25 @@ impl<const N: usize> SimMotor<N> {
         let h = dt / steps as f64;
         for _ in 0..steps {
             for i in 0..N {
-                let u = if self.estopped {
+                let mut u = if self.estopped {
                     0.0
                 } else {
                     self.last_command[i]
                 };
+                if let Some((_, f)) = self.friction[i].filter(|(from, _)| self.position[i] >= *from)
+                {
+                    let net = u + self.disturbance[i];
+                    if self.velocity[i].abs() < 1e-3 && net.abs() <= f {
+                        self.velocity[i] = 0.0;
+                        continue;
+                    }
+                    let turning = if self.velocity[i].abs() < 1e-3 {
+                        net
+                    } else {
+                        self.velocity[i]
+                    };
+                    u -= f * turning.signum();
+                }
                 let a = (u + self.disturbance[i] - self.damping * self.velocity[i]) / self.inertia;
                 self.velocity[i] += a * h;
                 self.position[i] += self.velocity[i] * h;
@@ -136,6 +153,11 @@ impl<const N: usize> SimMotor<N> {
     pub fn velocity(&mut self) -> [f64; N] {
         self.integrate(self.now());
         self.velocity
+    }
+
+    /// Coulomb friction of 'nm' for joint 'joint' from 'from_rad' on.
+    pub fn set_friction(&mut self, joint: usize, from_rad: f64, nm: f64) {
+        self.friction[joint] = Some((from_rad, nm));
     }
 
     /// A hard stop at 'rad' for joint 'joint'.

@@ -71,6 +71,10 @@ pub struct SimOdriveConfig {
     pub index_at_rad: Option<f64>,
     /// A hard stop for every axis at this plant angle (rad), above which no axis can turn.
     pub hard_stop_at_rad: Option<f64>,
+    /// Coulomb friction (from this plant angle in rad, of this many N m) on every axis.
+    pub friction: Option<(f64, f64)>,
+    /// The drive's own current limit, as torque (N m): it never applies more, whatever the host commands.
+    pub current_limit_nm: Option<f64>,
     /// The drive's position and velocity loops (none: those inputs are ignored).
     pub tracking: Option<Tracking>,
     /// False: the drive never answers Get_Version (an old firmware or a fault), as the firmware gate must handle.
@@ -95,6 +99,8 @@ impl Default for SimOdriveConfig {
             index_search: None,
             index_at_rad: None,
             hard_stop_at_rad: None,
+            friction: None,
+            current_limit_nm: None,
             tracking: None,
             answers_version: true,
         }
@@ -206,6 +212,9 @@ impl SimOdrive {
     where
         B: FrameBus + Send + 'static,
     {
+        if let (Some((from, nm)), Ok(mut p)) = (cfg.friction, plant.lock()) {
+            (0..N).for_each(|i| p.set_friction(i, from, nm));
+        }
         if let (Some(wall), Ok(mut p)) = (cfg.hard_stop_at_rad, plant.lock()) {
             (0..N).for_each(|i| p.set_wall(i, wall));
         }
@@ -485,6 +494,10 @@ impl Axis {
 /// The flat-endpoint ids of 'enable_watchdog' and 'watchdog_timeout' on the simulated drive. SIM ONLY: invented for the simulation, they are not any real ODrive build's ids.
 pub const SIM_WATCHDOG_ENDPOINTS: (u16, u16) = (60001, 60002);
 
+/// The flat-endpoint id the simulated drive treats as 'iq_msg_rate_ms' when a test sets it in the config, and its torque per amp (N m/A). SIM ONLY.
+pub const SIM_IQ_ENDPOINT: u16 = 60003;
+pub const SIM_NM_PER_AMP: f64 = 0.1;
+
 /// The 'flat_endpoints.json' of the simulated drive, in the format ODrive publishes for each build (its default version, the two watchdog parameters). SIM ONLY: the ids are [SIM_WATCHDOG_ENDPOINTS]; a real drive needs the file of its own build.
 pub fn sim_flat_endpoints_json() -> String {
     let (enable, timeout) = SIM_WATCHDOG_ENDPOINTS;
@@ -517,6 +530,8 @@ struct Node<B, const N: usize> {
     dogs: [Dog; N],
     /// When each axis entered its index search.
     searching_since: [Option<Instant>; N],
+    /// The Get_Iq stream, once the host has set its rate.
+    iq: Option<Tick>,
     buses: Vec<B>,
     bus_of: [u8; N],
     axes: [Axis; N],
@@ -542,6 +557,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             axes: nodes.map(Axis::new),
             dogs: [Dog::default(); N],
             searching_since: [None; N],
+            iq: None,
             motor: SharedMotor(plant.clone()),
             sensor: SimSensor::new(plant),
             rng: cfg.seed | 1,
@@ -586,6 +602,16 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
             if now >= heartbeats.at {
                 self.emit_heartbeats();
                 heartbeats.advance(self.cfg.delay(&mut self.rng));
+            }
+            let iq_due = self.iq.as_mut().is_some_and(|t| {
+                let due = now >= t.at;
+                if due {
+                    t.advance(Duration::ZERO);
+                }
+                due
+            });
+            if iq_due {
+                self.emit_iq();
             }
         }
     }
@@ -685,7 +711,7 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
     }
 
     fn drive(&mut self) {
-        let torques = std::array::from_fn(|i| self.axes[i].torque_nm);
+        let torques = std::array::from_fn(|i| self.applied_nm(i));
         let _ = self.motor.write(&torques);
     }
 
@@ -713,6 +739,12 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 dog.enabled = value != 0;
             } else if endpoint == timeout {
                 dog.timeout = Duration::from_secs_f64(f64::from(f32::from_bits(value)));
+            }
+        }
+        if let (HostMsg::WriteParam { endpoint, value }, Some(iq)) = (msg, self.cfg.iq_endpoint) {
+            if endpoint == iq {
+                self.iq = (value > 0)
+                    .then(|| Tick::new(Duration::from_millis(u64::from(value)), Instant::now()));
             }
         }
         if matches!(
@@ -766,6 +798,20 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 self.shared.estimates.fetch_add(1, Relaxed);
                 self.shared.reported[0].fetch_or(1 << i, Relaxed);
             }
+        }
+    }
+
+    /// The torque an axis really applies: what it was told, within the drive's own current limit.
+    fn applied_nm(&self, i: usize) -> f64 {
+        let nm = self.axes[i].torque_nm;
+        self.cfg.current_limit_nm.map_or(nm, |l| nm.clamp(-l, l))
+    }
+
+    fn emit_iq(&mut self) {
+        for i in 0..N {
+            let amps = (self.applied_nm(i) / SIM_NM_PER_AMP) as f32;
+            let frame = super::odrive::encode_iq(self.axes[i].node, amps, amps);
+            let _ = self.buses[usize::from(self.bus_of[i])].send(&frame);
         }
     }
 

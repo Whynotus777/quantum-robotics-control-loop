@@ -39,7 +39,7 @@ fn home(method: i32, setup: impl FnOnce(&SimCia402<1>)) -> Result<Vec<home_stage
         "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=1 mode=position rated=5 bus=0 hz=500 home_method={method} home_timeout=2\n"
     ))
     .expect("layout");
-    let result = home_stage::run(&ifname(), &layout);
+    let result = home_stage::run(&ifname(), &layout, None);
     alive.store(false, Ordering::SeqCst);
     drive.join().unwrap();
     result

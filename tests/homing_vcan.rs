@@ -58,6 +58,7 @@ fn run(method: Method, stop: Option<f64>) -> (Homed, f64) {
         timeout: Duration::from_secs(5),
         backoff_rad: 0.0,
         travel_rad: f64::INFINITY,
+        dwell: Duration::from_millis(250),
     };
     let result = home(
         &SystemClock::default(),

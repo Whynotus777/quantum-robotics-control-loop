@@ -14,6 +14,14 @@ use crate::clock::SystemClock;
 use crate::homing::Method;
 use crate::traits::SensorInput;
 
+/// How a drive's measured current reaches the host: the flat-endpoint id of its 'iq_msg_rate_ms' (from the firmware's endpoint file), the stream period and the torque per amp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Iq {
+    pub endpoint: u16,
+    pub rate_ms: u32,
+    pub nm_per_amp: f64,
+}
+
 /// One joint's homing result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Homed {
@@ -36,7 +44,7 @@ impl Homed {
 }
 
 /// Homes the layout's joints one after another over 'iface'; Err names the first joint that did not home.
-pub fn run(iface: &str, layout: &Layout) -> Result<Vec<Homed>, String> {
+pub fn run(iface: &str, layout: &Layout, iq: Option<Iq>) -> Result<Vec<Homed>, String> {
     layout
         .joints
         .iter()
@@ -44,7 +52,7 @@ pub fn run(iface: &str, layout: &Layout) -> Result<Vec<Homed>, String> {
         .map(|(i, j)| {
             let t = Instant::now();
             let (method, before, after) =
-                home_one(iface, j).map_err(|e| format!("joint {i} did not home: {e}"))?;
+                home_one(iface, j, iq).map_err(|e| format!("joint {i} did not home: {e}"))?;
             Ok(Homed {
                 joint: i,
                 method,
@@ -57,7 +65,7 @@ pub fn run(iface: &str, layout: &Layout) -> Result<Vec<Homed>, String> {
 }
 
 /// The method used, and the joint's reading before and after.
-fn home_one(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
+fn home_one(iface: &str, j: &Joint, iq: Option<Iq>) -> Result<(String, f64, f64), String> {
     let any = [RxFilter { id: 0, mask: 0 }];
     match (j.vendor, j.setup.home, j.setup.home_method) {
         (Vendor::Odrive, Some(Method::Index), _) => {
@@ -93,7 +101,7 @@ fn home_one(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
             let p = position(iface, ODrive::<1>::new([j.id]).map_err(str::to_string)?)?;
             Ok(("odrive current position".into(), p, p))
         }
-        (Vendor::Odrive, Some(Method::HardStop), _) => hard_stop(iface, j),
+        (Vendor::Odrive, Some(Method::HardStop), _) => hard_stop(iface, j, iq),
         _ => Err(
             "no homing configured (home=index for an ODrive, home_method= for a CiA 402 drive)"
                 .into(),
@@ -102,13 +110,18 @@ fn home_one(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
 }
 
 /// Presses an armed ODrive slowly against its stop at the layout's torque cap and speed cap, backs off the configured distance and takes that as home. The axis is idled afterwards, and on any failure.
-fn hard_stop(iface: &str, j: &Joint) -> Result<(String, f64, f64), String> {
-    let codec = ODrive::<1>::new([j.id]).map_err(str::to_string)?;
+fn hard_stop(iface: &str, j: &Joint, iq: Option<Iq>) -> Result<(String, f64, f64), String> {
+    let plain = ODrive::<1>::new([j.id]).map_err(str::to_string)?;
+    let codec = match iq {
+        Some(i) => ODrive::<1>::with_torque_constants([j.id], [i.nm_per_amp])
+            .map_err(str::to_string)?
+            .with_iq_stream(i.endpoint, i.rate_ms),
+        None => plain,
+    };
     let spec = j.setup.homing().ok_or("no homing configured")?;
     let mut setup =
         SocketBus::open(iface, &[RxFilter { id: 0, mask: 0 }]).map_err(|e| e.to_string())?;
-    let frames =
-        std::iter::once(codec.clear_errors(0)).chain(codec.arm_frames(0, ControlMode::Torque));
+    let frames = std::iter::once(codec.clear_errors(0)).chain(codec.arm(0, ControlMode::Torque));
     for f in frames {
         setup.send(&f).map_err(|e| e.kind.to_string())?;
     }

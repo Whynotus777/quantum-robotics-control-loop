@@ -3,7 +3,9 @@
 
 use quantum_control_core::can::home_stage;
 use quantum_control_core::can::layout::Layout;
-use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
+use quantum_control_core::can::sim_odrive::{
+    SimOdrive, SimOdriveConfig, SIM_IQ_ENDPOINT, SIM_NM_PER_AMP,
+};
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::sim::shared_plant;
 
@@ -23,6 +25,7 @@ fn home(stop: Option<f64>) -> Result<Vec<home_stage::Homed>, String> {
         shared_plant::<1>(0.02, 0.05),
         SimOdriveConfig {
             hard_stop_at_rad: stop,
+            iq_endpoint: Some(SIM_IQ_ENDPOINT),
             ..SimOdriveConfig::default()
         },
     );
@@ -30,7 +33,15 @@ fn home(stop: Option<f64>) -> Result<Vec<home_stage::Homed>, String> {
         "layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 home=stop home_dir=1 home_speed=0.3 home_torque=0.3 home_timeout=15 home_travel=1.2 home_backoff={BACKOFF_RAD}\n"
     ))
     .expect("layout");
-    home_stage::run(&ifname(), &layout)
+    home_stage::run(
+        &ifname(),
+        &layout,
+        Some(home_stage::Iq {
+            endpoint: SIM_IQ_ENDPOINT,
+            rate_ms: 5,
+            nm_per_amp: SIM_NM_PER_AMP,
+        }),
+    )
 }
 
 #[test]

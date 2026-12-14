@@ -49,6 +49,7 @@ fn config(feedback: Vec<u32>) -> Config {
             endpoints: Some(sim_flat_endpoints_json()),
             ..Options::default()
         },
+        iq: None,
         target_rad: [0.8, -0.4, 0.5],
         limits: [LIMIT; 3],
     }

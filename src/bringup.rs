@@ -37,6 +37,8 @@ pub struct Config {
     /// Whether the bench check's timing findings fail the run.
     pub enforce_timing: bool,
     pub commission: Options,
+    /// How the drives' measured current reaches the host, where a stage needs it (hard-stop homing); none: judged on speed alone.
+    pub iq: Option<home_stage::Iq>,
     pub target_rad: [f64; AXES],
     pub limits: [JointLimits; AXES],
 }
@@ -104,7 +106,7 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
     });
     let mut homed = [None; AXES];
     seq.stage("home", || {
-        let found = home_stage::run(&cfg.iface, &cfg.layout)?;
+        let found = home_stage::run(&cfg.iface, &cfg.layout, cfg.iq)?;
         for h in found.iter().filter(|h| h.joint < AXES) {
             homed[h.joint] = Some(h.position_rad);
         }

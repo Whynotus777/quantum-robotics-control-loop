@@ -6,8 +6,6 @@ use crate::can::{ControlMode, JointCommand};
 
 /// A joint turning slower than this is stalled (rad/s).
 const STALL_SPEED: f64 = 0.02;
-/// How long a joint must stay stalled against a hard stop before its position counts as the stop.
-const STALL_DWELL: Duration = Duration::from_millis(250);
 /// A joint stalled against a stop must show at least this share of the torque cap.
 const STALL_TORQUE_SHARE: f64 = 0.8;
 /// A measured torque above this multiple of the torque cap aborts the homing.
@@ -37,6 +35,8 @@ pub struct Spec {
     pub backoff_rad: f64,
     /// A hard-stop approach that has turned this far (rad) without finding a stop aborts.
     pub travel_rad: f64,
+    /// How long a joint must stay stalled (and at the torque cap, where the drive reports it) before the stop counts.
+    pub dwell: Duration,
 }
 
 /// What the drive reports each cycle of a homing.
@@ -124,7 +124,7 @@ impl Homer {
                     self.stalled_since = None;
                 } else if self.moved && speed < STALL_SPEED && at_limit {
                     let since = *self.stalled_since.get_or_insert(elapsed);
-                    if elapsed - since >= STALL_DWELL {
+                    if elapsed - since >= s.dwell {
                         if s.backoff_rad <= 0.0 {
                             return Step::Done {
                                 zero_rad: r.position_rad,
@@ -236,6 +236,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             backoff_rad: 0.0,
             travel_rad: f64::INFINITY,
+            dwell: Duration::from_millis(250),
         }
     }
 
