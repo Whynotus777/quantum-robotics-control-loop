@@ -12,7 +12,7 @@ use crate::can::cia402::{
 };
 use crate::can::layout::{Joint, Layout, Vendor};
 use crate::can::myactuator::RMD_X8_NM_PER_A;
-use crate::can::odrive_endpoints::{lookup, watchdog_from_flat};
+use crate::can::odrive_endpoints::{lookup, resolve_flat, watchdog_from_flat};
 use crate::can::odrive_index::home_by_index;
 use crate::can::scan::{scan, Finding, Report as Scan};
 use crate::can::{
@@ -1027,7 +1027,7 @@ fn configure_odrive<S: Site>(
             .find(|n| n.id == j.id)
             .and_then(|n| n.version)
             .ok_or_else(|| "no Get_Version reply".to_string())
-            .and_then(|v| watchdog_from_flat(json, v))
+            .and_then(|v| watchdog_from_flat(resolve_flat(json, v)?, v))
             .and_then(|w| {
                 let codec = ODrive::<1>::new([j.id])?;
                 let timeout = (f64::from(PROTECT_MS) / 1e3) as f32;
@@ -1042,6 +1042,28 @@ fn configure_odrive<S: Site>(
         results.push(result(i, j, outcome));
     }
     Ok(per_joint("configure", results))
+}
+
+/// Whether the endpoints file (or '--endpoints bundled') fits the firmware and hardware every ODrive reports and has the watchdog parameters this crate writes.
+fn endpoints_lint(joints: &[&Joint], scanned: &Scan, json: &str) -> Stage {
+    let results = joints
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            let outcome = scanned
+                .nodes
+                .iter()
+                .find(|n| n.id == j.id)
+                .and_then(|n| n.version)
+                .ok_or_else(|| "no Get_Version reply".to_string())
+                .and_then(|v| watchdog_from_flat(resolve_flat(json, v)?, v))
+                .map(|_| {
+                    "the endpoints file matches the drive's firmware and hardware".to_string()
+                });
+            result(i, j, outcome)
+        })
+        .collect();
+    per_joint("endpoints", results)
 }
 
 /// Reads in a row that find nothing new before an ODrive's 'latest' decides the backlog is empty: a read that stops at a fault report or a frame without a measurement (a heartbeat) leaves the sequence unchanged without the backlog being drained. Each empty read costs a bus timeout, which the other callers' virtual time cannot spare, so they use 1.
@@ -1228,6 +1250,10 @@ pub fn run<S: Site>(
     let fw_ok = fw.status == Status::Pass;
     report.stages.push(fw);
     let skip = |name, why: &str| stage(name, Status::Skipped, why);
+    // A dry run also lints the endpoints file against the firmware and hardware each drive reports, so a wrong file is found before anything is written.
+    if let (true, Some(json), Vendor::Odrive) = (opts.dry_run, &opts.endpoints, joints[0].vendor) {
+        report.stages.push(endpoints_lint(&joints, &scanned, json));
+    }
     if !fw_ok || opts.dry_run {
         let why = if opts.dry_run {
             "dry run"

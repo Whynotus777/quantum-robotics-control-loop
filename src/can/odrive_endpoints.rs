@@ -69,6 +69,54 @@ pub const TABLE: &[Endpoints] = &[
     row(HW70, [0, 6, 12], 284),
 ];
 
+/// The unmodified 'flat_endpoints.json' files ODrive published for firmware 0.6.12-1 (see vendor/odrive/README.md), by hardware version.
+const BUNDLED: [([u8; 3], &str); 5] = [
+    (
+        [4, 4, 58],
+        include_str!("../../vendor/odrive/flat_endpoints_0.6.12-1_hw4.4.58.json"),
+    ),
+    (
+        [5, 2, 0],
+        include_str!("../../vendor/odrive/flat_endpoints_0.6.12-1_hw5.2.0.json"),
+    ),
+    (
+        [6, 1, 0],
+        include_str!("../../vendor/odrive/flat_endpoints_0.6.12-1_hw6.1.0.json"),
+    ),
+    (
+        [6, 2, 0],
+        include_str!("../../vendor/odrive/flat_endpoints_0.6.12-1_hw6.2.0.json"),
+    ),
+    (
+        [7, 0, 0],
+        include_str!("../../vendor/odrive/flat_endpoints_0.6.12-1_hw7.0.0.json"),
+    ),
+];
+
+/// The value of '--endpoints' that selects the vendored file of the drive's own firmware and hardware.
+pub const BUNDLED_SPEC: &str = "bundled";
+
+/// The vendored file for a drive that reports firmware 0.6.12 on one of the bundled hardware versions.
+pub fn bundled_flat(version: Version) -> Option<&'static str> {
+    BUNDLED
+        .iter()
+        .find(|(hw, _)| *hw == version.hw && version.fw == [0, 6, 12])
+        .map(|(_, json)| *json)
+}
+
+/// 'spec' is either the text of a flat_endpoints.json or [BUNDLED_SPEC]; the latter resolves to the vendored file of 'version'.
+pub fn resolve_flat(spec: &str, version: Version) -> Result<&str, String> {
+    if spec != BUNDLED_SPEC {
+        return Ok(spec);
+    }
+    bundled_flat(version).ok_or_else(|| {
+        format!(
+            "no vendored endpoints file for firmware {}.{}.{} on hardware {}.{}.{} (bundled: 0.6.12-1); give this build's flat_endpoints.json",
+            version.fw[0], version.fw[1], version.fw[2], version.hw[0], version.hw[1], version.hw[2]
+        )
+    })
+}
+
 /// Why a drive's endpoints are unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unknown {

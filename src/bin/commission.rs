@@ -1,7 +1,7 @@
 //! One-command bring-up of a new CAN bus: scans, checks firmware, configures, asks the operator to confirm, jogs each joint, proves the drive quick-stops on host silence and drills the coordinated safe stop, then writes a schema-versioned JSON report.
 //!
 //! ```text
-//! commission --can can0 --layout robot.layout [--json report.json] [--dry-run] [--yes] [--seconds 1] [--hz 1000] [--endpoints flat_endpoints.json] [--max-torque NM] [--bringup-allow-limits]
+//! commission --can can0 --layout robot.layout [--json report.json] [--dry-run] [--yes] [--seconds 1] [--hz 1000] [--endpoints flat_endpoints.json|bundled] [--max-torque NM] [--bringup-allow-limits]
 //! ```
 //!
 //! Exit status: 0 when every stage passes, 1 when one fails, 2 when commissioning was refused (unknown node, id collision, declined confirmation, bad layout or arguments, or a torque cap above the bring-up cap of 5 N m or not positive and finite; `--bringup-allow-limits` lifts the cap only). `--dry-run` scans and checks firmware and moves nothing; `--yes` skips the typed confirmation and is for CI only (the report records it).
@@ -38,7 +38,10 @@ fn main() -> ExitCode {
             torque_cap_nm: number(&args, "--max-torque", defaults.torque_cap_nm)?,
             allow_limits: args.iter().any(|a| a == "--bringup-allow-limits"),
             endpoints: arg(&args, "--endpoints")
-                .map(|p| std::fs::read_to_string(&p).map_err(|e| format!("--endpoints {p}: {e}")))
+                .map(|p| match p.as_str() {
+                    quantum_control_core::can::odrive_endpoints::BUNDLED_SPEC => Ok(p),
+                    _ => std::fs::read_to_string(&p).map_err(|e| format!("--endpoints {p}: {e}")),
+                })
                 .transpose()?,
             ..defaults
         };
