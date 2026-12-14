@@ -76,6 +76,8 @@ struct Moved {
     final_rad: [f64; AXES],
     final_speed_rad_s: [f64; AXES],
     stop: String,
+    /// The first records that explain a stop: emergencies, state changes, quick stops and the safe stop's trigger.
+    events: String,
 }
 
 /// The layout as commissioning sees one bus: its joints alone, on bus 0.
@@ -227,7 +229,10 @@ fn motion(cfg: &Config, homed: &[Option<f64>; AXES]) -> (Result<String, String>,
                 m.final_speed_rad_s.map(|e| (e * 1e4).round() / 1e4)
             );
             let result = if m.stop != "completed" {
-                Err(format!("stopped early ({}); {report}", m.stop))
+                Err(format!(
+                    "stopped early ({}); {report}; events: {}",
+                    m.stop, m.events
+                ))
             } else if off > ARRIVED_RAD {
                 Err(format!("missed the target by {off:.4} rad; {report}"))
             } else {
@@ -454,11 +459,30 @@ fn follow<C: JointCodec + Clone>(
     if let Some(e) = engaged {
         stop = e["trigger"].as_str().unwrap_or("supervisor").to_string();
     }
+    let events = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|l| !matches!(l["event"].as_str(), Some("telemetry" | "tracking") | None))
+        .take(6)
+        .map(|l| {
+            format!(
+                "{} joint {} state {}{}",
+                l["event"].as_str().unwrap_or("?"),
+                l["joint"],
+                l["state"],
+                l["trigger"]
+                    .as_str()
+                    .map_or(String::new(), |t| format!(" ({t})"))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     Ok(Moved {
         max_error_rad: max_error,
         rms_error_rad: sum_sq.map(|q| (q / f64::from(n.max(1))).sqrt()),
         final_rad: last.values,
         final_speed_rad_s: last.velocities,
         stop,
+        events,
     })
 }
