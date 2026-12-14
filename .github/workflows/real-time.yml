@@ -98,6 +98,39 @@ jobs:
           echo "vcan demo: $offpin jogs ran off the last CPU" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$pass" -eq "$RUNS" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ] && [ "$offpin" -eq 0 ]
 
+  bring-up-loop:
+    # The clean bench bring-up (bench check, commissioning, the S-curve move, safe stop) run 20 times in a row over vcan, so a rare failure such as a plan refused for its start position is caught with the measured value the error carries.
+    name: bench bring-up 20x, SocketCAN
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Load vcan and create vcan0
+        run: |
+          sudo modprobe vcan || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vcan; }
+          sudo ip link add dev vcan0 type vcan
+          sudo ip link set up vcan0
+
+      - name: The clean bring-up twenty times in a row
+        env: { RUNS: 20 }
+        run: |
+          cargo test -q --release --features socketcan --test bench_bringup_vcan --no-run
+          pass=0
+          for i in $(seq "$RUNS"); do
+            log="$RUNNER_TEMP/bringup-$i.log"
+            code=0
+            timeout --kill-after=10s 5m cargo test -q --release --features socketcan --test bench_bringup_vcan -- --ignored --exact a_clean_bring_up_passes_every_stage_and_reports_the_tracking_error --nocapture > "$log" 2>&1 || code=$?
+            if [ "$code" -eq 0 ]; then pass=$((pass + 1)); else echo "---- run $i failed (exit $code); the report and the panic:"; grep -E 'control.bench_bringup|panicked' "$log" | cut -c1-1500; fi
+          done
+          echo "bring-up: $pass of $RUNS consecutive runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "---- every move's tracking error"
+          grep -h -o '"stage":"move"[^}]*}' "$RUNNER_TEMP"/bringup-*.log || true
+          if grep -h 'Start {' "$RUNNER_TEMP"/bringup-*.log; then echo "::error::a plan was refused for its start position (see the measured value above)"; fi
+          [ "$pass" -eq "$RUNS" ]
+
   real-time:
     name: SCHED_FIFO, 1 kHz
     runs-on: ubuntu-latest

@@ -125,6 +125,10 @@ impl<const N: usize> SimMotor<N> {
         self.damping
     }
 
+    pub fn velocity(&self) -> [f64; N] {
+        self.velocity
+    }
+
     pub fn position(&self) -> [f64; N] {
         self.position
     }

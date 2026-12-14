@@ -2,7 +2,7 @@
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quantum_control_core::bringup::{run, Config};
@@ -12,7 +12,7 @@ use quantum_control_core::can::sim_odrive::{
 };
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::commission::Options;
-use quantum_control_core::sim::shared_plant;
+use quantum_control_core::sim::{shared_plant, SimMotor};
 use quantum_control_core::trajectory::JointLimits;
 
 fn ifname() -> String {
@@ -58,12 +58,31 @@ fn config(feedback: Vec<u32>) -> Config {
     }
 }
 
+/// The axes' own state after the host's e-stop, read from the plant (not from the muted CAN feedback): the largest speed when the e-stop frame arrived, and how long until every axis was at rest.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    speed_at_estop_rad_s: f64,
+    time_to_rest: Duration,
+}
+
+/// Speed under which an axis counts as at rest (the supervisor's own threshold).
+const REST_RAD_S: f64 = 0.05;
+
 /// Runs the sequence against fresh drives; 'silent_after_inputs': once the drives have taken up that many position inputs (the move is under way: the host streams one to three a millisecond) they stop reporting.
 fn bring_up(
     firmware: [u8; 3],
     feedback: Vec<u32>,
     silent_after_inputs: Option<u64>,
 ) -> serde_json::Value {
+    bring_up_with_rest(firmware, feedback, silent_after_inputs).0
+}
+
+/// As 'bring_up', and when the drives are silenced also how the axes came to rest after the e-stop, from the plant.
+fn bring_up_with_rest(
+    firmware: [u8; 3],
+    feedback: Vec<u32>,
+    silent_after_inputs: Option<u64>,
+) -> (serde_json::Value, Option<Rest>) {
     let plant = shared_plant::<3>(0.02, 0.05);
     let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
     let sim = Arc::new(SimOdrive::spawn(
@@ -86,26 +105,51 @@ fn bring_up(
     ));
     let done = Arc::new(AtomicBool::new(false));
     let injector = silent_after_inputs.map(|inputs| {
-        let (sim, done) = (sim.clone(), done.clone());
+        let (sim, done, plant) = (sim.clone(), done.clone(), plant.clone());
         std::thread::spawn(move || {
             let end = Instant::now() + Duration::from_secs(60);
             while !done.load(Ordering::SeqCst) && Instant::now() < end {
                 if sim.targets_followed() >= inputs {
                     (0..3).for_each(|i| sim.mute_estimates(i, true));
-                    return;
+                    return Some(rest_after_estop(&sim, &plant));
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
+            None
         })
     });
     let seq = run(&config(feedback), &mut |_| true);
     done.store(true, Ordering::SeqCst);
-    if let Some(t) = injector {
-        t.join().unwrap();
-    }
+    let rest = injector.and_then(|t| t.join().unwrap());
     let json = seq.to_json();
     eprintln!("{json}");
-    serde_json::from_str(&json).unwrap()
+    (serde_json::from_str(&json).unwrap(), rest)
+}
+
+/// Waits for the host's e-stop to reach the drives, then follows the plant's speeds until every axis is at rest (or 5 s pass).
+fn rest_after_estop(sim: &SimOdrive, plant: &Arc<Mutex<SimMotor<3>>>) -> Rest {
+    let speeds = || plant.lock().map_or([f64::NAN; 3], |p| p.velocity());
+    let give_up = Instant::now() + Duration::from_secs(5);
+    let at = loop {
+        if let Some(at) = sim.estop_received_at() {
+            break at;
+        }
+        if Instant::now() > give_up {
+            return Rest {
+                speed_at_estop_rad_s: f64::NAN,
+                time_to_rest: Duration::MAX,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let speed_at_estop_rad_s = speeds().iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+    while speeds().iter().any(|v| v.abs() >= REST_RAD_S) && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Rest {
+        speed_at_estop_rad_s,
+        time_to_rest: Instant::now().saturating_duration_since(at),
+    }
 }
 
 fn statuses(v: &serde_json::Value) -> Vec<String> {
@@ -167,7 +211,19 @@ fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
-    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(600));
+    let (v, rest) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), Some(600));
     assert_eq!(statuses(&v), ["pass", "pass", "fail", "skipped"], "{v}");
-    assert_ne!(v["stop_reason"], "completed", "{v}");
+    assert_eq!(v["stop_reason"], "comm_loss", "{v}");
+    let rest = rest.expect("the injector ran");
+    eprintln!("ground truth after the e-stop: {rest:?}");
+    // The e-stop disarms the drive, so the axes coast down on the plant's damping: speed falls with time constant J/b (0.02 / 0.05 = 0.4 s). The budget is that coast, with 30 % and 100 ms on top.
+    let coast_s = 0.4 * (rest.speed_at_estop_rad_s.max(2.0 * REST_RAD_S) / REST_RAD_S).ln();
+    assert!(
+        rest.time_to_rest.as_secs_f64() <= coast_s * 1.3 + 0.1,
+        "{rest:?}, coast budget {coast_s:.2} s"
+    );
+    assert!(
+        rest.speed_at_estop_rad_s > 0.3,
+        "the axes were moving when the e-stop arrived: {rest:?}"
+    );
 }
