@@ -204,6 +204,13 @@ impl<R> SocketBus<R> {
         self.recovery.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Applies one line the operator typed: only "reset" acts on the bus, as operator_reset does; any other line is ignored and returns None.
+    pub fn operator_line(&self, line: &str) -> Option<bool> {
+        (line.trim() == "reset")
+            .then(|| self.operator_reset())
+            .flatten()
+    }
+
     /// What the operator's typed "reset" does to the bus: None if no bus-off is outstanding, otherwise whether the re-enable was granted (only after the controller's restart). Nothing but the operator calls this.
     pub fn operator_reset(&self) -> Option<bool> {
         (self.bus_recovery() != BUS_OK).then(|| self.reenable_after_bus_off())
@@ -539,5 +546,25 @@ mod operator_tests {
         assert_eq!(sensor.operator_reset(), Some(true));
         assert_eq!(sensor.bus_recovery(), BUS_OK);
         assert_eq!(sensor.operator_reset(), None);
+    }
+}
+
+#[cfg(test)]
+mod operator_line_tests {
+    use super::*;
+
+    /// Only the typed line "reset" reaches the bus: other lines leave a restarted bus latched, and "reset" re-enables it once.
+    #[test]
+    fn only_the_typed_reset_line_re_enables_the_bus() {
+        let (mut sensor, peer) = SocketBus::pair().unwrap();
+        tests::send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_BUSOFF);
+        assert!(sensor.recv(Duration::from_millis(50)).is_err());
+        tests::send_raw(&peer, libc::CAN_ERR_FLAG | libc::CAN_ERR_RESTARTED);
+        assert_eq!(sensor.recv(Duration::from_millis(50)).unwrap(), None);
+        assert_eq!(sensor.operator_line("status"), None);
+        assert_eq!(sensor.operator_line(""), None);
+        assert_eq!(sensor.bus_recovery(), BUS_RESTARTED);
+        assert_eq!(sensor.operator_line("  reset "), Some(true));
+        assert_eq!(sensor.bus_recovery(), BUS_OK);
     }
 }

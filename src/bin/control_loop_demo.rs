@@ -226,6 +226,11 @@ fn run_cia402(
 static EVENT_LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static SAFE_STOP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 static EVENT_HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+/// The event-log state the operator's typed reset talks to, set once the event log or safe stop is running.
+#[cfg(feature = "socketcan")]
+static OPERATOR_SHARED: std::sync::OnceLock<
+    std::sync::Arc<quantum_control_core::events_tap::Shared<JOINTS>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(feature = "socketcan")]
 fn event_log_path() -> Option<String> {
@@ -315,6 +320,23 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     if let Ok(s) = sensor.read() {
         watchdog.seed(controller.start(&s));
     }
+    // On every CAN run, typing "reset" asks for the operator reset (when the event log or safe stop is on, the motor grants it only when every joint is healthy and reporting). The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if line.trim() == "reset" {
+                if let Some(shared) = OPERATOR_SHARED.get() {
+                    shared.request_reset();
+                }
+            }
+            match operator_bus.as_ref().and_then(|bus| bus.operator_line(&line)) {
+                Some(true) => eprintln!("bus re-enable after bus-off: granted"),
+                Some(false) => eprintln!(
+                    "bus re-enable after bus-off: refused: the controller has not reported its restart"
+                ),
+                None => {}
+            }
+        }
+    });
     if event_log.is_some() || safe_stop.is_some() {
         use quantum_control_core::can::Observation;
         use quantum_control_core::events::spawn_logger;
@@ -340,22 +362,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 ..Watch::default()
             },
         );
-        // Typing "reset" asks for the operator reset; the motor grants it only when every joint is healthy and reporting. The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
-        let operator_shared = shared.clone();
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lines().map_while(Result::ok) {
-                if line.trim() == "reset" {
-                    operator_shared.request_reset();
-                    match operator_bus.as_ref().and_then(|bus| bus.operator_reset()) {
-                        Some(true) => eprintln!("bus re-enable after bus-off: granted"),
-                        Some(false) => eprintln!(
-                            "bus re-enable after bus-off: refused: the controller has not reported its restart"
-                        ),
-                        None => {}
-                    }
-                }
-            }
-        });
+        let _ = OPERATOR_SHARED.set(shared.clone());
         let within = cfg.period() * Watch::default().stale_cycles;
         let mut sensor = ObservedSensor::new(
             sensor.observe(),
