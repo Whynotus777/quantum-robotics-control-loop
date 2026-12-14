@@ -201,6 +201,15 @@ impl Report {
         }
     }
 
+    /// The one closing line of a commissioning run: the verdict and the exit status the shell sees, in the same shape the layout check prints.
+    pub fn status_line(&self) -> String {
+        format!(
+            "status            : {} (exit {})",
+            self.verdict().name(),
+            self.exit_code()
+        )
+    }
+
     pub fn exit_code(&self) -> u8 {
         match self.verdict() {
             Verdict::Pass => 0,

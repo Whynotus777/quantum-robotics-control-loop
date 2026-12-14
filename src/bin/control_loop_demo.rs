@@ -71,12 +71,14 @@ fn check_layout(name_or_path: &str, print_v2: bool) {
     match layout.and_then(|l| l.validate().map(|plan| (l, plan))) {
         Ok((layout, plan)) => {
             print!("layout {name_or_path}: ok\n{plan}");
+            println!("status            : ok (exit 0)");
             if print_v2 {
                 print!("\n{}", layout.to_text());
             }
         }
         Err(e) => {
             eprintln!("layout {name_or_path}: refused: {e}");
+            eprintln!("status            : refused (exit 2)");
             std::process::exit(2);
         }
     }

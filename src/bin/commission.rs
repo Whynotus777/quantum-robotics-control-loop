@@ -67,6 +67,7 @@ fn main() -> ExitCode {
     for s in &report.stages {
         println!("{:13} {:11} {}", s.name, s.status.name(), s.detail);
     }
+    println!("{}", report.status_line());
     let json = report.to_json();
     if let Some(path) = arg(&args, "--json") {
         if let Err(e) = std::fs::write(&path, &json) {
