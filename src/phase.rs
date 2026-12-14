@@ -1,4 +1,4 @@
-//! Where a control cycle's time goes (CAN send syscall, receive syscall, wait for a frame, everything else), kept in fixed thread-local counters so timing a cycle allocates nothing, with a max and a small histogram per phase and the full split of the slowest cycle, for naming the phase that stalls a missed deadline.
+//! Where a control cycle's time goes (CAN send syscall, receive syscall, wait for a frame, everything else), kept in fixed thread-local counters so timing a cycle allocates nothing, with a max and a small histogram per phase the share of cycles over 70%, 90% and 100% of the period, and the full split of the slowest cycle, for naming the phase that stalls a missed deadline.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -31,11 +31,13 @@ pub struct Summary {
     phases: [Spread; 4],
     /// The slowest cycle: its total and the four phases' share of it (ns).
     worst: [u64; 5],
+    /// Cycles that took more than 70%, 90% and 100% of the period, and all cycles.
+    util: [u64; 4],
 }
 
 thread_local! {
     static CYCLE: [Cell<u64>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
-    static RUN: RefCell<Summary> = const { RefCell::new(Summary { phases: [Spread { max_ns: 0, hist: [0; 4] }; 4], worst: [0; 5] }) };
+    static RUN: RefCell<Summary> = const { RefCell::new(Summary { phases: [Spread { max_ns: 0, hist: [0; 4] }; 4], worst: [0; 5], util: [0; 4] }) };
 }
 
 /// Runs 'f' and charges its duration to 'phase' for the current cycle.
@@ -52,8 +54,8 @@ pub fn start_cycle() {
     CYCLE.with(|c| c.iter().for_each(|p| p.set(0)));
 }
 
-/// Closes a cycle that took 'exec' in all: the time not spent in a timed phase is its compute.
-pub fn end_cycle(exec: Duration) {
+/// Closes a cycle that took 'exec' of a 'period': the time not spent in a timed phase is its compute.
+pub fn end_cycle(exec: Duration, period: Duration) {
     let exec = exec.as_nanos() as u64;
     let timed: [u64; 3] = CYCLE.with(|c| std::array::from_fn(|i| c[i].get()));
     let compute = exec.saturating_sub(timed.iter().sum());
@@ -63,6 +65,11 @@ pub fn end_cycle(exec: Duration) {
         for (spread, ns) in r.phases.iter_mut().zip(split) {
             spread.max_ns = spread.max_ns.max(ns);
             spread.hist[EDGES_NS.iter().take_while(|e| ns > **e).count()] += 1;
+        }
+        let used = exec as f64 / period.as_nanos().max(1) as f64;
+        r.util[3] += 1;
+        for (count, share) in r.util.iter_mut().zip([0.7, 0.9, 1.0]) {
+            *count += u64::from(used > share);
         }
         if exec > r.worst[0] {
             r.worst = [exec, split[0], split[1], split[2], split[3]];
@@ -105,7 +112,7 @@ impl Summary {
         };
         let w = self.worst.map(|ns| ns / 1000);
         format!(
-            r#"{{"edges_us":[50,500,2000],{},{},{},{},"worst_cycle_us":{{"total":{},"send":{},"recv":{},"wait":{},"compute":{}}}}}"#,
+            r#"{{"edges_us":[50,500,2000],{},{},{},{},"worst_cycle_us":{{"total":{},"send":{},"recv":{},"wait":{},"compute":{}}},"cycles":{},"over_70_pct":{},"over_90_pct":{},"over_100_pct":{}}}"#,
             phase(0),
             phase(1),
             phase(2),
@@ -114,7 +121,11 @@ impl Summary {
             w[1],
             w[2],
             w[3],
-            w[4]
+            w[4],
+            self.util[3],
+            self.util[0],
+            self.util[1],
+            self.util[2]
         )
     }
 }

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use quantum_control_core::phase::{end_cycle, reset, start_cycle, summary, timed, Phase};
 
+const MS: Duration = Duration::from_millis(1);
+
 fn busy(d: Duration) {
     std::thread::sleep(d);
 }
@@ -14,12 +16,12 @@ fn a_stalled_phase_is_named_with_its_time_and_the_rest_of_the_cycle_is_compute()
     for _ in 0..5 {
         start_cycle();
         timed(Phase::Send, || ());
-        end_cycle(Duration::from_micros(300));
+        end_cycle(Duration::from_micros(300), MS);
     }
     start_cycle();
     timed(Phase::Wait, || busy(Duration::from_millis(6)));
     timed(Phase::Send, || ());
-    end_cycle(Duration::from_millis(7));
+    end_cycle(Duration::from_millis(7), MS);
     let s = summary();
     assert_eq!(s.worst_cycle_phase(), "wait");
     assert!(s.worst_cycle_ns() == 7_000_000);
@@ -33,6 +35,16 @@ fn a_stalled_phase_is_named_with_its_time_and_the_rest_of_the_cycle_is_compute()
     let compute = v["worst_cycle_us"]["compute"].as_u64().unwrap();
     assert!((500..1100).contains(&compute), "{compute}");
     assert_eq!(v["worst_cycle_us"]["total"], 7000);
+    // Five cycles at 30% and one at 700%: only the stalled one is over any share of the period.
+    assert_eq!(
+        (
+            v["cycles"].as_u64(),
+            v["over_70_pct"].as_u64(),
+            v["over_90_pct"].as_u64(),
+            v["over_100_pct"].as_u64()
+        ),
+        (Some(6), Some(1), Some(1), Some(1))
+    );
 }
 
 #[test]
@@ -40,7 +52,7 @@ fn reset_and_start_cycle_drop_what_came_before() {
     reset();
     timed(Phase::Recv, || busy(Duration::from_millis(3)));
     start_cycle();
-    end_cycle(Duration::from_micros(100));
+    end_cycle(Duration::from_micros(100), MS);
     let v: serde_json::Value = serde_json::from_str(&summary().json()).unwrap();
     assert_eq!(
         v["recv"]["max_us"], 0,
@@ -48,4 +60,23 @@ fn reset_and_start_cycle_drop_what_came_before() {
     );
     reset();
     assert_eq!(summary().worst_cycle_ns(), 0);
+}
+
+#[test]
+fn utilisation_counts_cycles_above_each_share_of_the_period() {
+    reset();
+    for us in [500, 700, 701, 900, 901, 1000, 1001, 2000] {
+        start_cycle();
+        end_cycle(Duration::from_micros(us), MS);
+    }
+    let v: serde_json::Value = serde_json::from_str(&summary().json()).unwrap();
+    assert_eq!(
+        [
+            v["cycles"].as_u64(),
+            v["over_70_pct"].as_u64(),
+            v["over_90_pct"].as_u64(),
+            v["over_100_pct"].as_u64()
+        ],
+        [Some(8), Some(6), Some(4), Some(2)]
+    );
 }

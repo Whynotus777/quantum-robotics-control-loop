@@ -277,7 +277,7 @@ where
         let done = clock.now();
         let exec = done.saturating_duration_since(wake);
         stats.record(jitter, exec, period);
-        crate::phase::end_cycle(exec);
+        crate::phase::end_cycle(exec, period);
         stats.record_stages([
             sensed.saturating_duration_since(wake),
             controlled.saturating_duration_since(sensed),
