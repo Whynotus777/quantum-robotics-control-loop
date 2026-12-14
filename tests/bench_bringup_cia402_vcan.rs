@@ -40,7 +40,6 @@ fn config() -> Config {
         commission: Options {
             yes: true,
             scan_seconds: 0.6,
-            hz: 250.0,
             ..Options::default()
         },
         iq: None,
