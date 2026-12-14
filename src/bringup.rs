@@ -87,7 +87,15 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
             .stages
             .iter()
             .filter(|s| !matches!(s.status.name(), "pass" | "skipped"))
-            .map(|s| format!("{}: {}", s.name, s.detail))
+            .map(|s| {
+                let joints: Vec<String> = s
+                    .joints
+                    .iter()
+                    .filter(|j| j.status.name() != "pass")
+                    .map(|j| format!("joint {} {}", j.joint, j.detail))
+                    .collect();
+                format!("{}: {} [{}]", s.name, s.detail, joints.join("; "))
+            })
             .collect();
         Err(format!("{} ({})", report.status_line(), failed.join("; ")))
     });
