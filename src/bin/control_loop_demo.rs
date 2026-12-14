@@ -350,8 +350,6 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
     let stop = StopFlag::new();
     let operator_stop = stop.clone();
     let bringup = sensor.bringup_tally();
-    let resets = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let operator_resets = resets.clone();
     // On every CAN run, typing "reset" asks for the operator reset (when the event log or safe stop is on, the motor grants it only when every joint is healthy and reporting). The same typed reset is the only thing that re-enables a bus after a bus-off, and only once the controller reported its restart.
     std::thread::spawn(move || {
         if let Some(bus) = &operator_bus {
@@ -359,7 +357,6 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 bus,
                 std::io::stdin().lock(),
                 || {
-                    operator_resets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(shared) = OPERATOR_SHARED.get().and_then(std::sync::Weak::upgrade) {
                         shared.request_reset();
                     }
@@ -459,7 +456,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
                 bringup.axis_errors(),
                 bus_counter.as_ref().map_or(0, |b| b.bus_off_events()),
                 u64::from(stop.is_stopped()),
-                resets.load(std::sync::atomic::Ordering::Relaxed),
+                bus_counter.as_ref().map_or(0, |b| b.operator_reset_count()),
                 run.0.deadline_misses,
                 exit,
             )
@@ -500,7 +497,7 @@ fn run_over<C: quantum_control_core::can::JointCodec + Clone>(
             bringup.axis_errors(),
             bus_counter.as_ref().map_or(0, |b| b.bus_off_events()),
             u64::from(stop.is_stopped()),
-            resets.load(std::sync::atomic::Ordering::Relaxed),
+            bus_counter.as_ref().map_or(0, |b| b.operator_reset_count()),
             run.0.deadline_misses,
             exit,
         )

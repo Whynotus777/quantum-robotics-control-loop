@@ -1,0 +1,30 @@
+# First ODrive power-on over CAN
+
+The exact command sequence for the first power-on of real ODrives, building on `docs/bench-checklist.md` (do its "Before power" steps first), and what each safety stop looks like on screen; nothing here has been run on real hardware, and every behaviour named is one the code has and CI exercises on vcan.
+
+## Sequence
+
+1. **Build.** `cargo build --release --features socketcan --bins`
+2. **Bus up.** `scripts/can_bringup.sh --if can0 --bitrate 1000000` must end ERROR-ACTIVE (checklist step 4).
+3. **Scan and firmware check, nothing moves.** `target/release/commission --can can0 --layout robot.layout --dry-run`. It scans the bus and checks firmware, then marks configure, confirm, jog, host silence and safe stop as skipped. Resolve every missing, extra or mismatched node first.
+4. **Low-clamp jog.** `target/release/commission --can can0 --layout robot.layout --endpoints flat_endpoints.json`. It asks for a typed y before moving. Defaults: 0.2 N m cap, a stop if a joint strays 0.5 rad. Without the endpoints file no ODrive parameter is written and host silence cannot be proved.
+5. **Loop run, still low.** `target/release/control_loop_demo --can can0 --odrive 0,1,2 --seconds 5 --max-torque 1` (three node ids: the demo drives three joints). Without `--odrive-arm` the demo does not send the closed-loop request. Add `--odrive-arm` only after this runs clean.
+6. **Raise the clamp in steps.** A CAN run is refused with exit code 2 if the clamp is above 5 (`--bringup-allow-limits` overrides it; a zero, negative or non-finite clamp is always refused).
+
+At the keyboard during a run: type `stop` to end the run and e-stop the drives; type `reset` to ask for the operator reset (after a bus-off it re-enables the bus only once the controller has reported its restart).
+
+## What each stop looks like
+
+Every CAN run ends with one line, for example:
+
+`bring-up summary  : nodes seen 3/3, heartbeats lost 0, axis errors 0, bus-off events 0, operator stops 0, resets 0, deadline misses 0, exit: duration reached`
+
+| Event | Counter | On screen |
+|---|---|---|
+| Axis error in an ODrive heartbeat | axis errors | the loop e-stops; the `safety` line reads `Estopped (SensorError at cycle N)` |
+| Heartbeat silent past the health timeout | heartbeats lost (once per loss) | same `safety` line |
+| CAN bus-off | bus-off events (once per event) | same `safety` line; commands stay refused until the restart and a typed `reset`; a reset typed too early prints `bus re-enable after bus-off: refused: the controller has not reported its restart` |
+| Typed `stop` | operator stops | `exit: operator stop`, drives e-stopped |
+| More than 5 consecutive deadline misses | deadline misses | `exit: e-stop: deadline misses` |
+
+After any stop an ODrive keeps its e-stop latched until its errors are cleared (checklist step 7). Not covered: encoder index homing, and anything on real hardware.

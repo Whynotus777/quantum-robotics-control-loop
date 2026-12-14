@@ -52,6 +52,8 @@ pub struct SocketBus<R = Interface> {
     recovery: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Bus-off events seen on this socket, shared by every handle on it.
     bus_offs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Typed operator resets seen on this socket, shared by every handle on it.
+    operator_resets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     role: PhantomData<R>,
 }
 
@@ -193,6 +195,7 @@ impl<R> SocketBus<R> {
             unstamped: Cell::new(0),
             recovery: Default::default(),
             bus_offs: Default::default(),
+            operator_resets: Default::default(),
             role: PhantomData,
         }
     }
@@ -217,9 +220,18 @@ impl<R> SocketBus<R> {
 
     /// Applies one line the operator typed: only "reset" acts on the bus, as operator_reset does; any other line is ignored and returns None.
     pub fn operator_line(&self, line: &str) -> Option<bool> {
-        (line.trim() == "reset")
-            .then(|| self.operator_reset())
-            .flatten()
+        if line.trim() != "reset" {
+            return None;
+        }
+        self.operator_resets
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.operator_reset()
+    }
+
+    /// Typed resets on this socket since it was opened, counted whether or not a bus-off was outstanding.
+    pub fn operator_reset_count(&self) -> u64 {
+        self.operator_resets
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// What the operator's typed "reset" does to the bus: None if no bus-off is outstanding, otherwise whether the re-enable was granted (only after the controller's restart). Nothing but the operator calls this.
@@ -251,6 +263,7 @@ impl SocketBus<Shared> {
         let mut bus = Self::new(self.fd.try_clone()?);
         bus.recovery = self.recovery.clone();
         bus.bus_offs = self.bus_offs.clone();
+        bus.operator_resets = self.operator_resets.clone();
         Ok(bus)
     }
 }
@@ -268,6 +281,7 @@ impl SocketBus<Interface> {
         let mut bus = SocketBus::new(self.fd.try_clone()?);
         bus.recovery = self.recovery.clone();
         bus.bus_offs = self.bus_offs.clone();
+        bus.operator_resets = self.operator_resets.clone();
         Ok(bus)
     }
 }
@@ -500,6 +514,7 @@ mod tests {
         let mut h = SocketBus::new(bus.fd.try_clone().unwrap());
         h.recovery = bus.recovery.clone();
         h.bus_offs = bus.bus_offs.clone();
+        h.operator_resets = bus.operator_resets.clone();
         h
     }
 
@@ -620,6 +635,7 @@ mod operator_thread_tests {
         let mut commander: SocketBus<Pair> = SocketBus::new(sensor.fd.try_clone().unwrap());
         commander.recovery = sensor.recovery.clone();
         commander.bus_offs = sensor.bus_offs.clone();
+        commander.operator_resets = sensor.operator_resets.clone();
         let frame = Frame {
             id: 0x123,
             len: 0,
@@ -632,6 +648,7 @@ mod operator_thread_tests {
         let mut bus = bus;
         bus.recovery = recovery;
         bus.bus_offs = sensor.bus_offs.clone();
+        bus.operator_resets = sensor.operator_resets.clone();
         let (reports, reported) = std::sync::mpsc::channel();
         let resets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = resets.clone();
@@ -677,6 +694,16 @@ mod operator_thread_tests {
         drop(typed);
         thread.join().unwrap();
         assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(
+            sensor.operator_reset_count(),
+            2,
+            "both typed resets are counted"
+        );
+        assert_eq!(
+            sensor.bus_off_events(),
+            1,
+            "one bus-off counts once, however many reads and sends it fails"
+        );
     }
 
     /// A typed "stop" calls the stop handler once; other lines do not.
