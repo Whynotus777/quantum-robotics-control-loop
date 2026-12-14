@@ -1,4 +1,4 @@
-//! The bench bring-up as one call over a real or simulated ODrive bus: bench check, commissioning, a jerk-limited synchronised three-axis move streamed at 1 kHz under the coordinated safe stop, and a rest check, run through the fail-closed [Sequence] so a failed stage stops everything after it and the report carries each stage's result, the tracking error and why the motion stopped.
+//! The bench bring-up as one call over a real or simulated ODrive bus: bench check, commissioning, homing of every joint, a jerk-limited synchronised three-axis move streamed at 1 kHz under the coordinated safe stop, and a rest check, run through the fail-closed [Sequence] so a failed stage stops everything after it and the report carries each stage's result, the tracking error and why the motion stopped.
 
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::bench::Sequence;
 use crate::bench_check;
 use crate::can::driver::{FaultPolicy, JointFaults};
+use crate::can::home_stage;
 use crate::can::layout::Layout;
 use crate::can::odrive::{AxisState, ODrive};
 use crate::can::socket::{RxFilter, SocketBus};
@@ -23,6 +24,8 @@ pub const AXES: usize = 3;
 const ARRIVED_RAD: f64 = 0.05;
 /// Speed (rad/s) under which an axis counts as at rest.
 const REST_RAD_S: f64 = 0.05;
+/// How far (rad) an axis may sit from its homed reference when the move starts.
+const HOMED_TOL_RAD: f64 = 0.1;
 /// Consecutive 1 ms cycles without feedback after which the host stops the axes itself.
 const SILENT_CYCLES: u32 = 50;
 
@@ -99,8 +102,20 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
             .collect();
         Err(format!("{} ({})", report.status_line(), failed.join("; ")))
     });
+    let mut homed = [None; AXES];
+    seq.stage("home", || {
+        let found = home_stage::run(&cfg.iface, &cfg.layout)?;
+        for h in found.iter().filter(|h| h.joint < AXES) {
+            homed[h.joint] = Some(h.position_rad);
+        }
+        Ok(found
+            .iter()
+            .map(home_stage::Homed::line)
+            .collect::<Vec<_>>()
+            .join("; "))
+    });
     seq.stage("move", || {
-        let (result, m) = motion(cfg);
+        let (result, m) = motion(cfg, &homed);
         moved = m;
         result
     });
@@ -122,8 +137,8 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
 }
 
 /// The move: arm the axes in position mode, stream the jerk-limited plan at 1 kHz under the supervisor, then idle the axes. Err carries the reason; the second value is what was measured, when anything moved.
-fn motion(cfg: &Config) -> (Result<String, String>, Option<Moved>) {
-    match stream(cfg) {
+fn motion(cfg: &Config, homed: &[Option<f64>; AXES]) -> (Result<String, String>, Option<Moved>) {
+    match stream(cfg, homed) {
         Ok(m) => {
             let off = (0..AXES)
                 .map(|j| (m.final_rad[j] - cfg.target_rad[j]).abs())
@@ -147,7 +162,12 @@ fn motion(cfg: &Config) -> (Result<String, String>, Option<Moved>) {
     }
 }
 
-fn stream(cfg: &Config) -> Result<Moved, String> {
+fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
+    if let Some(j) = homed.iter().position(Option::is_none) {
+        return Err(format!(
+            "axis {j} has no homed reference, so the move does not start"
+        ));
+    }
     let nodes: [u8; AXES] = std::array::from_fn(|j| cfg.layout.joints[j].id);
     let codec = ODrive::<AXES>::new(nodes).map_err(str::to_string)?;
     let any = [RxFilter { id: 0, mask: 0 }];
@@ -197,6 +217,16 @@ fn stream(cfg: &Config) -> Result<Moved, String> {
             break s;
         }
     };
+    for (j, h) in homed.iter().enumerate() {
+        let h = h.unwrap_or(f64::NAN);
+        let off = (start.values[j] - h).abs();
+        if off.is_nan() || off > HOMED_TOL_RAD {
+            return Err(format!(
+                "axis {j} is at {:.4} rad but was homed at {h:.4} rad, so the move does not start",
+                start.values[j]
+            ));
+        }
+    }
     let plan = Plan::trapezoid(&cfg.limits, start.values, cfg.target_rad).map_err(|e| {
         format!(
             "plan from measured start {:?} rad to {:?}: {e:?}",

@@ -130,6 +130,8 @@ pub struct Setup {
     pub home_speed_rad_s: Option<f64>,
     pub home_torque_nm: Option<f64>,
     pub home_timeout_s: Option<f64>,
+    /// CiA 402 homing method (object 0x6098) for 'cia402' joints.
+    pub home_method: Option<i8>,
 }
 
 impl Setup {
@@ -173,6 +175,12 @@ impl Setup {
             .is_some_and(|(lo, hi)| lo >= hi)
         {
             return Err("min= must be below max=".into());
+        }
+        if self.home_method.is_some() && vendor != Vendor::Cia402 {
+            return Err(
+                "home_method= is the CiA 402 homing method (0x6098) and needs a cia402 joint"
+                    .into(),
+            );
         }
         let Some(method) = self.home else {
             let given = [
@@ -718,6 +726,7 @@ impl Layout {
                 ("home_speed", j.setup.home_speed_rad_s),
                 ("home_torque", j.setup.home_torque_nm),
                 ("home_timeout", j.setup.home_timeout_s),
+                ("home_method", j.setup.home_method.map(f64::from)),
             ] {
                 if let Some(v) = value {
                     let _ = write!(out, " {key}={v}");
@@ -1222,7 +1231,7 @@ fn parse_joint(
                     return Err(syntax(line, "hz must be above zero"));
                 }
             }
-            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "rated" | "pos_scale" | "vel_scale" | "guard" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout"
+            "slot" | "kp" | "kd" | "torque" | "speed" | "position" | "model" | "pole_pairs" | "rated" | "pos_scale" | "vel_scale" | "guard" | "offset" | "dir" | "min" | "max" | "home" | "home_dir" | "home_speed" | "home_torque" | "home_timeout" | "home_method"
                 if version < 2 =>
             {
                 return Err(syntax(line, format!("{key}= needs layout version 2")))
@@ -1246,6 +1255,13 @@ fn parse_joint(
             "home_speed" => joint.setup.home_speed_rad_s = Some(float()?),
             "home_torque" => joint.setup.home_torque_nm = Some(float()?),
             "home_timeout" => joint.setup.home_timeout_s = Some(float()?),
+            "home_method" => {
+                let m = float()?;
+                if m.fract() != 0.0 || !(-128.0..=127.0).contains(&m) {
+                    return Err(syntax(line, "home_method must be a whole number from -128 to 127"));
+                }
+                joint.setup.home_method = Some(m as i8)
+            }
             "home" => {
                 joint.setup.home = Some(match v {
                     "current" => Method::Current,

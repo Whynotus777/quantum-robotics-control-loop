@@ -15,6 +15,8 @@ pub mod estop_check;
 pub mod fleet;
 pub mod generic;
 pub mod home_bus;
+#[cfg(all(feature = "socketcan", target_os = "linux"))]
+pub mod home_stage;
 pub mod layout;
 pub mod mem;
 pub mod mixed;

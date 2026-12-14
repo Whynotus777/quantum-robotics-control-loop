@@ -31,11 +31,7 @@ fn config(feedback: Vec<u32>) -> Config {
     let mut text =
         String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
     for i in 0..3 {
-        let home = if i == 0 {
-            " home=index home_timeout=1"
-        } else {
-            ""
-        };
+        let home = " home=index home_timeout=1";
         text += &format!(
             "joint {i} odrive id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3{home}\n",
             i + 1
@@ -66,6 +62,9 @@ struct Rest {
     time_to_rest: Duration,
 }
 
+/// Where the simulated encoder index pulse sits (rad).
+const INDEX_AT_RAD: f64 = 0.35;
+
 /// Speed under which an axis counts as at rest (the supervisor's own threshold).
 const REST_RAD_S: f64 = 0.05;
 
@@ -75,7 +74,7 @@ fn bring_up(
     feedback: Vec<u32>,
     silent_after_inputs: Option<u64>,
 ) -> serde_json::Value {
-    bring_up_with_rest(firmware, feedback, silent_after_inputs).0
+    bring_up_with_rest(firmware, feedback, silent_after_inputs, None).0
 }
 
 /// As 'bring_up', and when the drives are silenced also how the axes came to rest after the e-stop, from the plant.
@@ -83,6 +82,7 @@ fn bring_up_with_rest(
     firmware: [u8; 3],
     feedback: Vec<u32>,
     silent_after_inputs: Option<u64>,
+    lose_index_of: Option<usize>,
 ) -> (serde_json::Value, Option<Rest>) {
     let plant = shared_plant::<3>(0.02, 0.05);
     let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
@@ -93,6 +93,7 @@ fn bring_up_with_rest(
         SimOdriveConfig {
             version: ([4, 4, 58], firmware, 0),
             index_search: Some(Duration::from_millis(300)),
+            index_at_rad: Some(INDEX_AT_RAD),
             heartbeat_period: Duration::from_millis(20),
             estimate_period: Duration::from_millis(5),
             watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
@@ -120,9 +121,25 @@ fn bring_up_with_rest(
             None
         })
     });
+    // Commissioning has found every index by the time all three searches have finished; from then on this axis's index is gone, so only the homing stage notices.
+    let lost = lose_index_of.map(|axis| {
+        let (sim, done) = (sim.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if (0..3).all(|i| sim.index_found(i)) {
+                    sim.lose_index(axis);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    });
     let seq = run(&config(feedback), &mut |_| true);
     done.store(true, Ordering::SeqCst);
     let rest = injector.and_then(|t| t.join().unwrap());
+    if let Some(t) = lost {
+        t.join().unwrap();
+    }
     let json = seq.to_json();
     eprintln!("{json}");
     (serde_json::from_str(&json).unwrap(), rest)
@@ -176,10 +193,10 @@ const GOOD: [u8; 3] = [0, 6, 12];
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn a_clean_bring_up_passes_every_stage_and_reports_the_tracking_error() {
     let v = bring_up(GOOD, FEEDBACK.to_vec(), None);
-    assert_eq!(statuses(&v), ["pass"; 4], "{v}");
+    assert_eq!(statuses(&v), ["pass"; 5], "{v}");
     assert_eq!(v["stop_reason"], "completed");
     assert!(
-        v["stages"][2]["detail"]
+        v["stages"][3]["detail"]
             .as_str()
             .unwrap()
             .contains("max tracking error rad"),
@@ -193,7 +210,7 @@ fn a_feedback_id_that_never_arrives_fails_the_bench_check_and_nothing_else_runs(
     let v = bring_up(GOOD, vec![0x7F9], None);
     assert_eq!(
         statuses(&v),
-        ["fail", "skipped", "skipped", "skipped"],
+        ["fail", "skipped", "skipped", "skipped", "skipped"],
         "{v}"
     );
     assert!(
@@ -206,7 +223,11 @@ fn a_feedback_id_that_never_arrives_fails_the_bench_check_and_nothing_else_runs(
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
     let v = bring_up([0, 6, 11], FEEDBACK.to_vec(), None);
-    assert_eq!(statuses(&v), ["pass", "fail", "skipped", "skipped"], "{v}");
+    assert_eq!(
+        statuses(&v),
+        ["pass", "fail", "skipped", "skipped", "skipped"],
+        "{v}"
+    );
     assert!(
         v["stages"][1]["detail"]
             .as_str()
@@ -219,8 +240,12 @@ fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
-    let (v, rest) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), Some(600));
-    assert_eq!(statuses(&v), ["pass", "pass", "fail", "skipped"], "{v}");
+    let (v, rest) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), Some(600), None);
+    assert_eq!(
+        statuses(&v),
+        ["pass", "pass", "pass", "fail", "skipped"],
+        "{v}"
+    );
     assert_eq!(v["stop_reason"], "comm_loss", "{v}");
     let rest = rest.expect("the injector ran");
     eprintln!("ground truth after the e-stop: {rest:?}");
@@ -233,5 +258,38 @@ fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
     assert!(
         rest.speed_at_mute_rad_s > 0.3,
         "the axes were moving when the feedback was cut: {rest:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn homing_finds_every_index_and_the_move_starts_from_that_reference() {
+    let v = bring_up(GOOD, FEEDBACK.to_vec(), None);
+    let homing = v["stages"][2]["detail"].as_str().unwrap();
+    eprintln!("homing: {homing}");
+    assert_eq!(v["stages"][2]["stage"], "home", "{v}");
+    for j in 0..3 {
+        assert!(
+            homing.contains(&format!(
+                "joint {j} odrive encoder index: at {INDEX_AT_RAD:.4} rad"
+            )),
+            "{v}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn an_axis_whose_index_is_missing_fails_homing_and_the_move_never_starts() {
+    let (v, _) = bring_up_with_rest(GOOD, FEEDBACK.to_vec(), None, Some(1));
+    assert_eq!(
+        statuses(&v),
+        ["pass", "pass", "fail", "skipped", "skipped"],
+        "{v}"
+    );
+    let detail = v["stages"][2]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("joint 1 did not home") && detail.contains("index"),
+        "{v}"
     );
 }

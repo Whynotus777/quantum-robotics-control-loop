@@ -67,6 +67,8 @@ pub struct SimOdriveConfig {
     pub rt: Option<RtConfig>,
     /// An index search that finds the index this long after it was requested (none: it never finishes unless the test calls 'finish_index_search').
     pub index_search: Option<Duration>,
+    /// The plant angle (rad) of the encoder's index pulse: a finished search leaves the axis there (none: the axis stays where it is).
+    pub index_at_rad: Option<f64>,
     /// The drive's position and velocity loops (none: those inputs are ignored).
     pub tracking: Option<Tracking>,
     /// False: the drive never answers Get_Version (an old firmware or a fault), as the firmware gate must handle.
@@ -89,6 +91,7 @@ impl Default for SimOdriveConfig {
             aligned: false,
             rt: None,
             index_search: None,
+            index_at_rad: None,
             tracking: None,
             answers_version: true,
         }
@@ -142,6 +145,10 @@ struct Shared {
     injected_error: Vec<AtomicU32>,
     /// Bit i set: axis i's index search has found the index.
     finish_search: AtomicU64,
+    /// Bit i set: axis i's encoder index is gone (a cut wire, a missing pulse), so its search never ends.
+    index_lost: AtomicU64,
+    /// Bit i set: axis i has completed an index search.
+    index_found: AtomicU64,
     estop_at: Mutex<Vec<Option<Instant>>>,
     estimates: AtomicU64,
     heartbeats: AtomicU64,
@@ -202,6 +209,8 @@ impl SimOdrive {
             mute_estimates: AtomicU64::new(0),
             injected_error: (0..N).map(|_| AtomicU32::new(0)).collect(),
             finish_search: AtomicU64::new(0),
+            index_lost: AtomicU64::new(0),
+            index_found: AtomicU64::new(0),
             estop_at: Mutex::new(vec![None; N]),
             estimates: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -228,6 +237,16 @@ impl SimOdrive {
     }
 
     /// Raises `bits` in axis `axis`'s error word: it idles at once and its next heartbeat reports the error.
+    /// Axis 'axis' loses its encoder index: from now on its searches never find it.
+    pub fn lose_index(&self, axis: usize) {
+        self.shared.index_lost.fetch_or(1 << axis, Relaxed);
+    }
+
+    /// Whether axis 'axis' has completed an index search.
+    pub fn index_found(&self, axis: usize) -> bool {
+        self.shared.index_found.load(Relaxed) & (1 << axis) != 0
+    }
+
     /// Axis 'axis' finds its encoder index: a searching axis returns to idle, as the drive does. Never calling this is a search that never ends.
     pub fn finish_index_search(&self, axis: usize) {
         self.shared.finish_search.fetch_or(1 << axis, Relaxed);
@@ -596,8 +615,13 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 .index_search
                 .is_some_and(|d| now.duration_since(since) >= d);
             let told = self.shared.finish_search.fetch_and(!(1 << i), Relaxed) & (1 << i) != 0;
-            if timed || told {
+            let lost = self.shared.index_lost.load(Relaxed) & (1 << i) != 0;
+            if (timed || told) && !lost {
                 axis.state = AxisState::Idle;
+                if let (Some(at), Ok(mut plant)) = (self.cfg.index_at_rad, self.motor.0.lock()) {
+                    plant.place(i, at);
+                }
+                self.shared.index_found.fetch_or(1 << i, Relaxed);
             }
         }
     }

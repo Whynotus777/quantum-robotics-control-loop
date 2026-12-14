@@ -60,6 +60,11 @@ struct Axis {
     rpdos: u32,
     /// How many times the power state changed; a host that follows stale statuswords makes it climb far past the dozen of a clean bring-up.
     transitions: u32,
+    /// Homing mode: attained or refused since the start bit rose, and the position object (0x6064) the drive reports.
+    home_attained: bool,
+    home_error: bool,
+    home_fault: bool,
+    position_obj: i32,
 }
 
 impl Axis {
@@ -126,6 +131,8 @@ struct Inner<const N: usize> {
     /// Heartbeat producer period (ms; 0 = none) and when the next one is due.
     heartbeat_ms: u64,
     next_heartbeat: Option<Instant>,
+    /// The position (rad) a homing run ends at.
+    home_at: Option<f64>,
 }
 
 /// 'N' simulated CiA 402 nodes 'ids'; clones share the drive, so a test keeps one to inject faults and inspect state while the bus owns another.
@@ -156,6 +163,10 @@ impl<const N: usize> SimCia402<N> {
             aborts: 0,
             rpdos: 0,
             transitions: 0,
+            home_attained: false,
+            home_error: false,
+            home_fault: false,
+            position_obj: 0,
         };
         Self {
             ids,
@@ -166,11 +177,23 @@ impl<const N: usize> SimCia402<N> {
                 identity: [0x0000_0A11, 0x402, 0x0001_0002, 7],
                 heartbeat_ms: 0,
                 next_heartbeat: None,
+                home_at: None,
             })),
         }
     }
 
     /// Makes every node produce a heartbeat every 'ms' (object 0x1017).
+    /// Homing runs end with the position object at 'rad'.
+    pub fn with_home_at(self, rad: f64) -> Self {
+        self.inner.lock().expect("sim").home_at = Some(rad);
+        self
+    }
+
+    /// A drive whose homing fails (no home switch, a method it does not support): its statusword raises the homing error bit.
+    pub fn fail_homing(&self, joint: usize, fail: bool) {
+        self.inner.lock().expect("sim").axes[joint].home_fault = fail;
+    }
+
     pub fn with_heartbeat(self, ms: u64) -> Self {
         self.inner.lock().expect("sim").heartbeat_ms = ms;
         self
@@ -244,6 +267,8 @@ impl<const N: usize> SimCia402<N> {
     fn sdo(&self, axis: usize, node: u8, f: &Frame) -> Frame {
         let mut g = self.inner.lock().expect("sim");
         let identity = g.identity;
+        let home_at = g.home_at;
+        let pos_per_rad = self.units[axis].pos_per_rad;
         let a = &mut g.axes[axis];
         let (index, sub) = (u16::from_le_bytes([f.data[1], f.data[2]]), f.data[3]);
         let mut reply = [0u8; 8];
@@ -271,13 +296,41 @@ impl<const N: usize> SimCia402<N> {
                     a.dictionary.retain(|(k, _)| *k != (index, sub));
                     a.dictionary.push(((index, sub), value));
                     reply[0] = 0x60;
+                    if index == CONTROLWORD {
+                        let cw = value as u16;
+                        a.apply(cw);
+                        a.home_attained = false;
+                        a.home_error = false;
+                        let homing =
+                            a.object((MODE_OF_OPERATION, 0)) == Some(u32::from(MODE_HOMING));
+                        if cw & CW_HOMING_START != 0 && homing && a.state == State::OperationEnabled
+                        {
+                            let method = a.object((HOMING_METHOD, 0)).map(|m| m as u8 as i8);
+                            match (home_at, method) {
+                                (Some(at), Some(1..=35)) if !a.home_fault => {
+                                    a.position_obj = (at * pos_per_rad) as i32;
+                                    a.home_attained = true;
+                                }
+                                _ => a.home_error = true,
+                            }
+                        }
+                    }
                 }
             }
             0x40 => {
                 let value = match (index, sub) {
                     (IDENTITY, 0) => Some(4),
                     (IDENTITY, s @ 1..=4) => Some(identity[usize::from(s) - 1]),
-                    (0x6041, 0) => Some(u32::from(a.state.statusword())),
+                    (0x6041, 0) => Some(u32::from(
+                        a.state.statusword()
+                            | if a.home_attained {
+                                SW_HOMING_ATTAINED | SW_TARGET_REACHED
+                            } else {
+                                0
+                            }
+                            | if a.home_error { SW_HOMING_ERROR } else { 0 },
+                    )),
+                    (0x6064, 0) => Some(a.position_obj as u32),
                     k => a.object(k),
                 };
                 match value {

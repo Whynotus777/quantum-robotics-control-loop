@@ -131,6 +131,13 @@ impl<const N: usize> SimMotor<N> {
         self.velocity
     }
 
+    /// Puts joint 'joint' at 'rad' at rest, as an axis that has swept to its index pulse.
+    pub fn place(&mut self, joint: usize, rad: f64) {
+        self.integrate(self.now());
+        self.position[joint] = rad;
+        self.velocity[joint] = 0.0;
+    }
+
     pub fn position(&self) -> [f64; N] {
         self.position
     }

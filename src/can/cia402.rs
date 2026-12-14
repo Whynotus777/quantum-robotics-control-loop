@@ -19,7 +19,7 @@
 
 use std::sync::atomic::{AtomicI32, AtomicU16, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     ControlMode, Frame, FrameBus, JointCodec, JointCommand, JointFeedback, Observation, Rx,
@@ -601,6 +601,81 @@ pub fn configure<B: FrameBus>(
         }
     }
     Ok(refused)
+}
+
+pub const CONTROLWORD: u16 = 0x6040;
+pub const STATUSWORD: u16 = 0x6041;
+pub const POSITION_ACTUAL: u16 = 0x6064;
+pub const HOMING_METHOD: u16 = 0x6098;
+/// Mode of operation 6: homing.
+pub const MODE_HOMING: u8 = 6;
+pub const CW_HOMING_START: u16 = 1 << 4;
+pub const SW_TARGET_REACHED: u16 = 1 << 10;
+pub const SW_HOMING_ATTAINED: u16 = 1 << 12;
+pub const SW_HOMING_ERROR: u16 = 1 << 13;
+
+fn put<B: FrameBus>(
+    bus: &mut B,
+    node: u8,
+    index: u16,
+    value: u32,
+    bytes: u8,
+) -> Result<(), String> {
+    let t = Duration::from_millis(300);
+    match exchange(bus, node, &sdo_download(node, index, 0, value, bytes), t) {
+        Ok(Some((i, 0, SdoReply::Ack))) if i == index => Ok(()),
+        Ok(Some((_, _, SdoReply::Abort(code)))) => Err(format!(
+            "the drive refused object {index:#06x} (abort {code:#010x})"
+        )),
+        Ok(_) => Err(format!("no reply writing object {index:#06x}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Homes 'node' by its own homing mode: mode of operation 6, the configured method in 0x6098, the power state machine up to Operation enabled, then the start bit of the controlword; waits for homing attained and target reached in the statusword, fails on its error bit or at 'timeout', and returns the position the drive reports afterwards (rad). The drive is left switched off.
+pub fn home_by_sdo<B: FrameBus>(
+    bus: &mut B,
+    node: u8,
+    method: i8,
+    units: &Units,
+    timeout: Duration,
+) -> Result<f64, String> {
+    put(bus, node, MODE_OF_OPERATION, u32::from(MODE_HOMING), 1)?;
+    put(bus, node, HOMING_METHOD, u32::from(method as u8), 1)?;
+    for cw in [CW_SHUTDOWN, CW_SWITCH_ON, CW_ENABLE] {
+        put(bus, node, CONTROLWORD, u32::from(cw), 2)?;
+    }
+    put(
+        bus,
+        node,
+        CONTROLWORD,
+        u32::from(CW_ENABLE | CW_HOMING_START),
+        2,
+    )?;
+    let end = Instant::now() + timeout;
+    let poll = Duration::from_millis(200);
+    let outcome = loop {
+        let sw = read_object(bus, node, STATUSWORD, 0, poll).map_err(|e| e.to_string())? as u16;
+        if sw & SW_HOMING_ERROR != 0 {
+            break Err(format!(
+                "the drive reported a homing error (statusword {sw:#06x})"
+            ));
+        }
+        if sw & (SW_HOMING_ATTAINED | SW_TARGET_REACHED) == SW_HOMING_ATTAINED | SW_TARGET_REACHED {
+            break Ok(());
+        }
+        if Instant::now() >= end {
+            break Err(format!(
+                "homing method {method} was not attained within {} ms",
+                timeout.as_millis()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let raw = read_object(bus, node, POSITION_ACTUAL, 0, poll);
+    put(bus, node, CONTROLWORD, 0, 2)?;
+    outcome?;
+    Ok(f64::from(raw.map_err(|e| e.to_string())? as i32) / units.pos_per_rad)
 }
 
 /// Reads one object of 'node' by SDO upload.
