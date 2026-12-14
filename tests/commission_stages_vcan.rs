@@ -1,4 +1,4 @@
-//! Ignored end-to-end test of the commissioning library over a Linux virtual CAN interface against the simulated ODrive: the firmware gate, index homing and the hardware e-stop check each run once through real SocketCAN framing and timing, with one failing case each (wrong firmware, homing timeout, a drive that keeps beating after the press). The operator is the test's confirm closure, so no flag in the CLI is involved. Run by scripts/run_vcan.sh.
+//! Ignored end-to-end test of the commissioning library over a Linux virtual CAN interface against the simulated ODrive: the firmware gate, index homing and the hardware e-stop check each run once through real SocketCAN framing and timing, with one failing case each (wrong firmware, homing timeout, a drive that keeps beating after the press), plus a drive already holding an axis error. The operator is the test's confirm closure, so no flag in the CLI is involved. Run by scripts/run_vcan.sh.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::time::Duration;
@@ -144,4 +144,15 @@ fn drives_that_keep_beating_after_the_press_fail_the_estop_check_over_vcan() {
         r.to_json()
     );
     assert_eq!(r.status_line(), "status            : fail (exit 1)");
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn a_drive_already_holding_an_axis_error_is_refused_over_vcan() {
+    let sim = drives([0, 6, 12], Some(Duration::from_millis(300)));
+    sim.inject_axis_error(1, 0x200);
+    let r = commission(&sim, |_| {});
+    assert_eq!(status(&r, "scan"), "fail", "{}", r.to_json());
+    assert_eq!(status(&r, "jog"), "absent", "{}", r.to_json());
+    assert_eq!(r.status_line(), "status            : refused (exit 2)");
 }
