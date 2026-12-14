@@ -58,11 +58,11 @@ fn config(feedback: Vec<u32>) -> Config {
     }
 }
 
-/// Runs the sequence against fresh drives; 'silent_after_rad': once axis 0 is that far out the drives stop reporting. Commissioning's own spins stay within about 0.5 rad of the start and the move goes to 0.8, so 0.65 is reached only in the move.
+/// Runs the sequence against fresh drives; 'silent_after_inputs': once the drives have taken up that many position inputs (the move is under way: the host streams three per millisecond) they stop reporting.
 fn bring_up(
     firmware: [u8; 3],
     feedback: Vec<u32>,
-    silent_after_rad: Option<f64>,
+    silent_after_inputs: Option<u64>,
 ) -> serde_json::Value {
     let plant = shared_plant::<3>(0.02, 0.05);
     let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
@@ -85,12 +85,12 @@ fn bring_up(
         },
     ));
     let done = Arc::new(AtomicBool::new(false));
-    let injector = silent_after_rad.map(|limit| {
-        let (plant, sim, done) = (plant.clone(), sim.clone(), done.clone());
+    let injector = silent_after_inputs.map(|inputs| {
+        let (sim, done) = (sim.clone(), done.clone());
         std::thread::spawn(move || {
             let end = Instant::now() + Duration::from_secs(60);
             while !done.load(Ordering::SeqCst) && Instant::now() < end {
-                if plant.lock().is_ok_and(|p| p.position()[0].abs() > limit) {
+                if sim.targets_followed() >= inputs {
                     (0..3).for_each(|i| sim.mute_estimates(i, true));
                     return;
                 }
@@ -167,7 +167,7 @@ fn a_wrong_firmware_fails_commissioning_and_the_move_never_starts() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn drives_that_go_silent_mid_move_fail_the_move_and_stop_the_axes() {
-    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(0.65));
+    let v = bring_up(GOOD, FEEDBACK.to_vec(), Some(2100));
     assert_eq!(statuses(&v), ["pass", "pass", "fail", "skipped"], "{v}");
     assert_ne!(v["stop_reason"], "completed", "{v}");
 }
