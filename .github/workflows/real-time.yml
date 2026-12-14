@@ -49,7 +49,7 @@ jobs:
           pass=0; retried=0; denied=0
           for i in $(seq "$RUNS"); do
             log="$RUNNER_TEMP/vcan-$i.log"
-            timeout --kill-after=10s 10m scripts/run_vcan.sh > "$log" 2>&1; code=$?
+            code=0; timeout --kill-after=10s 10m scripts/run_vcan.sh > "$log" 2>&1 || code=$?
             if [ "$code" -eq 0 ]; then pass=$((pass + 1)); else echo "---- run $i failed (exit $code); last 40 lines:"; tail -40 "$log"; fi
             if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run $i: run_vcan.sh did not finish within 10 min; a demo or test is hung"; exit 1; fi
             grep -q JOG_RETRIED "$log" && retried=$((retried + 1))
