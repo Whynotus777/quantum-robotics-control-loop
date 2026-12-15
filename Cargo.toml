@@ -62,3 +62,7 @@ required-features = ["socketcan"]
 [[example]]
 name = "readiness"
 required-features = ["socketcan"]
+
+[[example]]
+name = "odrive_address"
+required-features = ["socketcan"]
