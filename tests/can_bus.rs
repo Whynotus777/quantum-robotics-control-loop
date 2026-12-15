@@ -325,3 +325,27 @@ fn an_odrive_axis_error_trips_the_loop_estop_and_sends_one_odrive_estop_per_node
     estops.sort_unstable();
     assert_eq!(estops, [0x002, 0x022, 0x042]);
 }
+
+#[test]
+fn a_sample_waits_for_every_joint_once_then_only_for_the_required_ones() {
+    let hub = MemHub::new();
+    let mut sensor = CanSensor::<_, _, N>::new(hub.endpoint(), GenericV1, Duration::from_millis(5))
+        .with_required(0b100);
+    let mut drive = hub.endpoint();
+    // Only the required joint has reported: joints 0 and 1 have no position yet, so there is no sample.
+    drive.send(&feedback(2)).unwrap();
+    assert!(
+        sensor.read().is_err(),
+        "a sample before joints 0 and 1 ever reported"
+    );
+    drive.send(&feedback(0)).unwrap();
+    drive.send(&feedback(1)).unwrap();
+    drive.send(&feedback(2)).unwrap();
+    let s = sensor.read().unwrap();
+    assert_eq!(s.values, POSITIONS);
+    // From then on the required joint alone makes a sample and the others' latest values are carried.
+    drive.send(&feedback(2)).unwrap();
+    let s = sensor.read().unwrap();
+    assert_eq!(s.sequence, 2);
+    assert_eq!(s.values, POSITIONS);
+}

@@ -91,6 +91,13 @@ impl<A: JointCodec, B: JointCodec> JointCodec for Mixed<A, B> {
         }
     }
 
+    fn heartbeat_period(&self, joint: usize) -> Option<std::time::Duration> {
+        match joint.checked_sub(self.split) {
+            None => self.first.heartbeat_period(joint),
+            Some(j) => self.second.heartbeat_period(j),
+        }
+    }
+
     fn heartbeat_frame(&self, joint: usize, cycle: u64) -> Option<Frame> {
         match joint.checked_sub(self.split) {
             None => self.first.heartbeat_frame(joint, cycle),

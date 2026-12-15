@@ -106,6 +106,8 @@ pub struct CanSensor<B, C, const N: usize> {
     budgets: Vec<BusBudget>,
     /// The joints a new sample waits for; the others report slower and their latest feedback is carried.
     required: u64,
+    /// Joints that have sent feedback at least once: a joint carried at its latest feedback must have sent one.
+    ever: u64,
     /// Bits of the frames read so far, in nominal-rate bit times.
     bits: u64,
     /// Event-log observations from the frames of the last read, when observing.
@@ -160,6 +162,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             faults: JointFaults::default(),
             budgets: Vec::new(),
             required: Self::ALL,
+            ever: 0,
             bits: 0,
             observed: [None; OBSERVED],
             observed_len: 0,
@@ -173,6 +176,13 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     pub fn with_schedule(mut self, schedule: &Schedule<N>) -> Self {
         self.required = schedule.every_cycle();
         self
+    }
+
+    /// The joints a new sample waits for: the required live ones (all live ones if none is required), plus any live joint that has not reported yet.
+    fn needed(&self) -> u64 {
+        let live = self.live();
+        let required = live & self.required;
+        (if required == 0 { live } else { required }) | (live & !self.ever)
     }
 
     /// A new sample waits only for the joints in 'mask' (bit j for joint j); the others carry their latest feedback, judged by the health and feedback timeouts, so a drive that streams at its own slower rate does not pace the loop.
@@ -334,8 +344,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
         let mut drained = false;
         self.observed_len = 0;
         for _ in 0..FRAMES_PER_JOINT * N {
-            let needed = self.live() & self.required;
-            let needed = if needed == 0 { self.live() } else { needed };
+            let needed = self.needed();
             let wait = if self.fresh & needed == needed {
                 Duration::ZERO
             } else {
@@ -366,6 +375,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                         self.torque[joint] = fb.torque_nm;
                     }
                     self.fresh |= 1 << joint;
+                    self.ever |= 1 << joint;
                     self.tally.seen.fetch_or(1 << joint, Relaxed);
                     self.last_feedback[joint] = self.last_feedback[joint].max(at);
                     self.bus_seen[joint] = Some(bus as u8);
@@ -416,11 +426,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 kind: "all axes faulted",
             });
         }
-        let needed = if live & self.required == 0 {
-            live
-        } else {
-            live & self.required
-        };
+        let needed = self.needed();
         if self.fresh & needed == needed {
             self.fresh = 0;
             self.sequence += 1;
@@ -461,6 +467,8 @@ pub struct CanMotor<B, C, const N: usize> {
     schedule: Schedule<N>,
     /// Calls of `write` so far: the cycle the schedule is read at.
     cycle: u64,
+    /// When each bus last carried the host heartbeat, by the bus clock.
+    last_beat: Vec<Option<Instant>>,
     /// Bits of the frames sent so far, in nominal-rate bit times.
     bits: u64,
 }
@@ -477,6 +485,7 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
             bus_of.iter().all(|&b| usize::from(b) < buses.len()),
             "every joint needs a bus"
         );
+        let buses_len = buses.len();
         Self {
             buses,
             bus_of,
@@ -488,6 +497,7 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> CanMotor<B, C, N> {
             budgets: Vec::new(),
             schedule: Schedule::EVERY_CYCLE,
             cycle: 0,
+            last_beat: vec![None; buses_len],
             bits: 0,
         }
     }
@@ -561,10 +571,19 @@ impl<B: super::CommandBus, C: JointCodec, const N: usize> MotorOutput<N> for Can
         for bus in 0..self.buses.len() {
             let first = (0..N).find(|&j| usize::from(self.bus_of[j]) == bus);
             let Some(j) = first else { continue };
-            let keepalive = [
-                self.codec.sync_frame(j),
-                self.codec.heartbeat_frame(j, self.cycle),
-            ];
+            let now = self.buses[bus].now();
+            let beat = match self.codec.heartbeat_period(j) {
+                Some(period) => {
+                    let due = self.last_beat[bus]
+                        .is_none_or(|t| now.saturating_duration_since(t) >= period);
+                    if due {
+                        self.last_beat[bus] = Some(now);
+                    }
+                    due.then(|| self.codec.heartbeat_frame(j, 0)).flatten()
+                }
+                None => self.codec.heartbeat_frame(j, self.cycle),
+            };
+            let keepalive = [self.codec.sync_frame(j), beat];
             for f in keepalive.iter().flatten() {
                 first_error = first_error.or(self.send(j, f).err());
             }

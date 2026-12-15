@@ -194,6 +194,8 @@ pub struct Cia402<const N: usize> {
     units: [Units; N],
     /// The host sends its heartbeat every this many cycles: a third of the consumer time.
     heartbeat_every: u64,
+    /// The same interval in time (a third of the consumer time), which the motor driver keeps whatever the loop rate.
+    heartbeat_period: Duration,
     shared: Arc<Shared<N>>,
 }
 
@@ -224,6 +226,7 @@ impl<const N: usize> Cia402<N> {
             ids,
             units,
             heartbeat_every: ((cycles / 3.0) as u64).max(1),
+            heartbeat_period: Duration::from_micros(u64::from(guard.consumer_ms) * 1000 / 3),
             shared: Arc::new(Shared {
                 status: std::array::from_fn(|_| AtomicU16::new(0)),
                 position: std::array::from_fn(|_| AtomicI32::new(0)),
@@ -383,6 +386,10 @@ impl<const N: usize> JointCodec for Cia402<N> {
 
     fn sync_frame(&self, _joint: usize) -> Option<Frame> {
         Some(can_frame(SYNC, 0, [0; 8]))
+    }
+
+    fn heartbeat_period(&self, _joint: usize) -> Option<Duration> {
+        Some(self.heartbeat_period)
     }
 
     /// The host heartbeat (NMT state operational) that the drives' consumer heartbeat time watches.

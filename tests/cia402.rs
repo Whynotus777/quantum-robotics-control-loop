@@ -470,3 +470,21 @@ fn cia402_is_refused_on_a_bus_whose_ids_collide_with_odrive_or_rmd_nodes() {
         "rmd id=2 mode=velocity",
     ]);
 }
+
+#[test]
+fn the_host_heartbeat_keeps_the_guard_whatever_the_loop_rate() {
+    // A 10 ms loop against a 50 ms consumer time: a heartbeat counted in 1 kHz cycles would come every 160 ms.
+    let mut r = rig(ControlMode::Velocity);
+    let slow = 10 * MS;
+    for _ in 0..80 {
+        r.motor.write(&[0.0]).unwrap();
+        r.world.sleep_until(r.world.now() + slow, Duration::ZERO);
+        let _ = r.sensor.read();
+    }
+    assert_eq!(
+        r.sim.state(0),
+        State::OperationEnabled,
+        "{}",
+        r.sim.report()
+    );
+}

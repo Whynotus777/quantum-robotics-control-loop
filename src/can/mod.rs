@@ -244,6 +244,10 @@ pub trait JointCodec {
     fn sync_frame(&self, _joint: usize) -> Option<Frame> {
         None
     }
+    /// How often the motor driver must send the host heartbeat on the bus of joint 'joint', by the bus clock whatever the loop rate; none for a codec that gates it by cycle in [heartbeat_frame](JointCodec::heartbeat_frame). When given, the frame is 'heartbeat_frame(joint, 0)'.
+    fn heartbeat_period(&self, _joint: usize) -> Option<std::time::Duration> {
+        None
+    }
     /// A keep-alive the motor driver sends on the bus of joint 'joint' at the start of cycle 'cycle' (a CANopen host heartbeat); none by default.
     fn heartbeat_frame(&self, _joint: usize, _cycle: u64) -> Option<Frame> {
         None
