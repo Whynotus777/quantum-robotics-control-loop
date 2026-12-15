@@ -60,7 +60,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: { mode: [plain, fifo], load: [idle, loaded], shard: [1, 2] }
+      matrix: { mode: [plain], load: [idle, loaded], shard: [1, 2, 3, 4] }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -72,16 +72,17 @@ jobs:
           sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
           [ "$MODE" = fifo ] && export QRCL_SIM_FIFO=1
-          cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan --test commission_vcan --no-run
+          cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan --no-run
           fail=0; pids=""
           if [ "$LOAD" = loaded ]; then for _ in $(seq "$(nproc)"); do (while :; do :; done) & pids="$pids $!"; done; fi
-          for i in 1 2 3 4; do
-            code=0; cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan --test commission_vcan -- --ignored --test-threads=1 a_clean_cia402 a_host_stall_of_any_length > "$RUNNER_TEMP/ab-$i.log" 2>&1 || code=$?
+          for i in $(seq 15); do
+            code=0; cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan -- --ignored --test-threads=1 --nocapture a_clean_cia402 > "$RUNNER_TEMP/ab-$i.log" 2>&1 || code=$?
             echo "SIMAB mode=$MODE load=$LOAD shard=${{ matrix.shard }} iter=$i exit=$code"
+            grep -hE 'SIM_INPROC' "$RUNNER_TEMP/ab-$i.log" | cut -c1-200 | sed "s/^/  iter=$i /"
             if [ "$code" -ne 0 ]; then fail=$((fail + 1)); grep -E 'panicked|JOG_ATTEMPT_FAILED|SWEEP' "$RUNNER_TEMP/ab-$i.log" | cut -c1-600; fi
           done
           [ -z "$pids" ] || kill $pids
-          echo "SIMAB_SUMMARY mode=$MODE load=$LOAD shard=${{ matrix.shard }} failed=$fail of 4" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "SIMAB_SUMMARY mode=$MODE load=$LOAD shard=${{ matrix.shard }} failed=$fail of 15" | tee -a "$GITHUB_STEP_SUMMARY"
 
   vcan-stress:
     # The 20x demo stress on one runner; the ignored vcan tests and commission stages run once in the functional job, so each run here skips them.

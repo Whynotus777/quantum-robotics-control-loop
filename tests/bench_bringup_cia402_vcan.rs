@@ -71,13 +71,31 @@ fn bring_up(silence_in_move: bool) -> serde_json::Value {
             quantum_control_core::rt::enter_sim_thread();
             let mut d = SimDrive::<3>::new(Box::new(sim));
             let mut next = Instant::now();
+            // Lateness of this thread, in microseconds: wake past its deadline, gap between tick starts, tick duration.
+            let (mut ticks, mut late, mut worst) = (0u32, 0u32, [0u128; 3]);
+            let mut last = next;
             while !done.load(Ordering::SeqCst) {
+                let start = Instant::now();
                 if !muted.load(Ordering::SeqCst) {
                     d.tick(&mut bus).expect("drive tick");
+                }
+                let spent = start.elapsed().as_micros();
+                let gap = start.duration_since(last).as_micros();
+                let wake = start.saturating_duration_since(next).as_micros();
+                last = start;
+                ticks += 1;
+                worst = [worst[0].max(wake), worst[1].max(gap), worst[2].max(spent)];
+                if wake > 2000 || gap > 3000 || spent > 2000 {
+                    late += 1;
+                    eprintln!("SIM_INPROC_LATE wake_us={wake} gap_us={gap} tick_us={spent}");
                 }
                 next += Duration::from_millis(1);
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
             }
+            eprintln!(
+                "SIM_INPROC ticks={ticks} late={late} worst_wake_us={} worst_gap_us={} worst_tick_us={}",
+                worst[0], worst[1], worst[2]
+            );
         })
     };
     let muter = silence_in_move.then(|| {
