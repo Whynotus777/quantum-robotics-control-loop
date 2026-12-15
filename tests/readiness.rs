@@ -6,7 +6,7 @@ use quantum_control_core::can::sim_odrive::{sim_flat_endpoints_json, SimOdrive, 
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::commission::{Options, Site};
 use quantum_control_core::readiness::{
-    check, render, render_json, safe_to_run, timing_verdict, Config, Row, Verdict,
+    check, plan, render, render_json, safe_to_run, timing_verdict, Config, Row, Verdict,
 };
 use quantum_control_core::sim::shared_plant;
 use quantum_control_core::stats::StatsSummary;
@@ -333,4 +333,34 @@ fn the_timing_item_says_what_else_was_running() {
     ] {
         assert!(detail.contains(text), "{text}: {detail}");
     }
+}
+
+#[test]
+fn the_dry_run_plan_names_each_nodes_ids_and_what_would_move_without_a_bus() {
+    let layout = Layout::parse(
+        "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=500 kp=20 kd=1 torque=1\njoint 1 odrive id=3 mode=torque bus=0 hz=500 kp=20 kd=1 torque=1\n",
+    )
+    .unwrap();
+    let text = plan(&layout, &Config::default(), "can0");
+    for want in [
+        "node 1: heartbeat 0x021, encoder feedback 0x029, Get_Error request 0x023 (remote frame)",
+        "node 3: heartbeat 0x061",
+        "nothing moves",
+        "UNKNOWN e-stop cuts DC power",
+    ] {
+        assert!(text.contains(want), "{want:?} missing from:\n{text}");
+    }
+    let moving = plan(
+        &layout,
+        &Config {
+            allow_motion: true,
+            get_error_rtr: false,
+            ..Config::default()
+        },
+        "can0",
+    );
+    assert!(
+        moving.contains("MOVE") && moving.contains("(data frame)"),
+        "{moving}"
+    );
 }

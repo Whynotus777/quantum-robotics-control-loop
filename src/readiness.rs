@@ -504,6 +504,43 @@ fn unknowns(cfg: &Config) -> Vec<Row> {
     ]
 }
 
+/// What a run would do, as text, with no socket opened and nothing sent: the ids to look for in candump per ODrive node, what each step transmits, whether anything moves, and the facts still UNKNOWN. An operator checks the layout against the wiring with it before the first frame.
+pub fn plan(layout: &Layout, cfg: &Config, interface: &str) -> String {
+    let mut out =
+        format!("readiness plan for {interface} (dry run: no socket opened, nothing sent)\n");
+    for j in layout.joints.iter().filter(|j| j.vendor == Vendor::Odrive) {
+        let _ =
+            writeln!(
+            out,
+            "node {}: heartbeat {:#05x}, encoder feedback {:#05x}, Get_Error request {:#05x} ({})",
+            j.id,
+            (u32::from(j.id) << 5) | 0x01, // node_id << 5 | Heartbeat (CANSimple cmd 0x01)
+            encode_estimates(j.id, 0.0, 0.0).id,
+            encode_get_error_request(j.id, cfg.get_error_rtr).id & 0x7FF,
+            if cfg.get_error_rtr { "remote frame" } else { "data frame" }
+        );
+    }
+    let _ = writeln!(out, "candump -L {interface} should show every heartbeat id above about every 100 ms before the check is run; a missing id is a wrong node id, baud rate or wiring.");
+    let _ = writeln!(
+        out,
+        "listens {:?}, then sends one Get_Error request per node.",
+        cfg.observe
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        if cfg.allow_motion {
+            "--yes given: the safe-stop drill commands torque and the axes MOVE; keep the e-stop in reach."
+        } else {
+            "no --yes: nothing moves, and the safe-stop item will read UNKNOWN."
+        }
+    );
+    for row in unknowns(cfg) {
+        let _ = writeln!(out, "UNKNOWN {}: {}", row.item, row.detail);
+    }
+    out
+}
+
 /// The items check() proves (the rest are the UNKNOWN hardware facts).
 const PROVED: usize = 7;
 

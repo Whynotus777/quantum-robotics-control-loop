@@ -2,27 +2,31 @@
 
 One page: bus up, the readiness check, then the first jog. Nothing here has been run on real hardware; every behaviour named is exercised only on the in-memory sim and on vcan in CI. The longer procedure and the stop screens are in `docs/odrive-first-power-on.md`; do the "Before power" steps of `docs/bench-checklist.md` first, with the e-stop in reach.
 
-## 1. Bus up
+## 1. Host permissions, bus up
+
+Reading and writing a SocketCAN interface needs no root once it is up; bringing it up (`ip link`) does. The loop asks for SCHED_FIFO priority 80 and mlockall, which need real-time limits, or the check's timing item FAILs: put `@dialout - rtprio 95` and `@dialout - memlock unlimited` in `/etc/security/limits.d/qrcl.conf` (log in again, check with `ulimit -r`), or run as root.
 
 ```
-sudo ip link set can0 down
-sudo ip link set can0 up type can bitrate 1000000 restart-ms 100
-ip -details link show can0        # state ERROR-ACTIVE, bitrate 1000000
+scripts/can_bringup.sh --if can0 --classic --bitrate 1000000
 ```
 
-(`scripts/can_bringup.sh --if can0 --bitrate 1000000` does the same and waits for ERROR-ACTIVE.) The ODrive's CAN baud rate must be set to 1000000 to match; a bus with no drive on it shows ERROR-PASSIVE or no frames.
+Use `--classic`: without it the script also switches CAN FD on at a 5 Mbit/s data rate, which a classic-only adapter refuses and an ODrive bus does not need. The script sets the bit rate, `restart-ms 0` (a bus-off stays down, so the loop sees a fault instead of a silent auto-restart), a 1000-frame tx queue, brings the link up, and fails unless `ip -details` shows the bit rate and ERROR-ACTIVE; it needs passwordless sudo (`sudo -n`) and `candump` from can-utils, and prints the ids it hears. The adapter type (gs_usb, peak_usb, mttcan) is read from the kernel driver; a serial slcan adapter is not supported by it. `--dry-run` prints the commands only. A bus with no drive on it, or a wrongly terminated one (120 ohm at each end), shows ERROR-PASSIVE or no frames.
 
-## 2. Build, layout
+**The drive's side.** An ODrive with `can.config.baud_rate` left at 0 (the default) autodetects the rate (firmware 0.6.11 and later) and stays silent, with no heartbeats, until it hears other traffic on the bus: set the rate to 1000000 explicitly with `odrivetool` over USB (the ODrive docs recommend this for any real system), or keep a beacon running while you check, e.g. `cangen can0 -g 100 -I 7FF -L 1` in a second terminal (stop it before the loop runs). An unconfigured drive also sits at node id 0x3f and sends nothing until a node id is assigned (`odrivetool`, USB or CAN): set the ids first, 1, 2, 3 for the bring-up layout. Source: https://docs.odriverobotics.com/v/latest/manual/can-protocol.html.
+
+## 2. Build, layout, node ids
 
 ```
 cargo build --release --features socketcan --examples --bins
 ```
 
-Copy `layouts/odrive-3-bringup.layout` and set the `id=` of each `odrive` joint to the node id configured on that drive.
+Copy `layouts/odrive-3-bringup.layout` and set the `id=` of each `odrive` joint to the node id configured on that drive. To see which ids are really on the bus, run `candump -L can0`: an ODrive node N sends its heartbeat at id `N<<5|1` (node 1 is 0x021, node 2 0x041, node 3 0x061) about every 100 ms. `target/release/bus_scan --can can0 --layout robot.layout` then compares the drives that answer with the layout (read-only queries; it names a missing, extra or wrong-vendor node). The readiness check and `commission` run at the layout's `loop_hz` (500 Hz in the bring-up layout) unless `--hz` is given.
 
 ## 3. Readiness check, in this order
 
 ```
+# 0) Opens no socket and sends nothing: prints each node's heartbeat, feedback and Get_Error ids to look for in candump, what would be sent, and what is still UNKNOWN. Do this against the layout before powering the drives.
+target/release/examples/readiness --can can0 --layout robot.layout --dry-run
 # a) Nothing moves: listens, asks each node for Get_Error, probes this host's timing, freezes feedback in software.
 target/release/examples/readiness --can can0 --layout robot.layout
 # b) Same, with the hardware facts you know (see section 5), so they stop reading UNKNOWN.
@@ -33,7 +37,7 @@ target/release/examples/readiness --can can0 --layout robot.layout --yes --endpo
 target/release/examples/readiness --can can0 --layout robot.layout --report json > readiness.json
 ```
 
-Other flags: `--hz 1000` (loop rate of the drill and the probes), `--get-error-framing rtr|data` (default `rtr`, see section 4). Exit status 0 only when the first seven items are all PASS, 1 otherwise, 2 for bad arguments or layout. `--endpoints bundled` is the vendored flat_endpoints of firmware 0.6.12-1; any other firmware needs its own `flat_endpoints.json`.
+Other flags: `--hz N` (loop rate of the drill and the probes, default the layout's `loop_hz`), `--get-error-framing rtr|data` (default `rtr`, see section 4). Exit status 0 only when the first seven items are all PASS, 1 otherwise, 2 for bad arguments or layout. `--endpoints bundled` is the vendored flat_endpoints of firmware 0.6.12-1; any other firmware needs its own `flat_endpoints.json`.
 
 ## 4. Reading the output
 
@@ -64,6 +68,7 @@ These are inputs, never guessed; each prints UNKNOWN until set, with the safe as
 ```
 target/release/commission --can can0 --layout robot.layout --endpoints bundled --dry-run    # scan and firmware, nothing moves
 target/release/commission --can can0 --layout robot.layout --endpoints bundled              # asks for a typed y, then the 0.2 N m jog, host silence, safe stop
+target/release/commission --can can0 --layout robot.layout --endpoints bundled --verify-estop   # a person presses the e-stop inside the window (--estop-window SECONDS); run it before raising any torque
 ```
 
 A stop prints one `JOG_ATTEMPT_FAILED` line with the reason and timing; read it before changing anything. Raise torque only in steps (`--max-torque`; above 5 N m needs `--bringup-allow-limits`).
