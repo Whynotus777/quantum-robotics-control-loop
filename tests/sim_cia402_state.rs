@@ -86,3 +86,42 @@ fn writing_the_consumer_heartbeat_time_restarts_the_watch_from_the_next_heartbea
     sim.on_tick(ms(750));
     assert_eq!(sim.state(0), State::QuickStopActive);
 }
+
+#[test]
+fn a_homing_that_finishes_in_the_same_tick_as_a_sync_is_in_that_ticks_feedback() {
+    use quantum_control_core::can::cia402::{CW_HOMING_START, HOMING_METHOD, MODE_HOMING, SYNC};
+    use quantum_control_core::can::mem::MemHub;
+    use quantum_control_core::can::sim_drive::SimDrive;
+    use quantum_control_core::can::FrameBus;
+    let sim = SimCia402::new([1], [Units::new(5.0)]).with_home_at(0.25);
+    let hub = MemHub::new();
+    let (mut host, mut side) = (hub.endpoint(), hub.endpoint());
+    let mut drive = SimDrive::<1>::new(Box::new(sim));
+    let homing_start = 0x0F | CW_HOMING_START;
+    let writes = [
+        (0x6060, u32::from(MODE_HOMING)),
+        (HOMING_METHOD, 17),
+        (0x6040, 0x06),
+        (0x6040, 0x07),
+        (0x6040, 0x0F),
+        (0x6040, u32::from(homing_start)),
+        (0x6040, 0x06),
+    ];
+    for (index, value) in writes {
+        host.send(&sdo_download(1, index, 0, value, 4)).unwrap();
+    }
+    // The host's fast SDO exchanges and its first SYNC all land inside one drive tick.
+    host.send(&Frame {
+        id: SYNC,
+        len: 0,
+        data: [0; 8],
+        extended: false,
+    })
+    .unwrap();
+    drive.tick(&mut side).unwrap();
+    let at = drive.plant().lock().unwrap().position()[0];
+    assert!(
+        (at - 0.25).abs() < 1e-6,
+        "the plant is at {at} rad after homing to 0.25 rad"
+    );
+}
