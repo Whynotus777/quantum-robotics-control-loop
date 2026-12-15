@@ -205,3 +205,48 @@ fn an_idle_rmd_drive_is_found_by_its_status_query_and_its_error_flags_are_report
     .unwrap();
     assert!(r.matches(), "{:?}", r.findings);
 }
+
+/// A bus whose only traffic is one CiA 402 drive's TPDO1, which for node 1 has the id of an ODrive node 12 heartbeat.
+struct Tpdo {
+    now: Instant,
+}
+
+impl FrameBus for Tpdo {
+    fn send(&mut self, _: &Frame) -> Result<(), IoError> {
+        Ok(())
+    }
+    fn recv_stamped(&mut self, timeout: Duration) -> Result<Option<(Frame, Instant)>, IoError> {
+        self.now += Duration::from_millis(1).min(timeout);
+        let tpdo1 = Frame {
+            id: 0x181,
+            len: 8,
+            data: [0x37, 0x02, 0, 0, 0, 0, 0, 0],
+            extended: false,
+        };
+        Ok(Some((tpdo1, self.now)))
+    }
+    fn now(&self) -> Instant {
+        self.now
+    }
+}
+
+#[test]
+fn a_cia402_nodes_tpdo1_is_not_taken_for_an_odrive_node_12_heartbeat() {
+    let layout = Layout::parse("layout 2\nloop_hz 250\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=1 mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n").expect("layout");
+    let mut bus = Tpdo {
+        now: Instant::now(),
+    };
+    let r = scan(&mut bus, &layout.joints, BUDGET, Duration::from_millis(100)).unwrap();
+    assert!(
+        r.nodes.iter().all(|n| n.vendor != "odrive"),
+        "found {:?}",
+        r.nodes.iter().map(|n| (n.vendor, n.id)).collect::<Vec<_>>()
+    );
+    assert!(!r.findings.iter().any(|f| matches!(
+        f,
+        Finding::Extra {
+            vendor: "odrive",
+            ..
+        }
+    )));
+}

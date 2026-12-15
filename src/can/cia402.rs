@@ -28,7 +28,7 @@ use super::{
 
 pub const NMT: u32 = 0x000;
 pub const SYNC: u32 = 0x080;
-const EMCY: u32 = 0x080;
+pub const EMCY: u32 = 0x080;
 pub const TPDO1: u32 = 0x180;
 pub const RPDO1: u32 = 0x200;
 pub const TPDO2: u32 = 0x280;

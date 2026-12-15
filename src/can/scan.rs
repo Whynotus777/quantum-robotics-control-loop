@@ -6,7 +6,8 @@ use std::time::Duration;
 use super::ak_servo::ServoScale;
 use super::bus_load::BusBudget;
 use super::cia402::{
-    decode_sdo_reply, sdo_upload_request, SdoReply, DEVICE_TYPE, HEARTBEAT, IDENTITY,
+    decode_sdo_reply, sdo_upload_request, SdoReply, DEVICE_TYPE, EMCY, HEARTBEAT, IDENTITY, TPDO1,
+    TPDO2,
 };
 use super::cubemars::{Gains, Range};
 use super::layout::{Joint, Vendor};
@@ -269,6 +270,16 @@ fn odrive_node(f: &Frame) -> Option<u8> {
     (f.id <= 0x7FF && !f.extended && shaped).then_some((f.id >> 5) as u8)
 }
 
+/// Whether a frame is the emergency, TPDO1 or TPDO2 of a CiA 402 node already queried: its id (0x181 for node 1) can also read as an ODrive heartbeat of node 12 or as another vendor's frame, so the scan leaves it to the CANopen path.
+fn cia402_traffic(f: &Frame, queried: &BTreeSet<(&'static str, u8)>) -> bool {
+    queried.iter().any(|&(vendor, node)| {
+        vendor == "cia402"
+            && [EMCY, TPDO1, TPDO2]
+                .iter()
+                .any(|base| f.id == base + u32::from(node))
+    })
+}
+
 /// The codecs of the other vendors, strictest first: a frame belongs to the first that decodes it.
 struct Others {
     ak_servo: AkServo<IDS>,
@@ -354,6 +365,9 @@ pub fn scan<B: FrameBus>(
         let Some(f) = bus.recv(left)? else { break };
         frames += 1;
         bits += budget.wire_bits(&f);
+        if cia402_traffic(&f, &queried) {
+            continue;
+        }
         let found = if let Some(id) = rmd_node(&f) {
             ("rmd", id)
         } else if let Some(id) = canopen_node(&f, &queried) {
