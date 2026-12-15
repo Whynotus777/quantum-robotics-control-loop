@@ -107,7 +107,7 @@ impl HostLoad {
         )
     }
 
-    /// What the host did during the jog, in one line for a failure message, and whether it fits a host stall: exactly one wake of 1 ms or more, the thread runnable for under 1 ms, no steal or softirq ticks on any CPU (docs/jog-deadline-stalls.md). A failure that fits is the virtual CPU not running beneath the guest; one that does not is for the code to explain.
+    /// What the host did during the jog, in one line for a failure message, and whether it fits a host stall: [runner_stalled] (a wake over 1 ms, from the loop's release or a ppoll that woke late, with idle compute) without a second late release, the thread runnable for under 1 ms, no steal or softirq ticks on any CPU (docs/jog-deadline-stalls.md). A failure that fits is the virtual CPU not running beneath the guest; one that does not is for the code to explain.
     pub fn stall_brief(&self, before: &Self, timing: &StatsSummary) -> String {
         let gained = |a: &[u64], b: &[u64]| -> u64 {
             a.iter().zip(b).map(|(x, y)| x.saturating_sub(*y)).sum()
@@ -123,8 +123,11 @@ impl HostLoad {
             .zip(before.involuntary)
             .map(|(a, b)| a.saturating_sub(b));
         let late_wakes = timing.lateness.last().copied().unwrap_or(0);
-        let fits =
-            late_wakes == 1 && steal == 0 && softirq == 0 && run_delay_us.is_some_and(|d| d < 1000);
+        let fits = runner_stalled(timing)
+            && late_wakes <= 1
+            && steal == 0
+            && softirq == 0
+            && run_delay_us.is_some_and(|d| d < 1000);
         format!(
             "host: steal {steal} ticks, softirq {softirq} ticks, thread run delay {} us, involuntary switches {}, {late_wakes} wake(s) of 1 ms or more (worst {:.0} us): {}",
             run_delay_us.map_or("unknown".into(), |d| d.to_string()),
@@ -161,6 +164,38 @@ mod tests {
         }
     }
 
+    /// The stall inside a ppoll: no release was late (the loop's own histogram is clean), the poll woke 6.6 ms past its timeout.
+    fn ppoll_stall(wake_max_all_us: f64, control_us: f64) -> StatsSummary {
+        StatsSummary {
+            lateness: [403, 0, 0, 0, 0],
+            stage_max_us: [6855.0, control_us, 12.0],
+            wake_max_all_us,
+            ..StatsSummary::default()
+        }
+    }
+
+    #[test]
+    fn a_stall_inside_a_ppoll_fits_a_host_stall_and_a_slow_controller_or_a_short_wake_does_not() {
+        let before = load(10, 20, Some(1_000_000));
+        let after = || load(10, 20, Some(1_025_000));
+        let fits = after().stall_brief(&before, &ppoll_stall(6600.0, 3.0));
+        assert!(fits.contains("fits a host stall"), "{fits}");
+        assert!(
+            fits.contains("0 wake(s) of 1 ms or more (worst 6600 us)"),
+            "{fits}"
+        );
+        for (name, t) in [
+            ("compute ran long", ppoll_stall(6600.0, 80.0)),
+            ("no wake over 1 ms", ppoll_stall(900.0, 3.0)),
+        ] {
+            let brief = after().stall_brief(&before, &t);
+            assert!(
+                brief.contains("does NOT fit a host stall"),
+                "{name}: {brief}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_late_wake_with_idle_compute_is_the_runners() {
         let t = |control_us, wake_us| StatsSummary {
@@ -193,7 +228,6 @@ mod tests {
             ("run delay", verdict(load(10, 20, Some(6_000_000)), 1)),
             ("unknown run delay", verdict(load(10, 20, None), 1)),
             ("two late wakes", verdict(load(10, 20, Some(1_025_000)), 2)),
-            ("no late wake", verdict(load(10, 20, Some(1_025_000)), 0)),
         ] {
             assert!(
                 brief.contains("does NOT fit a host stall"),
