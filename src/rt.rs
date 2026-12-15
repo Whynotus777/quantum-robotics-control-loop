@@ -111,6 +111,11 @@ pub fn default_cpu() -> Option<usize> {
     sys::allowed_cpus().into_iter().max()
 }
 
+/// Pins the calling thread to 'cpu'; threads it spawns afterwards inherit the pin (used to keep simulated drives off the loop's CPU).
+pub fn pin_current_thread(cpu: usize) -> Result<(), String> {
+    sys::pin_to_cpu(cpu)
+}
+
 /// The second-highest allowed CPU, a default for the simulated drives so they never share the loop's.
 pub fn default_drive_cpu() -> Option<usize> {
     let mut cpus = sys::allowed_cpus();

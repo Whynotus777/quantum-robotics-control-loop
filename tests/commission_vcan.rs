@@ -59,7 +59,20 @@ impl Drop for Drives {
     }
 }
 
+/// Starts the simulated drives from a thread pinned to the drive CPU, so every thread they spawn inherits it and the jog keeps the highest CPU to itself.
 fn start(vendor: &str, ids: [u8; 3]) -> Drives {
+    let vendor = vendor.to_string();
+    std::thread::spawn(move || {
+        if let Some(cpu) = quantum_control_core::rt::default_drive_cpu() {
+            let _ = quantum_control_core::rt::pin_current_thread(cpu);
+        }
+        start_here(&vendor, ids)
+    })
+    .join()
+    .expect("start the simulated drives")
+}
+
+fn start_here(vendor: &str, ids: [u8; 3]) -> Drives {
     let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("open drive side");
     if vendor == "odrive" {
         return Drives::Odrive(SimOdrive::spawn(
