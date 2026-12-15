@@ -505,3 +505,18 @@ fn a_fault_report_behind_a_queue_is_returned_by_the_read_that_meets_it() {
         "the read that meets the fault ends there"
     );
 }
+
+#[test]
+fn the_sensor_counts_feedback_gaps_over_2_ms_by_arrival_stamp_and_keeps_the_latest() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    assert_eq!(sensor.feedback_gaps(), (0, None));
+    send_all(&mut drive, None);
+    sensor.read().unwrap();
+    thread::sleep(Duration::from_millis(6));
+    send_all(&mut drive, None);
+    sensor.read().unwrap();
+    let (count, latest) = sensor.feedback_gaps();
+    let (gap, ended) = latest.expect("a 6 ms gap was logged");
+    assert_eq!(count, N as u32, "one gap per joint");
+    assert!(gap >= Duration::from_millis(6) && ended <= Instant::now());
+}

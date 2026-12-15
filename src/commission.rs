@@ -522,6 +522,8 @@ struct Seen {
     backlog_max: Duration,
     /// Frames the reads took beyond their budget to get through a queue (see [CanSensor::leftover_frames]).
     leftover: u64,
+    /// Feedback gaps over 2 ms, by arrival stamp, and the latest (see [CanSensor::feedback_gaps]).
+    gaps: (u32, Option<(Duration, std::time::Instant)>),
 }
 
 impl Seen {
@@ -534,8 +536,16 @@ impl Seen {
             ),
             _ => "never".to_string(),
         };
+        let gaps = match self.gaps {
+            (0, _) | (_, None) => "no feedback gap over 2 ms between arrival stamps".to_string(),
+            (n, Some((gap, ended))) => format!(
+                "{n} feedback gap(s) over 2 ms between arrival stamps, the latest {:.1} ms long, ended by a frame that arrived {} before the last read",
+                gap.as_secs_f64() * 1e3,
+                ago(Some(ended))
+            ),
+        };
         format!(
-            "stale sensor: the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), a feedback frame sat at most {:.1} ms in the socket before it was read ({} frames read past the budget to drain queues), measured feedback period {period:?}",
+            "stale sensor: {gaps}; the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), a feedback frame sat at most {:.1} ms in the socket before it was read ({} frames read past the budget to drain queues), measured feedback period {period:?}",
             ago(self.feedback_at),
             ago(self.any_frame_at),
             self.backlog_max.as_secs_f64() * 1e3,
@@ -580,6 +590,7 @@ impl<B: FrameBus, C: JointCodec> SensorInput<1> for Spy<B, C> {
             feedback_at,
             any_frame_at: self.inner.any_frame_at(),
             leftover: self.inner.leftover_frames(),
+            gaps: self.inner.feedback_gaps(),
             backlog_max: seen
                 .backlog_max
                 .max(fresh.map_or(Duration::ZERO, |t| now.saturating_duration_since(t))),

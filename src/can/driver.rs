@@ -19,6 +19,8 @@ const FRAMES_PER_JOINT: usize = 4;
 const MAX_BACKLOG: Duration = Duration::from_millis(100);
 /// The most frames one read takes beyond its budget to get through what queued before it began: a socket's buffer holds a few hundred.
 const MAX_DRAIN: usize = 1024;
+/// The feedback gap from which a sensor starts to log: well past a 1 kHz drive's period and short of the 5 ms stale limit.
+const GAP_LOGGED: Duration = Duration::from_millis(2);
 
 /// What a drive fault does to the other axes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,6 +126,8 @@ pub struct CanSensor<B, C, const N: usize> {
     hb_lost: u64,
     /// Frames read beyond a read's budget because they queued before it began (see `read`).
     leftover: u64,
+    /// Gaps between a joint's consecutive feedback frames longer than [`GAP_LOGGED`], by their arrival stamps: how many, and the latest (its length and when the frame that ended it arrived).
+    gaps: (u32, Option<(Duration, Instant)>),
     /// When the read that last returned a drive fault began: fault reports stamped before it are repeats of that one.
     reported: Instant,
 }
@@ -180,6 +184,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             hb_lost: 0,
             leftover: 0,
             reported: now,
+            gaps: (0, None),
         }
     }
 
@@ -200,6 +205,11 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
     /// How many frames reads have taken beyond their budget to get through what queued before them: zero while the loop keeps up.
     pub fn leftover_frames(&self) -> u64 {
         self.leftover
+    }
+
+    /// The feedback gaps over [`GAP_LOGGED`] so far and the latest one with the arrival stamp of the frame that ended it: evidence of whether feedback was missing from the bus or only read late.
+    pub fn feedback_gaps(&self) -> (u32, Option<(Duration, Instant)>) {
+        self.gaps
     }
 
     /// When any frame last arrived (feedback, heartbeat or anything else): a drive side that has gone quiet entirely, not just one joint's feedback.
@@ -419,6 +429,10 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                     self.fresh |= 1 << joint;
                     self.ever |= 1 << joint;
                     self.tally.seen.fetch_or(1 << joint, Relaxed);
+                    let gap = at.saturating_duration_since(self.last_feedback[joint]);
+                    if self.ever & (1 << joint) != 0 && gap > GAP_LOGGED {
+                        self.gaps = (self.gaps.0 + 1, Some((gap, at)));
+                    }
                     self.last_feedback[joint] = self.last_feedback[joint].max(at);
                     self.bus_seen[joint] = Some(bus as u8);
                 }
