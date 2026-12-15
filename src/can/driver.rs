@@ -175,6 +175,12 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         self
     }
 
+    /// A new sample waits only for the joints in 'mask' (bit j for joint j); the others carry their latest feedback, judged by the health and feedback timeouts, so a drive that streams at its own slower rate does not pace the loop.
+    pub fn with_required(mut self, mask: u64) -> Self {
+        self.required = mask;
+        self
+    }
+
     /// Counts the bits of every frame read as bus `i` carries them under `budgets[i]` (exact stuffed length, the data phase of a CAN FD frame at the data rate), not as worst-case classic frames.
     pub fn with_budgets(mut self, budgets: Vec<BusBudget>) -> Self {
         self.budgets = budgets;

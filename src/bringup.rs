@@ -334,6 +334,17 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
 }
 
 /// Streams the plan through 'codec' (armed in position mode) from where the axes are, under the supervisor.
+/// The joints whose feedback paces the move: all of them on a one-vendor rig; on a mixed rig only the CiA 402 joints, which answer every SYNC the loop sends, while ODrives stream at their own estimate rate (5 ms on the bench sim) and would hold a 1 kHz loop to it, stretching the host heartbeat and RPDO gaps the CiA 402 drives watch. The others' latest feedback is used and fails closed after the feedback timeout.
+fn paced_by(layout: &Layout) -> u64 {
+    let joints = &layout.joints[..AXES];
+    if joints.iter().all(|j| j.vendor == joints[0].vendor) {
+        return u64::MAX;
+    }
+    (0..AXES)
+        .filter(|&j| joints[j].vendor == Vendor::Cia402)
+        .fold(0, |m, j| m | (1 << j))
+}
+
 fn follow<C: JointCodec + Clone>(
     cfg: &Config,
     homed: &[Option<f64>; AXES],
@@ -356,6 +367,7 @@ fn follow<C: JointCodec + Clone>(
     let faults = JointFaults::default();
     let inner =
         CanSensor::<_, _, AXES>::sharded(sensor_buses, codec.clone(), Duration::from_millis(50))
+            .with_required(paced_by(&cfg.layout))
             .with_feedback_timeout(Duration::from_millis(50))
             .with_fault_policy(FaultPolicy::AxisGroups([0, 1, 2]), faults.clone())
             .observe();
