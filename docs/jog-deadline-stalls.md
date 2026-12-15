@@ -58,3 +58,11 @@ Main run 49477559738 (d1770ea) went red twice in the demo job on a runner that p
 ## Round 76: a stale-sensor stop names the side that stalled, and is retried only if the feedback came back
 
 Run 18 of main run 49477559738 (StaleSensor, feedback 7.0 ms old, any frame 0.5 ms old, wake jitter 95 us) said nothing about which side stalled. The sensor spy now also keeps the longest a joint's feedback frame sat between its kernel arrival stamp (on vcan that is the drive sim's send) and the read that returned it. The stop line names the loop/runner side when a frame waited 1 ms or more or the timing shows a runner stall ('runner_stalled'), and otherwise the drive sim/bus side (the loop read promptly and the frames were not there). After the stop the jog listens 100 ms for the joint's feedback: if it comes back the stop is tagged "stall ended" and the jog is run again; a drive that stays silent is a fault and is not retried. 'stall_brief' also uses 'runner_stalled', so a stall inside a ppoll is labelled "fits a host stall".
+
+## Round 82: the 90 ms "backlog" in a StaleSensor jog stop
+
+Run 49497862612 (r81), run 9 of the 20x vcan demo: two jog attempts stopped with StaleSensor, the third passed. The report said a feedback frame sat up to 90 ms in the socket, with no host stall.
+
+- What the log shows at the stop: the last read was current (a frame of any kind 0.5 ms old) while the newest feedback frame was 7.7 ms old. The read was not late; the feedback frames were not there. The 90 ms is most likely the first reads of the settle, after the 150 ms trip check that leaves the socket unread, so the report's "loop side stalled" label came from that harmless first read. Not proven: no run has been reproduced.
+- The read itself did have a real weakness: it took a fixed budget of frames (4 per joint), so after any idle stretch or stall it built the sample from the oldest queued frames, one cycle at a time. It now keeps reading while the frames it gets were queued before it began (at most 1024 past the budget), so the sample is from the newest frames and the "sat in the socket" figure measures only real lag. `CanSensor::leftover_frames` counts them and the stop report prints it.
+- Side finding: the ODrive axis-error test used to pass because the loop read the error late; with the drain it sees it at once.

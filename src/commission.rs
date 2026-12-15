@@ -520,6 +520,8 @@ struct Seen {
     any_frame_at: Option<std::time::Instant>,
     /// The longest a joint's feedback frame sat between its kernel arrival stamp (the drive sim's send, on vcan) and the read that returned it: the loop's own lag.
     backlog_max: Duration,
+    /// Frames the reads took beyond their budget to get through a queue (see [CanSensor::leftover_frames]).
+    leftover: u64,
 }
 
 impl Seen {
@@ -533,10 +535,11 @@ impl Seen {
             _ => "never".to_string(),
         };
         format!(
-            "stale sensor: the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), a feedback frame sat at most {:.1} ms in the socket before it was read, measured feedback period {period:?}",
+            "stale sensor: the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), a feedback frame sat at most {:.1} ms in the socket before it was read ({} frames read past the budget to drain queues), measured feedback period {period:?}",
             ago(self.feedback_at),
             ago(self.any_frame_at),
-            self.backlog_max.as_secs_f64() * 1e3
+            self.backlog_max.as_secs_f64() * 1e3,
+            self.leftover
         )
     }
 
@@ -576,6 +579,7 @@ impl<B: FrameBus, C: JointCodec> SensorInput<1> for Spy<B, C> {
             read_at: Some(now),
             feedback_at,
             any_frame_at: self.inner.any_frame_at(),
+            leftover: self.inner.leftover_frames(),
             backlog_max: seen
                 .backlog_max
                 .max(fresh.map_or(Duration::ZERO, |t| now.saturating_duration_since(t))),

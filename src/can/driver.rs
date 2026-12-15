@@ -17,6 +17,8 @@ const FRAMES_PER_JOINT: usize = 4;
 /// How far behind the clock silence is judged while frames wait unread: a host that resumes with a backlog is not blamed on
 /// the drives for what it has not read yet, but one more than this far behind is no longer given the benefit.
 const MAX_BACKLOG: Duration = Duration::from_millis(100);
+/// The most frames one read takes beyond its budget to get through what queued before it began: a socket's buffer holds a few hundred.
+const MAX_DRAIN: usize = 1024;
 
 /// What a drive fault does to the other axes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -120,6 +122,8 @@ pub struct CanSensor<B, C, const N: usize> {
     tally: BringupTally,
     /// Joints counted as having lost their heartbeat and not heard from since.
     hb_lost: u64,
+    /// Frames read beyond a read's budget because they queued before it began (see `read`).
+    leftover: u64,
 }
 
 /// Observations kept per read; later ones are dropped.
@@ -172,6 +176,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             observing: false,
             tally: BringupTally::default(),
             hb_lost: 0,
+            leftover: 0,
         }
     }
 
@@ -187,6 +192,11 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             .filter(|&j| self.ever & (1 << j) != 0)
             .map(|j| self.last_feedback[j])
             .max()
+    }
+
+    /// How many frames reads have taken beyond their budget to get through what queued before them: zero while the loop keeps up.
+    pub fn leftover_frames(&self) -> u64 {
+        self.leftover
     }
 
     /// When any frame last arrived (feedback, heartbeat or anything else): a drive side that has gone quiet entirely, not just one joint's feedback.
@@ -359,9 +369,12 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
         self.last_read = started;
         let mut drained = false;
         self.observed_len = 0;
-        for _ in 0..FRAMES_PER_JOINT * N {
+        // A read takes its budget of frames, then keeps going while the frames it gets were queued before it began: after
+        // a stall or an idle stretch of the loop the sample is built from the newest of them, not from the oldest four.
+        let (budget, mut taken, mut newest) = (FRAMES_PER_JOINT * N, 0usize, started);
+        while taken < budget || (newest < started && taken < budget + MAX_DRAIN) {
             let needed = self.needed();
-            let wait = if self.fresh & needed == needed {
+            let wait = if taken >= budget || self.fresh & needed == needed {
                 Duration::ZERO
             } else {
                 deadline.saturating_duration_since(self.now())
@@ -371,6 +384,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 drained = true;
                 break;
             };
+            taken += 1;
+            newest = at;
+            self.leftover += u64::from(taken > budget);
             self.horizon[bus] = self.horizon[bus].max(at);
             self.last_frame = self.last_frame.max(Some(at));
             self.bits += bits_on(&self.budgets, bus, &frame);

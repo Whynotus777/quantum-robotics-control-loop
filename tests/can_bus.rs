@@ -294,7 +294,8 @@ fn an_odrive_axis_error_trips_the_loop_estop_and_sends_one_odrive_estop_per_node
     let mut axes = hub.endpoint();
     let feeder = thread::spawn(move || {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(500) {
+        // 300 ms of feeding, so the drive's own queue (1024 frames) still holds the e-stop frames when the test reads them.
+        while start.elapsed() < Duration::from_millis(300) {
             // Axis 1 reports the error after 200 ms of healthy operation.
             let error = |node| {
                 if node == 1 && start.elapsed() > Duration::from_millis(200) {
@@ -365,4 +366,63 @@ fn the_sensor_reports_when_its_newest_frame_arrived_not_when_it_was_read() {
         "frames at {at:?}, sample at {:?}",
         s.captured_at
     );
+}
+
+/// A drive's feedback with joint 0 at 'step' millirad, the other joints held.
+fn ramp_step(drive: &mut MemBus, step: usize) {
+    for (j, held) in POSITIONS.into_iter().enumerate() {
+        let position_rad = if j == 0 { step as f64 * 1e-3 } else { held };
+        let fb = JointFeedback {
+            position_rad,
+            velocity_rad_s: 0.0,
+            torque_nm: 0.0,
+        };
+        drive.send(&GenericV1.encode_feedback(j, &fb)).unwrap();
+    }
+}
+
+#[test]
+fn a_read_after_an_idle_stretch_takes_the_newest_frames_not_the_oldest_four() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    for step in 0..100 {
+        ramp_step(&mut drive, step);
+    }
+    thread::sleep(Duration::from_millis(2));
+    let s = sensor.read().unwrap();
+    assert!(
+        (s.values[0] - 0.099).abs() < 1e-3,
+        "the sample is from step {:.0} of 100, the queue's oldest frames",
+        s.values[0] * 1e3
+    );
+    assert_eq!(sensor.leftover_frames(), 300 - 12);
+    // A frame stamped after the read began is not drained: a loop that keeps up reads exactly its budget.
+    ramp_step(&mut drive, 100);
+    sensor.read().unwrap();
+    assert_eq!(sensor.leftover_frames(), 300 - 12);
+}
+
+#[test]
+#[ignore = "wall-clock: runs in the real-time job"]
+fn feedback_that_stops_after_a_queue_was_drained_still_trips_the_stale_sensor_estop_in_time() {
+    let (mut sensor, mut motor, mut drive, hub) = rig();
+    for step in 0..100 {
+        ramp_step(&mut drive, step);
+    }
+    let alive = Arc::new(AtomicBool::new(true));
+    let feeder = spawn_drive(hub.endpoint(), alive.clone());
+    let cut = thread::spawn({
+        let alive = alive.clone();
+        move || {
+            thread::sleep(Duration::from_millis(200));
+            alive.store(false, Ordering::SeqCst);
+        }
+    });
+    let (report, _) = run(800, &mut sensor, &mut motor);
+    feeder.join().unwrap();
+    cut.join().unwrap();
+    assert!(sensor.leftover_frames() > 0, "the queue was drained");
+    assert_eq!(report.estop_reason, Some(EstopReason::StaleSensor));
+    // 200 Hz: the cable is cut at cycle 40 and the sensor timeout is 50 ms (10 cycles); 20 cycles of slack for a busy host.
+    let cycle = report.estop_cycle.unwrap();
+    assert!((40..=70).contains(&cycle), "e-stop at cycle {cycle}");
 }

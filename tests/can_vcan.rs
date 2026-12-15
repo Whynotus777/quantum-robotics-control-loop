@@ -315,3 +315,43 @@ fn ak_servo_joints_track_position_speed_and_torque_over_vcan() {
     let t = common::track(sensor_bus, commander, drive, codec);
     common::assert_tracked(&t, 0.05, 0.07);
 }
+
+/// What the jog's first read met when 90 ms of feedback had queued during its trip check: the oldest frames instead of the newest, which the stale-sensor limit then judged.
+#[test]
+#[ignore = "needs a vcan interface: run scripts/run_vcan.sh"]
+fn frames_queued_on_a_real_socket_before_a_read_are_drained_to_the_newest_and_a_frozen_feed_still_fails(
+) {
+    let mut drive = bus(&[]);
+    let mut sensor = CanSensor::<_, _, 1>::new(
+        bus(&[RxFilter {
+            id: 0x140,
+            mask: 0x7C0,
+        }]),
+        GenericV1,
+        Duration::from_millis(5),
+    )
+    .with_feedback_timeout(Duration::from_millis(20));
+    for step in 0..150 {
+        let fb = JointFeedback {
+            position_rad: step as f64 * 1e-3,
+            velocity_rad_s: 0.0,
+            torque_nm: 0.0,
+        };
+        drive.send(&GenericV1.encode_feedback(0, &fb)).unwrap();
+    }
+    thread::sleep(Duration::from_millis(5));
+    let s = sensor.read().unwrap();
+    assert!(
+        (s.values[0] - 0.149).abs() < 1e-3,
+        "the sample is from step {:.0} of 150: the oldest frames of the queue",
+        s.values[0] * 1e3
+    );
+    assert!(
+        sensor.leftover_frames() >= 100,
+        "drained {} past the budget",
+        sensor.leftover_frames()
+    );
+    // The feed has stopped for good: the next read, 60 ms on, is past the 20 ms limit and fails.
+    thread::sleep(Duration::from_millis(60));
+    assert!(sensor.read().is_err(), "a frozen feed was read as healthy");
+}
