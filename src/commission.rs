@@ -49,6 +49,14 @@ const JOG_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// A jog that moves the joint less than this proved nothing (the plan asks for 0.05 rad; the real-time vcan run moves 0.017).
 const MIN_JOG_RAD: f64 = 0.01;
 
+/// Said in a jog's stop message when [crate::hostload::runner_stalled] holds, and what lets a jog stopped by missed deadlines be run again where SCHED_FIFO is granted.
+const RUNNER_STALL: &str = "runner-side stall (control stage under 50 us, a wake over 1 ms)";
+
+/// Whether a failed jog attempt is run again: a stop by missed deadlines always where SCHED_FIFO is not granted, and where it is only when the attempt showed a runner stall; a controller-side miss (compute ran long, no late wake) and every other stop is a fault and is not retried.
+fn retry_jog(result: &Result<String, String>, fifo: bool) -> bool {
+    matches!(result, Err(e) if e.contains("DeadlineMisses") && (!fifo || e.contains(RUNNER_STALL)))
+}
+
 pub const SCHEMA: &str = "control.commission/1";
 
 /// Where commissioning runs: a real interface, or a simulated bus on virtual time.
@@ -634,7 +642,7 @@ struct Jog<'a, S: Site> {
 }
 
 impl<S: Site> Visit<1> for Jog<'_, S> {
-    /// A fallback for hosts without real-time scheduling only: there a jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run again after a pause, up to [JOG_ATTEMPTS] times, so one burst of host load does not fail a healthy drive, and the report says which attempt passed. Where SCHED_FIFO is granted a missed deadline is a real fault and the jog is tried once.
+    /// A jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run again after a pause, up to [JOG_ATTEMPTS] times, so one burst of host load does not fail a healthy drive, and the report says which attempt passed. Where SCHED_FIFO is not granted every missed-deadline stop is retried; where it is, only one whose timing shows a runner stall ([retry_jog]), so a controller-side miss still fails the jog.
     fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
         let clock = self.site.clock();
         let mut result = self.attempt(codec.clone(), &pre);
@@ -645,13 +653,9 @@ impl<S: Site> Visit<1> for Jog<'_, S> {
             }
         };
         report(1, &result);
-        let attempts = if crate::rt::enter_once().fifo.is_ok() {
-            1
-        } else {
-            JOG_ATTEMPTS
-        };
-        for n in 2..=attempts {
-            if !matches!(&result, Err(e) if e.contains("DeadlineMisses")) {
+        let fifo = crate::rt::enter_once().fifo.is_ok();
+        for n in 2..=JOG_ATTEMPTS {
+            if !retry_jog(&result, fifo) {
                 break;
             }
             clock.sleep_until(clock.now() + JOG_RETRY_PAUSE, Duration::ZERO);
@@ -779,6 +783,11 @@ impl<S: Site> Jog<'_, S> {
             "moved {:.3} rad at most inside a {} rad window, decel {decel:.2} against {} rad/s^2",
             out.peak_excursion_rad, o.window_rad, o.decel_rad_s2
         );
+        if out.estop_reason == Some(crate::safety::EstopReason::DeadlineMisses)
+            && crate::hostload::runner_stalled(&out.timing)
+        {
+            host += &format!("; {RUNNER_STALL}");
+        }
         if out.estop_reason == Some(crate::safety::EstopReason::StaleSensor) {
             host += &format!("; {}", seen.lock().expect("seen").brief(feedback.period()));
         }
@@ -1640,6 +1649,34 @@ mod tests {
             reader.quiet_for(t0 - Duration::from_millis(1)),
             Duration::ZERO
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_controller_side_deadline_miss_is_not_retried_and_a_runner_stall_is() {
+        let miss = |why: &str| {
+            Err::<String, String>(format!(
+                "stopped (Some(DeadlineMisses)) after moved 0.022 rad{why}"
+            ))
+        };
+        let runner = miss(&format!("; {RUNNER_STALL}"));
+        let controller = miss("; host: 0 wake(s) of 1 ms or more");
+        assert!(retry_jog(&runner, true));
+        assert!(
+            !retry_jog(&controller, true),
+            "SCHED_FIFO granted: the controller's miss is a fault"
+        );
+        assert!(
+            retry_jog(&controller, false),
+            "no SCHED_FIFO: any missed deadline is the host's"
+        );
+        let stale = Err::<String, String>(format!("stopped (Some(StaleSensor)); {RUNNER_STALL}"));
+        assert!(!retry_jog(&stale, true) && !retry_jog(&stale, false));
+        assert!(!retry_jog(&Ok("moved".into()), false));
     }
 }
 

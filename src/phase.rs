@@ -33,7 +33,7 @@ pub struct Summary {
     worst: [u64; 5],
     /// Cycles that took more than 70%, 90% and 100% of the period, and all cycles.
     util: [u64; 4],
-    /// Waits that ran out their timeout and then woke late: the worst lateness (ns) and how many were over [OVERRUN_NS].
+    /// Waits that ran out their timeout and then woke late: the worst lateness (ns) and how many were later than [OVERRUN_NS].
     wait_late_max_ns: u64,
     wait_overruns: u64,
 }
@@ -52,8 +52,9 @@ pub fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// A timed-out wait woke this much past its timeout (ns) before it counts as an overrun: the lateness histogram's first edge.
-pub const OVERRUN_NS: u64 = crate::stats::LATENESS_EDGES_NS[0];
+/// A timed-out wait woke this much past its timeout (ns) before it counts as an overrun: the histogram's last edge, 1 ms. Every ppoll that times out wakes a little late (CI runners: 20 to 70 us at worst over a 1.8k-cycle jog), so a lower line counts almost every cycle (1400 to 1870 of 1826 at 10 us); the runner stalls that stop a jog were 1 ms to 6.8 ms.
+pub const OVERRUN_NS: u64 =
+    crate::stats::LATENESS_EDGES_NS[crate::stats::LATENESS_EDGES_NS.len() - 1];
 
 /// Records that a wait with 'timeout' ran 'took' before it returned empty-handed: a wake past the timeout is a stall of the runner, which the loop's own release lateness does not see when it happens inside the wait.
 pub fn wait_timed_out(timeout: Duration, took: Duration) {

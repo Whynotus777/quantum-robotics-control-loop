@@ -3,6 +3,15 @@
 use crate::report::{arr, epoch_s};
 use crate::stats::StatsSummary;
 
+/// A stop is the runner's when the loop's own compute (control and safety stage) stayed under this and a wake was later than [RUNNER_WAKE_US]: the time went to waiting, not to work.
+const RUNNER_COMPUTE_US: f64 = 50.0;
+const RUNNER_WAKE_US: f64 = 1000.0;
+
+/// Whether a jog's timing shows the runner stalling rather than the controller running long: control stage max under 50 us and a worst wake (the loop's release lateness or a ppoll that woke past its timeout) over 1 ms.
+pub fn runner_stalled(timing: &StatsSummary) -> bool {
+    timing.stage_max_us[1] < RUNNER_COMPUTE_US && timing.wake_max_all_us > RUNNER_WAKE_US
+}
+
 /// One reading of the counters, one entry per CPU.
 pub struct HostLoad {
     steal_ticks: Vec<u64>,
@@ -150,6 +159,21 @@ mod tests {
             wake_max_all_us: 5813.0,
             ..StatsSummary::default()
         }
+    }
+
+    #[test]
+    fn only_a_late_wake_with_idle_compute_is_the_runners() {
+        let t = |control_us, wake_us| StatsSummary {
+            stage_max_us: [6855.0, control_us, 12.0],
+            wake_max_all_us: wake_us,
+            ..StatsSummary::default()
+        };
+        assert!(runner_stalled(&t(3.0, 6600.0)));
+        assert!(
+            !runner_stalled(&t(80.0, 6600.0)),
+            "compute ran long: the controller's"
+        );
+        assert!(!runner_stalled(&t(3.0, 900.0)), "no wake over 1 ms");
     }
 
     #[test]

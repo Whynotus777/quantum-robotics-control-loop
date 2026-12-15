@@ -92,9 +92,11 @@ fn a_wait_that_wakes_past_its_timeout_is_counted_and_reaches_the_wake_metric() {
     use quantum_control_core::phase::wait_timed_out;
     use quantum_control_core::stats::LoopStats;
     reset();
-    // On time (10 us over is the histogram's first edge, not over it), then a 250 us wait that took 6.8 ms: the runner stalled inside the poll.
-    wait_timed_out(Duration::from_micros(250), Duration::from_micros(260));
+    // Normal timeouts wake a little late (60 us, then 1 ms exactly: neither is over the 1 ms line), then a 250 us wait that took 6.8 ms: the runner stalled inside the poll.
+    wait_timed_out(Duration::from_micros(250), Duration::from_micros(310));
+    wait_timed_out(Duration::from_micros(250), Duration::from_micros(1250));
     assert_eq!(summary().wait_overruns(), 0);
+    assert_eq!(summary().wait_late_max_us(), 1000.0);
     wait_timed_out(Duration::from_micros(250), Duration::from_micros(6800));
     let s = summary();
     assert_eq!(s.wait_overruns(), 1);
