@@ -166,3 +166,57 @@ fn a_layout_selects_the_gated_joints_and_must_describe_exactly_the_run_nodes() {
     );
     assert_eq!(failed.err(), Some((0, Failure::Timeout)));
 }
+
+/// A drive that keeps reporting 'error' in its heartbeat until 'clears_after' has passed since it heard the clear (never, for None).
+fn latched_drive(
+    mut bus: quantum_control_core::can::mem::MemBus,
+    clears_after: Option<std::time::Duration>,
+) -> std::thread::JoinHandle<()> {
+    use quantum_control_core::can::odrive::{encode_heartbeat, AxisState, ESTOP_REQUESTED};
+    use quantum_control_core::can::FrameBus;
+    use std::time::{Duration, Instant};
+    let clear = quantum_control_core::can::ODrive::<1>::new([1])
+        .unwrap()
+        .clear_errors(0);
+    std::thread::spawn(move || {
+        let (mut heard, end) = (None::<Instant>, Instant::now() + Duration::from_millis(800));
+        while Instant::now() < end {
+            if let Ok(Some(f)) = bus.recv(Duration::from_millis(10)) {
+                if f.id == clear.id && heard.is_none() {
+                    heard = Some(Instant::now());
+                }
+            }
+            let cleared = heard
+                .zip(clears_after)
+                .is_some_and(|(t, d)| t.elapsed() >= d);
+            let error = if cleared { 0 } else { ESTOP_REQUESTED };
+            let _ = bus.send(&encode_heartbeat(1, error, AxisState::Idle));
+        }
+    })
+}
+
+#[test]
+fn the_index_search_waits_until_the_drive_confirms_its_latched_estop_is_cleared() {
+    use quantum_control_core::can::odrive_index::clear_errors_confirmed;
+    use quantum_control_core::can::{mem::MemHub, ODrive};
+    use std::time::{Duration, Instant};
+    let hub = MemHub::new();
+    let codec = ODrive::<1>::new([1]).unwrap();
+    // Slower than the fixed 30 ms pause the stage used to take.
+    let drive = latched_drive(hub.endpoint(), Some(Duration::from_millis(120)));
+    let t = Instant::now();
+    clear_errors_confirmed(&codec, &mut hub.endpoint(), Duration::from_millis(500))
+        .expect("cleared");
+    assert!(
+        t.elapsed() >= Duration::from_millis(120),
+        "{:?}",
+        t.elapsed()
+    );
+    drive.join().unwrap();
+
+    let drive = latched_drive(hub.endpoint(), None);
+    let e = clear_errors_confirmed(&codec, &mut hub.endpoint(), Duration::from_millis(300))
+        .expect_err("a drive that never clears");
+    assert!(e.contains("0x2000000"), "{e}");
+    drive.join().unwrap();
+}

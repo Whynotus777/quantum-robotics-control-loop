@@ -106,6 +106,42 @@ impl IndexSearch {
     }
 }
 
+/// Clears the axis's latched errors (commissioning's e-stop drill leaves ESTOP_REQUESTED) and waits for a heartbeat that reports none, resending the clear every 50 ms: a drive whose e-stop is still latched refuses the index search, so the search starts only once the clear is confirmed.
+pub fn clear_errors_confirmed<B: FrameBus>(
+    codec: &ODrive<1>,
+    bus: &mut B,
+    timeout: Duration,
+) -> Result<(), String> {
+    let node = codec.nodes()[0];
+    let start = Instant::now();
+    let (mut sent, mut last): (Option<Instant>, Option<u32>) = (None, None);
+    while start.elapsed() < timeout {
+        if sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
+            bus.send(&codec.clear_errors(0))
+                .map_err(|e| e.kind.to_string())?;
+            sent = Some(Instant::now());
+        }
+        let frame = bus
+            .recv(Duration::from_millis(5))
+            .map_err(|e| e.kind.to_string())?;
+        match frame.as_ref().and_then(decode_heartbeat) {
+            Some((n, 0, _)) if n == node => return Ok(()),
+            Some((n, error, _)) if n == node => last = Some(error),
+            _ => {}
+        }
+    }
+    Err(match last {
+        Some(e) => format!(
+            "the axis still reports error {e:#x} {} ms after the clear",
+            timeout.as_millis()
+        ),
+        None => format!(
+            "no heartbeat within {} ms of the clear",
+            timeout.as_millis()
+        ),
+    })
+}
+
 /// Gates 'codec' on the joints in 'index_joints' (bit i is joint i) and runs their searches one after another before any position move; the first failure stops there with the joint's index and leaves every searched axis idle.
 pub fn home_by_index<B: FrameBus, const N: usize>(
     codec: ODrive<N>,

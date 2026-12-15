@@ -8,7 +8,7 @@ use super::layout::{Joint, Layout, Vendor};
 use super::odrive::AxisState;
 use super::odrive::ODrive;
 use super::odrive_endpoints::{iq_rate_from_flat, read_version, resolve_flat};
-use super::odrive_index::home_by_index;
+use super::odrive_index::{clear_errors_confirmed, home_by_index};
 use super::socket::{RxFilter, SocketBus};
 use super::{CanMotor, CanSensor, ControlMode, FrameBus, JointCodec};
 use crate::clock::SystemClock;
@@ -102,9 +102,8 @@ fn home_one(iface: &str, j: &Joint, iq: Option<Iq>) -> Result<(String, f64, f64)
             let before = position(iface, codec)?;
             let mut bus = SocketBus::open(iface, &any).map_err(|e| e.to_string())?;
             // Commissioning's e-stop drill leaves the e-stop latched; the search is refused until it is cleared.
-            bus.send(&codec.clear_errors(0))
-                .map_err(|e| e.kind.to_string())?;
-            std::thread::sleep(Duration::from_millis(30));
+            clear_errors_confirmed(&codec, &mut bus, Duration::from_secs(1))
+                .map_err(|e| format!("the latched e-stop did not clear: {e}"))?;
             home_by_index(codec, 1, &mut bus, j.setup.index_timeout())
                 .map_err(|(_, why)| format!("no encoder index: {why}"))?;
             Ok((
