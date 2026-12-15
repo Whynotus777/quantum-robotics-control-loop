@@ -39,6 +39,7 @@ fn main() -> ExitCode {
             stall_after_stop: std::time::Duration::from_secs_f64(
                 number(&args, "--stall-after-stop-ms", 0.0)? / 1e3,
             ),
+            trace_ramp: args.iter().any(|a| a == "--trace-ramp"),
             allow_limits: args.iter().any(|a| a == "--bringup-allow-limits"),
             verify_estop: args.iter().any(|a| a == "--verify-estop"),
             estop_window: std::time::Duration::from_secs_f64(

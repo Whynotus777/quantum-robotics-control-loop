@@ -170,6 +170,8 @@ pub struct Options {
     pub estop_silence: Duration,
     /// A test hook: the safe-stop drill sleeps this long once, right after the stop is ordered, to prove the verdict survives a host stall (zero in use).
     pub stall_after_stop: Duration,
+    /// Print the safe-stop ramp's first steps (stderr), to show which branch each took.
+    pub trace_ramp: bool,
 }
 
 impl Default for Options {
@@ -189,6 +191,7 @@ impl Default for Options {
             estop_window: Duration::from_secs(15),
             estop_silence: Duration::from_millis(500),
             stall_after_stop: Duration::ZERO,
+            trace_ramp: false,
         }
     }
 }
@@ -834,6 +837,7 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             },
             shared.clone(),
         )
+        .with_ramp_trace(o.trace_ramp)
         .with_safe_stop(limits)?;
 
         let budget = (6.0 * o.hz) as usize;

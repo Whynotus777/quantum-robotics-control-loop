@@ -127,6 +127,8 @@ pub struct Shared<const N: usize> {
     position_mode: AtomicU64,
     /// A new measurement has been read since the safe stop last stepped.
     fresh: std::sync::atomic::AtomicBool,
+    /// When the newest fresh measurement was captured, in ns since 'start'.
+    measured_at: AtomicU64,
 }
 
 impl<const N: usize> Shared<N> {
@@ -154,6 +156,7 @@ impl<const N: usize> Shared<N> {
             holding: AtomicU64::new(0),
             position_mode: AtomicU64::new(0),
             fresh: std::sync::atomic::AtomicBool::new(true),
+            measured_at: AtomicU64::new(0),
         })
     }
 
@@ -401,6 +404,8 @@ where
         let fresh = self.sequence != Some(s.sequence);
         self.sequence = Some(s.sequence);
         if fresh {
+            let at = s.captured_at.saturating_duration_since(self.shared.start);
+            self.shared.measured_at.store(at.as_nanos() as u64, Relaxed);
             self.shared.fresh.store(true, Relaxed);
         }
         self.stale = if fresh { 0 } else { self.stale + 1 };
@@ -472,8 +477,9 @@ pub struct ObservedMotor<M, const N: usize> {
     ramp: Option<Ramp<N>>,
     engaged: bool,
     stopped: bool,
-    /// When the safe-stop ramp last stepped, so a stalled host reads its deceleration over the time that passed.
-    stepped: Option<Instant>,
+    /// 'measured_at' of the measurement the ramp last stepped on, so the time between two measurements is the sensor's, not the loop's.
+    seen_at: u64,
+    trace_ramp: bool,
     last: [f64; N],
     faults: Option<JointFaults>,
 }
@@ -493,10 +499,17 @@ impl<M, const N: usize> ObservedMotor<M, N> {
             ramp: None,
             engaged: false,
             stopped: false,
-            stepped: None,
+            seen_at: 0,
+            trace_ramp: false,
             last: [0.0; N],
             faults: None,
         }
+    }
+
+    /// Makes the safe-stop ramp print its first steps (see [Ramp::traced]).
+    pub fn with_ramp_trace(mut self, on: bool) -> Self {
+        self.trace_ramp = on;
+        self
     }
 
     /// Arms the coordinated safe stop with the per-joint deceleration limits.
@@ -529,7 +542,6 @@ impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for ObservedMotor<M, N> {
                     faults.clear();
                 }
                 self.ramp = None;
-                self.stepped = None;
                 self.engaged = false;
                 self.stopped = false;
             }
@@ -539,19 +551,25 @@ impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for ObservedMotor<M, N> {
             (Some(limits), Some((joint, trigger))) => {
                 let velocity = Shared::load(&self.shared.velocity);
                 let position = Shared::load(&self.shared.position);
-                let ramp = self
-                    .ramp
-                    .get_or_insert_with(|| Ramp::start(limits, &self.last, &velocity, &position));
-                let fresh = self.shared.fresh.swap(false, Relaxed);
-                let now = Instant::now();
-                let lapsed = self.stepped.replace(now).map_or(1.0, |at| {
-                    now.duration_since(at).as_secs_f64() / limits.period_s
+                let measured_at = self.shared.measured_at.load(Relaxed);
+                let (last, trace) = (&self.last, self.trace_ramp);
+                let ramp = self.ramp.get_or_insert_with(|| {
+                    self.seen_at = measured_at;
+                    Ramp::start(limits, last, &velocity, &position).traced(trace)
                 });
+                let fresh = self.shared.fresh.swap(false, Relaxed);
+                let interval = if fresh {
+                    let gap = measured_at
+                        .saturating_sub(std::mem::replace(&mut self.seen_at, measured_at));
+                    gap as f64 / (limits.period_s * 1e9)
+                } else {
+                    0.0
+                };
                 let (ramped, at_rest) = ramp.step(
                     limits,
                     &velocity,
                     fresh,
-                    lapsed,
+                    interval,
                     self.shared.faulted.load(Relaxed),
                 );
                 out = ramped;

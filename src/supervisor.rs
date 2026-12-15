@@ -12,8 +12,10 @@ const TORQUE_BUILD: f64 = 28.0;
 /// Torque-mode stop: the share of the limit the torque aims for, leaving room for feedback quantization and drive lag.
 const TORQUE_SHARE: f64 = 0.99;
 const TORQUE_GAIN: f64 = 0.52;
-/// Torque-mode stop: a step this many periods after the last is a host stall, across which no deceleration is read.
+/// Torque-mode stop: a fresh measurement that arrived this many periods later than the steps since the last one account for crossed a host stall, and no deceleration is read across it.
 const STALL_PERIODS: f64 = 3.0;
+/// A traced ramp prints this many steps from the stop.
+const TRACE_STEPS: usize = 40;
 
 /// Per joint: how hard it may decelerate, the mode its command is in and, for torque mode, its inertia.
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +57,7 @@ pub struct Ramp<const N: usize> {
     tick: usize,
     /// Per torque joint, the most the ramp may command either way: its braking limit, or the torque it was already commanding if that is larger.
     ceiling: [f64; N],
+    traced: bool,
 }
 
 impl<const N: usize> Ramp<N> {
@@ -81,16 +84,23 @@ impl<const N: usize> Ramp<N> {
             ceiling: std::array::from_fn(|j| {
                 (limits.inertia_kg_m2[j] * limits.decel_rad_s2[j]).max(last_command[j].abs())
             }),
+            traced: false,
         }
     }
 
-    /// One period of the ramp ('lapsed': the control periods of wall time since the previous step, one on pace and more after a host stall that the held torque braked through, so the deceleration is read over the time that passed; 'fresh': the measured velocities are new since the last period, which a drive that reports slower than the loop only is on some periods): the command for every joint in its own mode, and whether all are at rest (reference at zero and measured speed below [STILL_RAD_S]); the joints in 'faulted' (bit i is joint i) report nothing to judge by and their own drive stops them, so they do not count.
+    /// Prints one line per torque joint for the first steps from the stop (stderr), for a drill that has to show which branch a step took.
+    pub fn traced(mut self, on: bool) -> Self {
+        self.traced = on;
+        self
+    }
+
+    /// One period of the ramp ('interval': when 'fresh', the control periods between the arrival of this measurement and of the last one, from the sensor's own clock, zero when unknown, so a stalled or stale reading is told by time and not by counting steps; 'fresh': the measured velocities are new since the last period, which a drive that reports slower than the loop only is on some periods): the command for every joint in its own mode, and whether all are at rest (reference at zero and measured speed below [STILL_RAD_S]); the joints in 'faulted' (bit i is joint i) report nothing to judge by and their own drive stops them, so they do not count.
     pub fn step(
         &mut self,
         limits: &Limits<N>,
         measured_velocity: &[f64; N],
         fresh: bool,
-        lapsed: f64,
+        interval: f64,
         faulted: u64,
     ) -> ([f64; N], bool) {
         let mut out = [0.0; N];
@@ -125,21 +135,32 @@ impl<const N: usize> Ramp<N> {
                         1.0
                     };
                     // A stale reading says nothing new: the torque holds, instead of braking blind and then over-reading the next step as one period's deceleration.
-                    self.since[j] += lapsed.max(1.0);
+                    self.since[j] += 1.0;
                     if !fresh {
                         out[j] = self.torque[j];
+                        self.note(j, fresh, 0.0, interval, false, measured_velocity[j], limits);
                         continue;
                     }
                     let periods = std::mem::take(&mut self.since[j]);
                     // A speed change across a host stall says nothing about the deceleration the torque makes: the drive held the old torque for the whole gap.
                     // So the estimate restarts from this reading; a joint that came to rest in the gap has nothing left to brake.
-                    if lapsed > STALL_PERIODS {
+                    let stalled = interval > periods + STALL_PERIODS;
+                    if stalled {
                         self.previous_velocity[j] = measured_velocity[j];
                         if measured_velocity[j].abs() < STILL_RAD_S {
                             self.torque[j] = 0.0;
                         }
                         out[j] = self.torque[j].clamp(-self.ceiling[j], self.ceiling[j]);
                         self.torque[j] = out[j];
+                        self.note(
+                            j,
+                            fresh,
+                            periods,
+                            interval,
+                            true,
+                            measured_velocity[j],
+                            limits,
+                        );
                         continue;
                     }
                     let decel = (self.previous_velocity[j] - measured_velocity[j]) * along
@@ -164,11 +185,42 @@ impl<const N: usize> Ramp<N> {
                     let torque = torque.clamp(-bound, bound);
                     self.torque[j] = torque;
                     self.previous_velocity[j] = measured_velocity[j];
+                    self.note(
+                        j,
+                        fresh,
+                        periods,
+                        interval,
+                        false,
+                        measured_velocity[j],
+                        limits,
+                    );
                     torque
                 }
             };
         }
         self.tick += 1;
         (out, at_rest)
+    }
+
+    /// One trace line for torque joint 'j' (see [Self::traced]).
+    #[allow(clippy::too_many_arguments)]
+    fn note(
+        &self,
+        j: usize,
+        fresh: bool,
+        periods: f64,
+        interval: f64,
+        stalled: bool,
+        v: f64,
+        limits: &Limits<N>,
+    ) {
+        if self.traced && self.tick < TRACE_STEPS {
+            eprintln!(
+                "RAMP joint={j} step={} fresh={fresh} periods={periods} interval={interval:.1} stalled={stalled} v={v:.4} torque={:.4} ({:.2} rad/s^2)",
+                self.tick,
+                self.torque[j],
+                self.torque[j].abs() / limits.inertia_kg_m2[j]
+            );
+        }
     }
 }

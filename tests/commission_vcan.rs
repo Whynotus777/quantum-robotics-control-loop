@@ -319,7 +319,7 @@ fn a_host_stall_of_any_length_in_the_middle_of_a_safe_stop_neither_over_brakes_n
             &tag,
             "cia402",
             3,
-            &["--stall-after-stop-ms", &stall.to_string()],
+            &["--stall-after-stop-ms", &stall.to_string(), "--trace-ramp"],
         )
         .expect("commission");
         let stage = run.1["stages"]
