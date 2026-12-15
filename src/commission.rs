@@ -723,10 +723,13 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
         };
         let shared = Shared::<N>::new(sink, watch);
         let within = Duration::from_secs_f64(FEEDBACK_STALE_S);
+        let frame_clock = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let frame_tap = frame_clock.clone();
         let mut sensor = ObservedSensor::new(
             sensor.observe(),
             shared.clone(),
             move |s: &mut CanSensor<_, _, N>, out: &mut [Observation; 64]| {
+                *frame_tap.lock().expect("frame clock") = s.frame_at();
                 tap_silent(s, out, within)
             },
         );
@@ -746,6 +749,7 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
         let mut start: Option<[f64; N]> = None;
         let mut speeds: Vec<[f64; N]> = Vec::new();
         let mut stamps: Vec<Instant> = Vec::new();
+        let mut reads: Vec<Instant> = Vec::new();
         let mut engage = None;
         let mut next = clock.now();
         let mut failure = None;
@@ -774,7 +778,14 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
                     break;
                 }
                 speeds.push(s.velocities);
-                stamps.push(s.captured_at);
+                // The frames' arrival times judge the stop; the read times are logged beside them.
+                stamps.push(
+                    frame_clock
+                        .lock()
+                        .expect("frame clock")
+                        .unwrap_or(s.captured_at),
+                );
+                reads.push(s.captured_at);
                 if engage.is_none() && s.velocities.iter().all(|v| v.abs() >= MOVING_RAD_S) {
                     shared.operator_stop(0);
                     engage = Some(speeds.len());
@@ -804,8 +815,49 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             return Err(f);
         }
         let engage = engage.ok_or("the drill never reached the stop")?;
-        judge_stop(&speeds, &stamps, engage, o)
+        // Both clocks go in the verdict: the frames' arrival times (what the judge uses) and the host's read times, so a stop judged differently by the two shows a host stall and not braking.
+        let by_read = peak_decel(&speeds, &reads, engage, o.hz);
+        let note = |r: Result<String, String>| match r {
+            Ok(d) => Ok(format!("{d}; by host read times {by_read:.2}")),
+            Err(d) => Err(format!("{d}; by host read times {by_read:.2}")),
+        };
+        note(judge_stop(&speeds, &stamps, engage, o))
     }
+}
+
+/// The fastest deceleration (rad/s^2) after 'engage', over five periods plus twice the longest stretch a moving joint repeated one reading, timed by 'stamps'.
+fn peak_decel<const N: usize>(
+    speeds: &[[f64; N]],
+    stamps: &[Instant],
+    engage: usize,
+    hz: f64,
+) -> f64 {
+    let secs = |a: usize, b: usize| stamps[b].saturating_duration_since(stamps[a]).as_secs_f64();
+    let repeats = (0..N)
+        .map(|j| {
+            speeds
+                .windows(2)
+                .scan(0, |run, w| {
+                    *run = if w[0][j] == w[1][j] && w[0][j].abs() >= STILL_RAD_S {
+                        *run + 1
+                    } else {
+                        0
+                    };
+                    Some(*run)
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+    let window = 5 + 2 * repeats;
+    (engage + window..speeds.len())
+        .flat_map(|k| (0..N).map(move |j| (j, k)))
+        .map(|(j, k)| {
+            (speeds[k - window][j] - speeds[k][j]).abs()
+                / secs(k - window, k).max(0.2 * window as f64 / hz)
+        })
+        .fold(0.0_f64, f64::max)
 }
 
 /// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged over five periods plus twice the longest stretch a moving joint repeated one reading, so a drive that reports slower than the loop is not read as braking in one lump; tolerance as in the vcan check).
@@ -831,31 +883,7 @@ fn judge_stop<const N: usize>(
     let secs = |a: usize, b: usize| stamps[b].saturating_duration_since(stamps[a]).as_secs_f64();
     let took = secs(engage, rest);
     let allowed = peak / o.decel_rad_s2 + 0.5;
-    let repeats = (0..N)
-        .map(|j| {
-            speeds
-                .windows(2)
-                .scan(0, |run, w| {
-                    *run = if w[0][j] == w[1][j] && w[0][j].abs() >= STILL_RAD_S {
-                        *run + 1
-                    } else {
-                        0
-                    };
-                    Some(*run)
-                })
-                .max()
-                .unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0);
-    let window = 5 + 2 * repeats;
-    let worst = (engage + window..speeds.len())
-        .flat_map(|k| (0..N).map(move |j| (j, k)))
-        .map(|(j, k)| {
-            (speeds[k - window][j] - speeds[k][j]).abs()
-                / secs(k - window, k).max(0.2 * window as f64 / o.hz)
-        })
-        .fold(0.0_f64, f64::max);
+    let worst = peak_decel(speeds, stamps, engage, o.hz);
     let detail = format!(
         "from {peak:.2} rad/s to rest in {took:.2} s (allowed {allowed:.2} s), decel {worst:.2} against {} rad/s^2",
         o.decel_rad_s2
@@ -1523,6 +1551,23 @@ mod judge_tests {
         assert!(
             judge_stop(&v, &t, e, &o).is_ok(),
             "on capture times it is the 5 rad/s^2 stop it was"
+        );
+    }
+
+    #[test]
+    fn a_read_that_ran_late_in_a_stop_at_the_limit_is_judged_on_the_frames_arrival() {
+        let o = Options::default();
+        let (v, arrival, e) = stop(o.decel_rad_s2, None);
+        // One read ran 1.8 ms after its frame arrived (a late wake): on read times the next window is 3.2 ms for 5 ms of braking.
+        let mut read = arrival.clone();
+        read[130] += Duration::from_secs_f64(1.8e-3);
+        assert!(
+            judge_stop(&v, &read, e, &o).is_err(),
+            "read times fool the judge"
+        );
+        assert!(
+            judge_stop(&v, &arrival, e, &o).is_ok(),
+            "arrival times show the 5 rad/s^2 stop"
         );
     }
 

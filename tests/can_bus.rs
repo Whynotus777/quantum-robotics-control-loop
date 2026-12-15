@@ -349,3 +349,20 @@ fn a_sample_waits_for_every_joint_once_then_only_for_the_required_ones() {
     assert_eq!(s.sequence, 2);
     assert_eq!(s.values, POSITIONS);
 }
+
+#[test]
+fn the_sensor_reports_when_its_newest_frame_arrived_not_when_it_was_read() {
+    let (mut sensor, _motor, mut drive, _hub) = rig();
+    assert!(sensor.frame_at().is_none());
+    let sent = Instant::now();
+    send_all(&mut drive, None);
+    // The host stalls before it reads: the frames are 30 ms old when the sample is built.
+    thread::sleep(Duration::from_millis(30));
+    let s = sensor.read().unwrap();
+    let at = sensor.frame_at().expect("feedback arrived");
+    assert!(
+        at >= sent && s.captured_at.saturating_duration_since(at) >= Duration::from_millis(30),
+        "frames at {at:?}, sample at {:?}",
+        s.captured_at
+    );
+}

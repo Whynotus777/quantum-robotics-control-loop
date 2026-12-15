@@ -178,6 +178,14 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
         self
     }
 
+    /// When the newest feedback frame arrived (the bus receive time), which `Sample::captured_at` is not: that is when this read built the sample, and a host stall or a late wake puts the two apart. None before any feedback.
+    pub fn frame_at(&self) -> Option<Instant> {
+        (0..N)
+            .filter(|&j| self.ever & (1 << j) != 0)
+            .map(|j| self.last_feedback[j])
+            .max()
+    }
+
     /// The joints a new sample waits for: the required live ones (all live ones if none is required), plus any live joint that has not reported yet.
     fn needed(&self) -> u64 {
         let live = self.live();
