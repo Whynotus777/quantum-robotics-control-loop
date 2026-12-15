@@ -53,33 +53,35 @@ jobs:
           }
 
   sim-ab:
-    # Measurement, not a gate: the two vcan tests whose in-process simulated drives were late on a busy runner, run repeatedly with those threads at normal priority and at SCHED_FIFO below the loop (QRCL_SIM_FIFO), so the failure counts can be compared.
-    name: sim A/B (${{ matrix.mode }} sim threads)
+    # Measurement, not a gate: the two vcan tests whose in-process simulated drives were late on a busy runner, run repeatedly with those threads at normal priority and at SCHED_FIFO below the loop (QRCL_SIM_FIFO), on an idle host and with one busy loop per CPU as a sidecar (normal priority, killed by its exact pids afterwards), so the failure counts can be compared.
+    name: sim A/B (${{ matrix.mode }} sim threads, ${{ matrix.load }} host)
     if: inputs.sim_ab != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: { mode: [plain, fifo], shard: [1, 2, 3] }
+      matrix: { mode: [plain, fifo], load: [idle, loaded], shard: [1, 2] }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: vcan0 up, then the two tests four times
-        env: { MODE: "${{ matrix.mode }}" }
+      - name: vcan0 up, then the two tests four times (a busy loop per CPU beside them when loaded)
+        env: { MODE: "${{ matrix.mode }}", LOAD: "${{ matrix.load }}" }
         run: |
           sudo modprobe vcan || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vcan; }
           sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
           [ "$MODE" = fifo ] && export QRCL_SIM_FIFO=1
           cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan --test commission_vcan --no-run
-          fail=0
+          fail=0; pids=""
+          if [ "$LOAD" = loaded ]; then for _ in $(seq "$(nproc)"); do (while :; do :; done) & pids="$pids $!"; done; fi
           for i in 1 2 3 4; do
             code=0; cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan --test commission_vcan -- --ignored --test-threads=1 a_clean_cia402 a_host_stall_of_any_length > "$RUNNER_TEMP/ab-$i.log" 2>&1 || code=$?
-            echo "SIMAB mode=$MODE shard=${{ matrix.shard }} iter=$i exit=$code"
+            echo "SIMAB mode=$MODE load=$LOAD shard=${{ matrix.shard }} iter=$i exit=$code"
             if [ "$code" -ne 0 ]; then fail=$((fail + 1)); grep -E 'panicked|JOG_ATTEMPT_FAILED|SWEEP' "$RUNNER_TEMP/ab-$i.log" | cut -c1-600; fi
           done
-          echo "SIMAB_SUMMARY mode=$MODE shard=${{ matrix.shard }} failed=$fail of 4" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ -z "$pids" ] || kill $pids
+          echo "SIMAB_SUMMARY mode=$MODE load=$LOAD shard=${{ matrix.shard }} failed=$fail of 4" | tee -a "$GITHUB_STEP_SUMMARY"
 
   vcan-stress:
     # The 20x demo stress on one runner; the ignored vcan tests and commission stages run once in the functional job, so each run here skips them.

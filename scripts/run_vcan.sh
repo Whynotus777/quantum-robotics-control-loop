@@ -17,7 +17,7 @@ for ifc in "$CAN_IF" "$CAN_IF2"; do
   fi
 done
 
-cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission --example bench_check --example bench_bringup --example can_sender
+cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission --example bench_check --example bench_bringup --example can_sender --example runner_probe
 cases="${TMPDIR:-/tmp}/commission_vcan_cases.txt"; rm -f "$cases"
 # The ignored vcan tests are one-shot functional checks; the CI stress loop sets VCAN_TESTS=0 and a separate job runs them once (VCAN_DEMOS=0 skips the demo runs below).
 if [ "${VCAN_TESTS:-1}" = 1 ]; then
@@ -27,7 +27,16 @@ fi
 
 # The commissioning stages (firmware gate, index homing, e-stop check) over real vcan framing against the simulated ODrive, each with a failing case. The CI stress loop skips it (COMMISSION_E2E=0); the functional vcan job runs it once.
 if [ "${COMMISSION_E2E:-1}" = 1 ]; then
-  cargo test -q --release --features socketcan --test commission_stages_vcan --test readiness_vcan --test readiness_stall -- --ignored --test-threads=1 --nocapture || exit 1
+  # The timing items judge this host's wake lateness, so each of those tests is preceded by the runner pre-flight again: a host that went bad since the job started is rejected here, by name, and not as a failed timing assertion.
+  preflight() {
+    probe_err="$(mktemp)"
+    if target/release/examples/runner_probe >/dev/null 2>"$probe_err"; then echo "PREFLIGHT before $1 accepted"; else
+      echo "PREFLIGHT before $1 rejected: $(sed -n 's/^::error:://p' "$probe_err" | head -1 | cut -c1-160)" >&2; rm -f "$probe_err"; exit 1; fi
+    rm -f "$probe_err"
+  }
+  vcan_test() { cargo test -q --release --features socketcan --test "$1" -- --ignored --test-threads=1 --nocapture || exit 1; }
+  vcan_test commission_stages_vcan
+  for t in readiness_vcan readiness_stall; do preflight "$t"; vcan_test "$t"; done
   # The readiness check with motion allowed is shown in the log but does not gate: a jog flake must not block the gate.
   cargo test -q --release --features socketcan --test readiness_motion_vcan -- --ignored --test-threads=1 --nocapture || echo "NOTE (non-gating): readiness with --yes failed over vcan; see the output above"
 fi
