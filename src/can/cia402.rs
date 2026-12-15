@@ -373,9 +373,13 @@ impl<const N: usize> JointCodec for Cia402<N> {
     }
 
     fn feedback_filters(&self) -> Vec<(u32, u32)> {
-        [EMCY, TPDO1, TPDO2, HEARTBEAT]
-            .map(|id| (id, 0x780))
-            .to_vec()
+        // Each node's own EMCY, PDOs and heartbeat (an exact id each), so a sensor for one joint is not fed the other nodes' frames.
+        self.ids
+            .iter()
+            .flat_map(|&node| {
+                [EMCY, TPDO1, TPDO2, HEARTBEAT].map(|id| (id + u32::from(node), 0x7FF))
+            })
+            .collect()
     }
 
     /// NMT start of the node, then a SYNC so every TPDO reports once before the first cycle: sent after [configure], idempotent on a node that is already operational.

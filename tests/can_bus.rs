@@ -520,3 +520,39 @@ fn the_sensor_counts_feedback_gaps_over_2_ms_by_arrival_stamp_and_keeps_the_late
     assert_eq!(count, N as u32, "one gap per joint");
     assert!(gap >= Duration::from_millis(6) && ended <= Instant::now());
 }
+
+/// A bus of three drives answering 2 frames each per period (6 frames per 1 ms cycle), read by a sensor of the first joint on a 4-frame budget: its queue must not grow.
+#[test]
+#[ignore = "wall-clock: runs in the real-time job"]
+fn the_read_queue_stays_bounded_while_the_bus_carries_more_frames_per_cycle_than_the_budget() {
+    let hub = MemHub::new();
+    let mut sensor = CanSensor::<_, _, 1>::new(hub.endpoint(), GenericV1, Duration::from_millis(5));
+    let alive = Arc::new(AtomicBool::new(true));
+    let feeder = thread::spawn({
+        let (mut bus, alive) = (hub.endpoint(), alive.clone());
+        move || {
+            while alive.load(Ordering::SeqCst) {
+                for _ in 0..2 {
+                    send_all(&mut bus, None);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    let mut worst = Duration::ZERO;
+    for cycle in 0..800 {
+        thread::sleep(Duration::from_millis(1));
+        sensor.read().unwrap();
+        if cycle >= 5 {
+            let at = sensor.frame_at().expect("feedback");
+            worst = worst.max(Instant::now().saturating_duration_since(at));
+        }
+    }
+    alive.store(false, Ordering::SeqCst);
+    feeder.join().unwrap();
+    // Growth at 2 frames a cycle would be 1000+ frames (the bus queue's cap) by now, about 170 ms behind.
+    assert!(
+        worst < Duration::from_millis(20),
+        "the newest frame read was {worst:?} old"
+    );
+}

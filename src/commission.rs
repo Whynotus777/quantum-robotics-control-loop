@@ -74,6 +74,10 @@ pub trait Site {
     fn rx(&self) -> Result<Self::Rx, String>;
     /// A sensor bus and the commander bus that sends motor frames.
     fn pair(&self) -> Result<(Self::Rx, Self::Tx), String>;
+    /// [Site::pair] whose sensor takes only frames matching one of 'filters' ((id, mask) pairs, as a codec's `feedback_filters`), so a loop reading one joint is not fed every other node's frames; a site without kernel filtering takes all.
+    fn pair_for(&self, _filters: &[(u32, u32)]) -> Result<(Self::Rx, Self::Tx), String> {
+        self.pair()
+    }
     fn clock(&self) -> Self::Clk;
 }
 
@@ -93,6 +97,13 @@ impl Site for SocketSite {
     fn pair(&self) -> Result<(Self::Rx, Self::Tx), String> {
         let any = [crate::can::socket::RxFilter { id: 0, mask: 0 }];
         Self::Rx::open_pair(&self.0, &any).map_err(|e| format!("open {}: {e}", self.0))
+    }
+    fn pair_for(&self, filters: &[(u32, u32)]) -> Result<(Self::Rx, Self::Tx), String> {
+        let only: Vec<_> = filters
+            .iter()
+            .map(|&(id, mask)| crate::can::socket::RxFilter { id, mask })
+            .collect();
+        Self::Rx::open_pair(&self.0, &only).map_err(|e| format!("open {}: {e}", self.0))
     }
     /// Waits to each release with `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`, which cannot oversleep by the time spent between computing the wait and starting it (the relative sleep can). A SCHED_FIFO thread`s timer slack is already ignored by the kernel, so there is none to set.
     fn clock(&self) -> Self::Clk {
@@ -721,7 +732,7 @@ impl<S: Site> Jog<'_, S> {
     fn attempt<C: JointCodec + Clone>(&self, codec: C, pre: &[Frame]) -> Result<String, String> {
         let o = self.opts;
         let clock = self.site.clock();
-        let (rx, mut tx) = self.site.pair()?;
+        let (rx, mut tx) = self.site.pair_for(&codec.feedback_filters())?;
         arm::<_, _, _, 1>(&codec, &mut tx, &clock, o.hz, pre)?;
         let mut sensor =
             CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz));

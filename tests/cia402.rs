@@ -488,3 +488,13 @@ fn the_host_heartbeat_keeps_the_guard_whatever_the_loop_rate() {
         r.sim.report()
     );
 }
+
+#[test]
+fn feedback_filters_name_each_nodes_own_frames_exactly_and_no_other_nodes() {
+    let codec = Cia402::new([1, 3], [Units::new(5.0), Units::new(5.0)], GUARD, LOOP_HZ).unwrap();
+    let mut got = codec.feedback_filters();
+    got.sort_unstable();
+    // EMCY 0x80, TPDO1 0x180, TPDO2 0x280 and the heartbeat 0x700, plus the node id; node 2's frames are in none of them.
+    let want = [0x81, 0x83, 0x181, 0x183, 0x281, 0x283, 0x701, 0x703].map(|id| (id, 0x7FF));
+    assert_eq!(got, want);
+}
