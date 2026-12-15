@@ -751,3 +751,36 @@ fn a_stop_never_speeds_the_joint_up_once_the_stalled_reading_arrives_whatever_to
         }
     }
 }
+
+#[test]
+fn a_stall_before_the_ramp_has_measured_anything_does_not_let_the_start_torque_push_the_joint_on() {
+    use quantum_control_core::supervisor::Ramp;
+    let limits = Limits {
+        decel_rad_s2: [5.0],
+        modes: [ControlMode::Torque],
+        inertia_kg_m2: [0.02],
+        period_s: 1e-3,
+    };
+    let (inertia, damping) = (0.02, 0.05);
+    // The jog's last command pushes along the motion (0.05 N m against 0.015 of friction), and the host stalls 100 ms at the stop.
+    for (v0, start) in [(0.3_f64, 0.05_f64), (-0.3, -0.05)] {
+        let (mut v, mut torque) = (v0, start);
+        let mut ramp = Ramp::start(&limits, &[torque], &[v], &[0.0]);
+        for _ in 0..100 {
+            v += (torque - damping * v) / inertia * 1e-3;
+        }
+        let mut interval = 100.0;
+        for k in 0..400 {
+            let (out, _) = ramp.step(&limits, &[v], true, interval, 0);
+            interval = 1.0;
+            torque = out[0];
+            let before = v.abs();
+            v += (torque - damping * v) / inertia * 1e-3;
+            assert!(
+                before < 0.05 || v.abs() <= before + 1e-12,
+                "v0 {v0}: step {k} sped the joint up from {before} to {} with {torque} N m",
+                v.abs()
+            );
+        }
+    }
+}

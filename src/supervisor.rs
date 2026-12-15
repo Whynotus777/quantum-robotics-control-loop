@@ -17,13 +17,13 @@ const STALL_PERIODS: f64 = 3.0;
 /// A traced ramp prints this many steps from the stop.
 const TRACE_STEPS: usize = 40;
 
-/// The part of 'torque' that opposes a joint turning at 'velocity': all of it when it does, none when it pushes along (a joint at exactly zero may only be braked toward positive).
-/// Used where the ramp cannot see the joint (after a host stall): the torque the drive held across the gap may have been speeding the joint up, and nothing is known that would justify more.
-fn opposing(torque: f64, velocity: f64) -> f64 {
-    if velocity < 0.0 {
-        torque.max(0.0)
+/// 'torque' with its part along the motion ('along': the motion's sign) cut to 'holding', the along-motion torque the last estimate showed only holds the speed (friction), never more.
+/// Used where the ramp cannot see the joint (after a host stall): the torque the drive held across the gap may have been speeding the joint up, and only the holding torque is known not to.
+fn within_holding(torque: f64, along: f64, holding: f64) -> f64 {
+    if torque * along > holding {
+        along * holding
     } else {
-        torque.min(0.0)
+        torque
     }
 }
 
@@ -67,6 +67,8 @@ pub struct Ramp<const N: usize> {
     tick: usize,
     /// Per torque joint, the most the ramp may command either way: its braking limit, or the torque it was already commanding if that is larger.
     ceiling: [f64; N],
+    /// Per torque joint, the along-motion torque the last estimate showed holds the speed against friction (zero until one is made).
+    holding: [f64; N],
     traced: bool,
 }
 
@@ -94,6 +96,7 @@ impl<const N: usize> Ramp<N> {
             ceiling: std::array::from_fn(|j| {
                 (limits.inertia_kg_m2[j] * limits.decel_rad_s2[j]).max(last_command[j].abs())
             }),
+            holding: [0.0; N],
             traced: false,
         }
     }
@@ -160,7 +163,7 @@ impl<const N: usize> Ramp<N> {
                         if measured_velocity[j].abs() < STILL_RAD_S {
                             self.torque[j] = 0.0;
                         }
-                        out[j] = opposing(self.torque[j], measured_velocity[j])
+                        out[j] = within_holding(self.torque[j], along, self.holding[j])
                             .clamp(-self.ceiling[j], self.ceiling[j]);
                         self.torque[j] = out[j];
                         self.note(
@@ -185,6 +188,8 @@ impl<const N: usize> Ramp<N> {
                         * TORQUE_SHARE
                         * (self.tick as f64 / TORQUE_BUILD).min(1.0))
                     .min(measured_velocity[j].abs() / (periods * limits.period_s));
+                    // The torque applied over the interval less what it accelerated: what holds the speed.
+                    self.holding[j] = (self.torque[j] * along + inertia * decel).max(0.0);
                     let target = self.torque[j] + along * inertia * (decel - goal);
                     let torque = self.torque[j] + TORQUE_GAIN * (target - self.torque[j]);
                     // Braking (against the motion, or either way once the joint is still) never exceeds J times the limit, and nothing exceeds the ceiling.

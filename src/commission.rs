@@ -638,6 +638,13 @@ impl<S: Site> Visit<1> for Jog<'_, S> {
     fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
         let clock = self.site.clock();
         let mut result = self.attempt(codec.clone(), &pre);
+        // Every failed attempt is printed, retried or not, so a CI log explains a stop the retry then hid.
+        let report = |n: usize, r: &Result<String, String>| {
+            if let Err(e) = r {
+                eprintln!("JOG_ATTEMPT_FAILED attempt {n}: {e}");
+            }
+        };
+        report(1, &result);
         let attempts = if crate::rt::enter_once().fifo.is_ok() {
             1
         } else {
@@ -651,6 +658,7 @@ impl<S: Site> Visit<1> for Jog<'_, S> {
             result = self.attempt(codec.clone(), &pre).map(|d| {
                 format!("{d} (attempt {n} of {JOG_ATTEMPTS}: the host missed a deadline before)")
             });
+            report(n as usize, &result);
         }
         result
     }
