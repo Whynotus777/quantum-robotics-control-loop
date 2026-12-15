@@ -106,6 +106,8 @@ pub struct CanSensor<B, C, const N: usize> {
     budgets: Vec<BusBudget>,
     /// The joints a new sample waits for; the others report slower and their latest feedback is carried.
     required: u64,
+    /// When any frame last arrived, whoever sent it.
+    last_frame: Option<Instant>,
     /// Joints that have sent feedback at least once: a joint carried at its latest feedback must have sent one.
     ever: u64,
     /// Bits of the frames read so far, in nominal-rate bit times.
@@ -163,6 +165,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             budgets: Vec::new(),
             required: Self::ALL,
             ever: 0,
+            last_frame: None,
             bits: 0,
             observed: [None; OBSERVED],
             observed_len: 0,
@@ -184,6 +187,11 @@ impl<B: FrameBus, C: JointCodec, const N: usize> CanSensor<B, C, N> {
             .filter(|&j| self.ever & (1 << j) != 0)
             .map(|j| self.last_feedback[j])
             .max()
+    }
+
+    /// When any frame last arrived (feedback, heartbeat or anything else): a drive side that has gone quiet entirely, not just one joint's feedback.
+    pub fn any_frame_at(&self) -> Option<Instant> {
+        self.last_frame
     }
 
     /// The joints a new sample waits for: the required live ones (all live ones if none is required), plus any live joint that has not reported yet.
@@ -364,6 +372,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 break;
             };
             self.horizon[bus] = self.horizon[bus].max(at);
+            self.last_frame = self.last_frame.max(Some(at));
             self.bits += bits_on(&self.budgets, bus, &frame);
             if self.observing && self.observed_len < OBSERVED {
                 if let Some(o) = self.codec.observe(&frame) {

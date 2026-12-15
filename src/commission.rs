@@ -168,6 +168,8 @@ pub struct Options {
     pub estop_window: Duration,
     /// How long a drive must stay silent to count as unpowered.
     pub estop_silence: Duration,
+    /// A test hook: the safe-stop drill sleeps this long once, right after the stop is ordered, to prove the verdict survives a host stall (zero in use).
+    pub stall_after_stop: Duration,
 }
 
 impl Default for Options {
@@ -186,6 +188,7 @@ impl Default for Options {
             verify_estop: false,
             estop_window: Duration::from_secs(15),
             estop_silence: Duration::from_millis(500),
+            stall_after_stop: Duration::ZERO,
         }
     }
 }
@@ -466,6 +469,80 @@ impl LastWrite {
 }
 
 /// A motor that notes the time of every write.
+/// Records the largest torque written once 'engaged' is set, so the drill can tell what the controller commanded during the stop from what the drive then did.
+struct Peak<M> {
+    inner: M,
+    engaged: Arc<std::sync::atomic::AtomicBool>,
+    peak_nm: Arc<AtomicU64>,
+}
+
+impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for Peak<M> {
+    fn write(&mut self, command: &[f64; N]) -> Result<(), IoError> {
+        if self.engaged.load(Relaxed) {
+            let worst = command.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let seen = f64::from_bits(self.peak_nm.load(Relaxed));
+            self.peak_nm.store(worst.max(seen).to_bits(), Relaxed);
+        }
+        self.inner.write(command)
+    }
+
+    fn emergency_stop(&mut self) -> Result<(), IoError> {
+        self.inner.emergency_stop()
+    }
+
+    fn bus_bits(&self) -> u64 {
+        self.inner.bus_bits()
+    }
+}
+
+/// What the jog's sensor last saw, kept for the stop report: when its read ran, when joint feedback last arrived and when any frame did.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    read_at: Option<std::time::Instant>,
+    feedback_at: Option<std::time::Instant>,
+    any_frame_at: Option<std::time::Instant>,
+}
+
+impl Seen {
+    /// Names what went quiet at the last read: the joint's feedback, and whether every frame on the bus stopped with it (the drive side idle) or only the feedback did.
+    fn brief(&self, period: Option<Duration>) -> String {
+        let ago = |t: Option<std::time::Instant>| match (self.read_at, t) {
+            (Some(r), Some(t)) => format!(
+                "{:.1} ms",
+                r.saturating_duration_since(t).as_secs_f64() * 1e3
+            ),
+            _ => "never".to_string(),
+        };
+        format!(
+            "stale sensor: the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), measured feedback period {period:?}",
+            ago(self.feedback_at),
+            ago(self.any_frame_at)
+        )
+    }
+}
+
+/// Wraps the jog's bus sensor to record [Seen] after every read, for the report of a stale-sensor stop.
+struct Spy<B, C> {
+    inner: CanSensor<B, C, 1>,
+    seen: Arc<std::sync::Mutex<Seen>>,
+}
+
+impl<B: FrameBus, C: JointCodec> SensorInput<1> for Spy<B, C> {
+    fn read(&mut self) -> Result<Sample<1>, IoError> {
+        let r = self.inner.read();
+        *self.seen.lock().expect("seen") = Seen {
+            read_at: Some(std::time::Instant::now()),
+            feedback_at: self.inner.frame_at(),
+            any_frame_at: self.inner.any_frame_at(),
+        };
+        r
+    }
+
+    fn bus_bits(&self) -> u64 {
+        self.inner.bus_bits()
+    }
+}
+
 struct Noting<M, K> {
     inner: M,
     last: LastWrite,
@@ -589,8 +666,12 @@ impl<S: Site> Jog<'_, S> {
             .map_err(|e| format!("no feedback: {}", e.kind))?;
         let last = LastWrite::new(clock.now());
         // Several reads per cycle (other drives' frames share each read's wait), cut at the read budget so frames still arriving cost stale data, not an overrun; the stale limit then follows the drive's measured feedback period (read_budget::stale_limit).
+        let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
         let sensor = crate::read_budget::Budgeted {
-            inner: sensor,
+            inner: Spy {
+                inner: sensor,
+                seen: seen.clone(),
+            },
             clock: self.site.clock(),
             budget: Duration::from_secs_f64(crate::read_budget::READ_SHARE / o.hz),
             per_read: Duration::from_secs_f64(0.25 / o.hz),
@@ -687,6 +768,9 @@ impl<S: Site> Jog<'_, S> {
             "moved {:.3} rad at most inside a {} rad window, decel {decel:.2} against {} rad/s^2",
             out.peak_excursion_rad, o.window_rad, o.decel_rad_s2
         );
+        if out.estop_reason == Some(crate::safety::EstopReason::StaleSensor) {
+            host += &format!("; {}", seen.lock().expect("seen").brief(feedback.period()));
+        }
         match (out.safety, out.estop_reason) {
             (SafetyState::Running, _) if out.peak_excursion_rad < MIN_JOG_RAD => Err(format!(
                 "the joint did not move ({moved}), so nothing was proven"
@@ -740,8 +824,14 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             inertia_kg_m2: [o.inertia_kg_m2; N],
             period_s: period,
         };
+        let engaged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peak_nm = Arc::new(AtomicU64::new(0));
         let mut motor = ObservedMotor::new(
-            CanMotor::<_, _, N>::new(tx, codec).with_modes([ControlMode::Torque; N]),
+            Peak {
+                inner: CanMotor::<_, _, N>::new(tx, codec).with_modes([ControlMode::Torque; N]),
+                engaged: engaged.clone(),
+                peak_nm: peak_nm.clone(),
+            },
             shared.clone(),
         )
         .with_safe_stop(limits)?;
@@ -789,7 +879,9 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
                 reads.push(s.captured_at);
                 if engage.is_none() && s.velocities.iter().all(|v| v.abs() >= MOVING_RAD_S) {
                     shared.operator_stop(0);
+                    engaged.store(true, Relaxed);
                     engage = Some(speeds.len());
+                    clock.sleep_until(clock.now() + o.stall_after_stop, Duration::ZERO);
                 }
             }
             let torque = if engage.is_none() {
@@ -822,7 +914,18 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
             Ok(d) => Ok(format!("{d}; by host read times {by_read:.2}")),
             Err(d) => Err(format!("{d}; by host read times {by_read:.2}")),
         };
-        note(judge_stop(&speeds, &stamps, engage, o))
+        // What the controller itself commanded: the largest torque it wrote after the stop was ordered, as a deceleration of the joint's inertia.
+        let commanded = f64::from_bits(peak_nm.load(Relaxed)) / o.inertia_kg_m2;
+        let verdict = note(judge_stop(&speeds, &stamps, engage, o));
+        let verdict = verdict.map(|d| format!("{d}; commanded {commanded:.2} rad/s^2"));
+        if commanded > o.decel_rad_s2 * 1.001 {
+            return Err(format!(
+                "the controller commanded {commanded:.2} rad/s^2 during the stop, over the {} rad/s^2 limit; {}",
+                o.decel_rad_s2,
+                verdict.unwrap_or_else(|e| e)
+            ));
+        }
+        verdict
     }
 }
 

@@ -305,3 +305,20 @@ fn the_binary_commissions_each_simulated_vendor_on_vcan() {
         failures.join("\n")
     );
 }
+
+/// The safe-stop drill with the host stalled 30 ms right after the stop is ordered: the stop is judged on the frames' arrival times and the controller's own commanded deceleration is checked against the limit.
+#[test]
+#[ignore = "needs a vcan interface (scripts/run_vcan.sh)"]
+fn a_host_stall_in_the_middle_of_a_safe_stop_neither_over_brakes_nor_fails_the_verdict() {
+    let _drives = start("cia402", [1, 2, 3]);
+    let run =
+        commission("stall", "cia402", 3, &["--stall-after-stop-ms", "30"]).expect("commission");
+    let stage = run.1["stages"]
+        .as_array()
+        .and_then(|s| s.iter().find(|s| s["stage"] == "safe_stop"))
+        .expect("a safe_stop stage")
+        .clone();
+    assert_eq!(stage["status"], "pass", "{stage}");
+    let detail = stage["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("commanded "), "{detail}");
+}

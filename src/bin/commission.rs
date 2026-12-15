@@ -36,6 +36,9 @@ fn main() -> ExitCode {
             scan_seconds: number(&args, "--seconds", defaults.scan_seconds)?,
             hz: number(&args, "--hz", defaults.hz)?,
             torque_cap_nm: number(&args, "--max-torque", defaults.torque_cap_nm)?,
+            stall_after_stop: std::time::Duration::from_secs_f64(
+                number(&args, "--stall-after-stop-ms", 0.0)? / 1e3,
+            ),
             allow_limits: args.iter().any(|a| a == "--bringup-allow-limits"),
             verify_estop: args.iter().any(|a| a == "--verify-estop"),
             estop_window: std::time::Duration::from_secs_f64(
