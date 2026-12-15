@@ -43,6 +43,8 @@ pub struct Config {
     pub max_heartbeat_gap: Duration,
     /// How long a node has to answer a Get_Error request.
     pub reply_within: Duration,
+    /// Send Get_Error as a remote frame (what the ODrive docs describe) instead of an empty data frame; off until a real drive has been seen to answer it.
+    pub get_error_rtr: bool,
     /// The loop's sensor timeout the watchdog item is proved against.
     pub sensor_timeout: Duration,
     /// Loop rate of the watchdog and timing items.
@@ -62,6 +64,7 @@ impl Default for Config {
             max_feedback_gap: Duration::from_millis(50),
             max_heartbeat_gap: Duration::from_millis(250),
             reply_within: Duration::from_millis(300),
+            get_error_rtr: false,
             sensor_timeout: SafetyConfig::default().sensor_timeout,
             hz: 1000.0,
             allow_motion: false,
@@ -150,7 +153,7 @@ pub fn check<S: Site>(
         Ok(()) => heartbeat_row(&nodes, &axes),
     });
     rows.push(error_row(site, &nodes, cfg));
-    rows.push(feedback_row(&nodes, &axes, cfg));
+    rows.push(feedback_row(&nodes, &axes, cfg, heard_until));
     rows.push(silence_row(&nodes, &axes, cfg, heard_until));
     rows.push(safe_stop_row(site, layout, cfg, opts, interface));
     rows.push(watchdog_row(&axes, cfg, heard_until));
@@ -183,7 +186,7 @@ fn heartbeat_row(nodes: &[u8], axes: &[Axis]) -> Row {
     }
 }
 
-fn feedback_row(nodes: &[u8], axes: &[Axis], cfg: &Config) -> Row {
+fn feedback_row(nodes: &[u8], axes: &[Axis], cfg: &Config, heard_until: Instant) -> Row {
     let mut detail = String::new();
     let mut ok = true;
     for (a, n) in axes.iter().zip(nodes) {
@@ -194,7 +197,10 @@ fn feedback_row(nodes: &[u8], axes: &[Axis], cfg: &Config) -> Row {
             .map(|w| w[1] - w[0])
             .max()
             .unwrap_or(Duration::MAX);
-        let age = a.feedback.last().map_or(Duration::MAX, |t| t.elapsed());
+        let age = a
+            .feedback
+            .last()
+            .map_or(Duration::MAX, |t| heard_until.saturating_duration_since(*t));
         let healthy =
             hz >= cfg.min_feedback_hz && gap <= cfg.max_feedback_gap && age <= cfg.max_feedback_gap;
         ok &= healthy;
@@ -236,7 +242,10 @@ fn error_row<S: Site>(site: &S, nodes: &[u8], cfg: &Config) -> Row {
         };
     };
     for &n in nodes {
-        if tx.send(&encode_get_error_request(n)).is_err() {
+        if tx
+            .send(&encode_get_error_request(n, cfg.get_error_rtr))
+            .is_err()
+        {
             return Row {
                 item,
                 verdict: Verdict::Fail,
@@ -437,7 +446,7 @@ pub fn timing_verdict(s: &StatsSummary) -> (bool, String) {
 }
 
 /// This host's wake timing through the runner preflight's own probe, against its thresholds.
-fn timing_row() -> Row {
+pub fn timing_row() -> Row {
     let (ok, detail) = timing_verdict(&crate::hostload::idle_wake_probe(Duration::from_secs(1)));
     Row {
         item: "loop timing against the preflight thresholds",

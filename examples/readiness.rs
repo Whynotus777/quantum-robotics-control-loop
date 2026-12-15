@@ -1,4 +1,4 @@
-//! The one command that says whether the loop is safe to run against the ODrives on a CAN interface: prints PASS, FAIL or UNKNOWN per item and exits 1 unless every proved item passed. Usage: readiness --can can0 --layout robot.layout [--yes (allow the safe-stop drill to move the axes)] [--endpoints flat_endpoints.json|bundled] [--hz 1000] [--odrive-model NAME] [--estop-cuts-dc yes|no] [--encoder-index yes|no].
+//! The one command that says whether the loop is safe to run against the ODrives on a CAN interface: prints PASS, FAIL or UNKNOWN per item and exits 1 unless every proved item passed. Usage: readiness --can can0 --layout robot.layout [--yes (allow the safe-stop drill to move the axes)] [--endpoints flat_endpoints.json|bundled] [--hz 1000] [--odrive-model NAME] [--estop-cuts-dc yes|no] [--encoder-index yes|no] [--get-error-framing data|rtr].
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use quantum_control_core::can::layout::Layout;
@@ -16,7 +16,7 @@ fn main() {
     };
     let yes_no = |name: &str| flag(name).map(|v| v == "yes");
     let (Some(iface), Some(path)) = (flag("--can"), flag("--layout")) else {
-        eprintln!("usage: readiness --can IFACE --layout FILE [--yes] [--endpoints FILE|bundled] [--hz HZ] [--odrive-model NAME] [--estop-cuts-dc yes|no] [--encoder-index yes|no]");
+        eprintln!("usage: readiness --can IFACE --layout FILE [--yes] [--endpoints FILE|bundled] [--hz HZ] [--odrive-model NAME] [--estop-cuts-dc yes|no] [--encoder-index yes|no] [--get-error-framing data|rtr]");
         std::process::exit(2);
     };
     let layout = std::fs::read_to_string(&path)
@@ -38,6 +38,7 @@ fn main() {
         hz,
         allow_motion: args.iter().any(|a| a == "--yes"),
         odrive_model: flag("--odrive-model"),
+        get_error_rtr: flag("--get-error-framing").is_some_and(|v| v == "rtr"),
         estop_cuts_dc: yes_no("--estop-cuts-dc"),
         encoder_index_wired: yes_no("--encoder-index"),
         ..Config::default()

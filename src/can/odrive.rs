@@ -406,6 +406,10 @@ pub enum HostMsg {
 
 /// Drive side: `(node id, message)` for a host frame this crate encodes; `None` for anything else.
 pub fn decode_host(f: &Frame) -> Option<(u8, HostMsg)> {
+    let f = &Frame {
+        id: f.id & !RTR,
+        ..*f
+    };
     if f.id > 0x7FF {
         return None;
     }
@@ -491,9 +495,12 @@ pub fn encode_estimates(node: u8, position_turns: f32, velocity_turns_per_s: f32
     frame(id(node, CMD_ENCODER_ESTIMATES), &data)
 }
 
-/// Host side: the Get_Error request for a node (a zero-length frame, like Get_Version).
-pub fn encode_get_error_request(node: u8) -> Frame {
-    frame(id(node, CMD_GET_ERROR), &[])
+/// SocketCAN's CAN_RTR_FLAG in a standard frame's id: the frame is a remote request. The ODrive CAN docs (https://docs.odriverobotics.com/v/latest/manual/can-protocol.html) say a message is requested with the RTR bit set, and that RTR=0 with an empty payload also works but "is susceptible to collisions with the ODrive's response". A SocketCAN read drops the flag, so a drive sim over vcan cannot tell the two framings apart.
+pub const RTR: u32 = 0x4000_0000;
+
+/// Host side: the Get_Error request for a node, as a remote frame ('rtr') or an empty data frame (like Get_Version).
+pub fn encode_get_error_request(node: u8, rtr: bool) -> Frame {
+    frame(id(node, CMD_GET_ERROR) | if rtr { RTR } else { 0 }, &[])
 }
 
 /// Drive side: a node's Get_Error reply, Active_Errors then Disarm_Reason (firmware 0.6.x: both are 'ODrive.Error' bit words).
@@ -516,7 +523,7 @@ pub fn decode_error(f: &Frame) -> Option<(u8, u32, u32)> {
 
 /// The names of the set bits of a heartbeat's Axis_Error word (the 'ODrive.Error' bits of firmware 0.6.x), and the bits no name is known for.
 pub fn axis_error_names(error: u32) -> (Vec<&'static str>, u32) {
-    const BITS: [(u32, &str); 22] = [
+    const BITS: [(u32, &str); 23] = [
         (0x1, "INITIALIZING"),
         (0x2, "SYSTEM_LEVEL"),
         (0x4, "TIMING_ERROR"),
@@ -533,6 +540,7 @@ pub fn axis_error_names(error: u32) -> (Vec<&'static str>, u32) {
         (0x4000, "INVERTER_OVER_TEMP"),
         (0x8000, "VELOCITY_LIMIT_VIOLATION"),
         (0x1_0000, "POSITION_LIMIT_VIOLATION"),
+        (0x2_0000, "REQUESTED_CURRENT_TOO_HIGH"),
         (WATCHDOG_TIMER_EXPIRED, "WATCHDOG_TIMER_EXPIRED"),
         (ESTOP_REQUESTED, "ESTOP_REQUESTED"),
         (0x400_0000, "SPINOUT_DETECTED"),
@@ -683,11 +691,11 @@ mod tests {
         let reply = encode_error(2, ESTOP_REQUESTED, 0x2000);
         assert_eq!(decode_error(&reply), Some((2, ESTOP_REQUESTED, 0x2000)));
         assert_eq!(
-            decode_host(&encode_get_error_request(2)),
+            decode_host(&encode_get_error_request(2, false)),
             Some((2, HostMsg::GetError))
         );
         assert_eq!(
-            decode_error(&encode_get_error_request(2)),
+            decode_error(&encode_get_error_request(2, false)),
             None,
             "a request is not a reply"
         );
@@ -708,6 +716,17 @@ mod tests {
             )
         );
         assert_eq!(axis_error_names(0x4 | 0x80), (vec!["TIMING_ERROR"], 0x80));
+        assert_eq!(
+            axis_error_names(0x2_0000).0,
+            vec!["REQUESTED_CURRENT_TOO_HIGH"]
+        );
+        let remote = encode_get_error_request(2, true);
+        assert_eq!(remote.id & RTR, RTR);
+        assert_eq!(
+            decode_host(&remote),
+            Some((2, HostMsg::GetError)),
+            "the drive side reads either framing"
+        );
     }
 
     #[test]

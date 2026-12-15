@@ -30,7 +30,8 @@ impl Site for Mem {
 }
 
 /// The checklist over the in-memory sim: 'mute_feedback' silences the encoder stream from the start, 'stop_after' silences every frame that long into the listen, 'error' puts an Axis_Error word on every axis.
-fn rig(
+fn rig_with(
+    rtr: bool,
     mute_feedback: bool,
     allow_motion: bool,
     stop_after: Option<(Duration, &[usize])>,
@@ -60,6 +61,7 @@ fn rig(
         observe: Duration::from_millis(600),
         hz: 250.0,
         allow_motion,
+        get_error_rtr: rtr,
         ..Config::default()
     };
     let opts = Options {
@@ -83,6 +85,15 @@ fn rig(
     });
     print!("{}", render(&rows));
     rows
+}
+
+fn rig(
+    mute_feedback: bool,
+    allow_motion: bool,
+    stop_after: Option<(Duration, &[usize])>,
+    error: u32,
+) -> Vec<Row> {
+    rig_with(false, mute_feedback, allow_motion, stop_after, error)
 }
 
 fn row<'a>(rows: &'a [Row], item: &str) -> &'a Row {
@@ -256,4 +267,42 @@ fn the_timing_verdict_passes_a_healthy_idle_loop_and_fails_a_stalled_host() {
         !timing_verdict(&StatsSummary::default()).0,
         "no cycles proves nothing"
     );
+}
+
+/// The per-node texts of a row's detail ("node N: ..."), in node order.
+fn per_node(detail: &str) -> Vec<&str> {
+    detail
+        .split("; ")
+        .filter(|s| s.starts_with("node"))
+        .collect()
+}
+
+#[test]
+fn only_the_dead_drive_fails_the_feedback_item_and_the_healthy_ones_pass_it() {
+    // Judged against the end of the listen, not against the time the later items (the Get_Error wait) took.
+    let rows = rig(false, false, Some((Duration::from_millis(250), &[1])), 0);
+    let detail = &row(&rows, "encoder feedback rate and age").detail;
+    let nodes = per_node(detail);
+    assert_eq!(nodes.len(), 3, "{detail}");
+    assert!(!nodes[0].contains("below the floor"), "{detail}");
+    assert!(nodes[1].contains("below the floor"), "{detail}");
+    assert!(!nodes[2].contains("below the floor"), "{detail}");
+}
+
+#[test]
+fn get_error_is_answered_in_either_framing() {
+    for rtr in [false, true] {
+        let rows = rig_with(rtr, false, false, None, 0x0200_0000);
+        let errors = row(&rows, "drive error fields (Get_Error)");
+        assert!(
+            errors.detail.contains("ESTOP_REQUESTED"),
+            "rtr {rtr}: {}",
+            errors.detail
+        );
+        assert!(
+            !errors.detail.contains("no reply"),
+            "rtr {rtr}: {}",
+            errors.detail
+        );
+    }
 }

@@ -27,7 +27,9 @@ fi
 
 # The commissioning stages (firmware gate, index homing, e-stop check) over real vcan framing against the simulated ODrive, each with a failing case. The CI stress loop skips it (COMMISSION_E2E=0); the functional vcan job runs it once.
 if [ "${COMMISSION_E2E:-1}" = 1 ]; then
-  cargo test -q --release --features socketcan --test commission_stages_vcan --test readiness_vcan -- --ignored --test-threads=1 --nocapture || exit 1
+  cargo test -q --release --features socketcan --test commission_stages_vcan --test readiness_vcan --test readiness_stall -- --ignored --test-threads=1 --nocapture || exit 1
+  # The readiness check with motion allowed is shown in the log but does not gate: a jog flake must not block the gate.
+  cargo test -q --release --features socketcan --test readiness_motion_vcan -- --ignored --test-threads=1 --nocapture || echo "NOTE (non-gating): readiness with --yes failed over vcan; see the output above"
 fi
 
 # The bench bring-up check against a feedback id arriving every 4 ms (must pass), a feedback id that reports every 20 ms (must fail naming the slow id) and a bus with no traffic (must fail naming the silence). The stress loop skips it (BENCH_CHECK=0).

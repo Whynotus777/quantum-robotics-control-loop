@@ -121,3 +121,25 @@ fn one_drive_dying_while_the_others_keep_the_bus_busy_is_named_silent() {
         silence.detail
     );
 }
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn only_the_dead_drive_fails_the_feedback_item_over_vcan() {
+    let rows = rig(Some((Duration::from_millis(300), &[1])));
+    let detail = &rows
+        .iter()
+        .find(|r| r.item == "encoder feedback rate and age")
+        .expect("row")
+        .detail;
+    let nodes: Vec<&str> = detail
+        .split("; ")
+        .filter(|s| s.starts_with("node"))
+        .collect();
+    assert_eq!(nodes.len(), 3, "{detail}");
+    assert!(
+        !nodes[0].contains("below the floor")
+            && nodes[1].contains("below the floor")
+            && !nodes[2].contains("below the floor"),
+        "{detail}"
+    );
+}
