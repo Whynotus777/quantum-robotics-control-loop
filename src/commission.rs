@@ -1708,7 +1708,8 @@ mod judge_tests {
         assert!(
             judge_stop(&v, &t, e, &o).is_ok(),
             "{:?}",
-            judge_stop(&v, &t, e, &o) // The method absorbs one outlying stamp per window of six readings, not a run of them.
+            judge_stop(&v, &t, e, &o)
+        );
     }
 
     #[test]
