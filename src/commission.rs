@@ -74,7 +74,7 @@ pub trait Site {
     fn rx(&self) -> Result<Self::Rx, String>;
     /// A sensor bus and the commander bus that sends motor frames.
     fn pair(&self) -> Result<(Self::Rx, Self::Tx), String>;
-    /// [Site::pair] whose sensor takes only frames matching one of 'filters' ((id, mask) pairs, as a codec's `feedback_filters`), so a loop reading one joint is not fed every other node's frames; a site without kernel filtering takes all.
+    /// [Site::pair] whose sensor takes only frames matching one of 'filters' ((id, mask) pairs, as a codec's `feedback_filters`), so a loop reading one joint is not fed every other node's frames; a site without kernel filtering takes all. The stages that keep [Site::rx] or [Site::pair] need frames no feedback filter names: the scan (every node's heartbeat, to find nodes the layout lacks), the firmware, configure and RMD-echo stages (each joint's SDO or echo replies), and the e-stop stage (any frame a drive sends in reaction).
     fn pair_for(&self, _filters: &[(u32, u32)]) -> Result<(Self::Rx, Self::Tx), String> {
         self.pair()
     }
@@ -851,11 +851,18 @@ impl<S: Site> Jog<'_, S> {
         if out.estop_reason == Some(crate::safety::EstopReason::StaleSensor) {
             let seen = *seen.lock().expect("seen");
             // The drive is already stopped, so listening for its feedback again is passive: it tells a stall that ended from a drive that went silent.
-            let resumed = self.site.rx().is_ok_and(|rx| {
-                CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz))
+            let resumed = self
+                .site
+                .pair_for(&codec.feedback_filters())
+                .is_ok_and(|(rx, _)| {
+                    CanSensor::<_, _, 1>::new(
+                        rx,
+                        codec.clone(),
+                        Duration::from_secs_f64(0.25 / o.hz),
+                    )
                     .wait_for_feedback(RESUME_WITHIN)
                     .is_ok()
-            });
+                });
             host += &format!(
                 "; {}; {}",
                 seen.brief(feedback.period()),
@@ -885,7 +892,7 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
         let o = self.opts;
         let period = 1.0 / o.hz;
         let clock = self.site.clock();
-        let (rx, mut tx) = self.site.pair()?;
+        let (rx, mut tx) = self.site.pair_for(&codec.feedback_filters())?;
         arm::<_, _, _, N>(&codec, &mut tx, &clock, o.hz, &pre)?;
         let mut sensor =
             CanSensor::<_, _, N>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz));
@@ -1192,7 +1199,7 @@ fn silence<S: Site>(site: &S, opts: &Options, j: &Joint) -> Result<String, Strin
     let (units, guard) = (j.cia_units()?, j.cia_guard()?);
     let codec = Cia402::<1>::new([j.id], [units], guard, opts.hz)?;
     let clock = site.clock();
-    let (rx, mut tx) = site.pair()?;
+    let (rx, mut tx) = site.pair_for(&codec.feedback_filters())?;
     arm::<_, _, _, 1>(&codec, &mut tx, &clock, opts.hz, &[])?;
     let mut sensor =
         CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / opts.hz));
@@ -1215,7 +1222,8 @@ fn silence<S: Site>(site: &S, opts: &Options, j: &Joint) -> Result<String, Strin
             break;
         }
     }
-    let mut query = site.rx()?;
+    // Only this node's SDO replies (0x580 + id): the query reads one object.
+    let (mut query, _) = site.pair_for(&[(0x580 + u32::from(j.id), 0x7FF)])?;
     let timeout = Duration::from_millis(200);
     let before = read_object(&mut query, j.id, 0x6041, 0, timeout)
         .map_err(|e| format!("statusword: {e}"))?;
@@ -1387,7 +1395,7 @@ fn silence_torque<S: Site, C: JointCodec + Copy>(
     idle_reads: usize,
 ) -> Result<String, String> {
     let clock = site.clock();
-    let (rx, mut tx) = site.pair()?;
+    let (rx, mut tx) = site.pair_for(&codec.feedback_filters())?;
     if let Some(pre) = arm_with {
         arm::<_, _, _, 1>(&codec, &mut tx, &clock, opts.hz, &pre)?;
     }
