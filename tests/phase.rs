@@ -18,13 +18,16 @@ fn a_stalled_phase_is_named_with_its_time_and_the_rest_of_the_cycle_is_compute()
         timed(Phase::Send, || ());
         end_cycle(Duration::from_micros(300), MS);
     }
+    // The cycle's length is what the stall measured plus 1 ms, so a runner that oversleeps the 6 ms still leaves 1 ms of compute.
     start_cycle();
+    let began = std::time::Instant::now();
     timed(Phase::Wait, || busy(Duration::from_millis(6)));
     timed(Phase::Send, || ());
-    end_cycle(Duration::from_millis(7), MS);
+    let exec = began.elapsed() + MS;
+    end_cycle(exec, MS);
     let s = summary();
     assert_eq!(s.worst_cycle_phase(), "wait");
-    assert!(s.worst_cycle_ns() == 7_000_000);
+    assert_eq!(s.worst_cycle_ns(), exec.as_nanos() as u64);
     let v: serde_json::Value = serde_json::from_str(&s.json()).unwrap();
     assert!(v["wait"]["max_us"].as_u64().unwrap() >= 6000);
     assert_eq!(v["wait"]["hist"].as_array().unwrap().len(), 4);
@@ -34,7 +37,10 @@ fn a_stalled_phase_is_named_with_its_time_and_the_rest_of_the_cycle_is_compute()
     // The 7 ms cycle spent 6 ms waiting: about 1 ms is compute.
     let compute = v["worst_cycle_us"]["compute"].as_u64().unwrap();
     assert!((500..1100).contains(&compute), "{compute}");
-    assert_eq!(v["worst_cycle_us"]["total"], 7000);
+    assert_eq!(
+        v["worst_cycle_us"]["total"].as_u64(),
+        Some(exec.as_nanos() as u64 / 1000)
+    );
     // Five cycles at 30% and one at 700%: only the stalled one is over any share of the period.
     assert_eq!(
         (
