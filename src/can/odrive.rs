@@ -35,6 +35,7 @@ const CMD_RX_SDO: u32 = 0x04;
 const CMD_SET_AXIS_STATE: u32 = 0x07;
 const CMD_CLEAR_ERRORS: u32 = 0x18;
 const CMD_GET_ERROR: u32 = 0x03;
+const CMD_ADDRESS: u32 = 0x06;
 const CMD_ENCODER_ESTIMATES: u32 = 0x09;
 /// Get_Iq: Iq_Setpoint f32 | Iq_Measured f32, in A. ODrive sends it periodically once its cyclic rate is set (Set_Axis_State is not needed).
 const CMD_GET_IQ: u32 = 0x14;
@@ -503,6 +504,34 @@ pub fn encode_get_error_request(node: u8, rtr: bool) -> Frame {
     frame(id(node, CMD_GET_ERROR) | if rtr { RTR } else { 0 }, &[])
 }
 
+/// Host side: asks every ODrive on the bus for its node id and serial number: an Address remote frame to the broadcast node 0x3f (https://docs.odriverobotics.com/v/latest/manual/can-protocol.html, "Discovery & Addressing"). Addressed drives answer at once, unaddressed ones after a random delay of about 250 ms each, so listen for a few seconds.
+pub fn encode_address_enumerate() -> Frame {
+    frame(id(UNADDRESSED, CMD_ADDRESS) | RTR, &[])
+}
+
+/// Host side: gives the drive with this serial number the node id 'node'. A zero serial is the protocol's wildcard that matches every drive, so it is refused, as is a node id that is not a real one.
+pub fn encode_address_assign(node: u8, serial: u64) -> Result<Frame, &'static str> {
+    if serial == 0 || serial >= 1 << 48 {
+        return Err("a serial number is 1 to 2^48 - 1; zero would address every drive");
+    }
+    if node >= UNADDRESSED {
+        return Err("node ids must be below 0x3f");
+    }
+    let mut data = [0; 8];
+    data[0] = node;
+    data[1..7].copy_from_slice(&serial.to_le_bytes()[..6]);
+    Ok(frame(id(UNADDRESSED, CMD_ADDRESS), &data))
+}
+
+/// (node id, serial number) of a drive's Address reply; an unaddressed drive reports node 0x3f.
+pub fn decode_address(f: &Frame) -> Option<(u8, u64)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_ADDRESS && f.len >= 7).then(|| {
+        let mut serial = [0; 8];
+        serial[..6].copy_from_slice(&f.data[1..7]);
+        (f.data[0], u64::from_le_bytes(serial))
+    })
+}
+
 /// Drive side: a node's Get_Error reply, Active_Errors then Disarm_Reason (firmware 0.6.x: both are 'ODrive.Error' bit words).
 pub fn encode_error(node: u8, active: u32, disarm_reason: u32) -> Frame {
     let mut data = [0; 8];
@@ -579,6 +608,32 @@ mod tests {
 
     fn rx(id: u32, data: &[u8]) -> Frame {
         frame(id, data)
+    }
+
+    #[test]
+    fn address_frames_enumerate_assign_and_decode_as_the_docs_describe() {
+        let ask = encode_address_enumerate();
+        assert_eq!(
+            (ask.id & 0x7FF, ask.id & RTR != 0, ask.len),
+            (0x7E6, true, 0)
+        );
+        let serial = 0x0000_1122_3344_5566_u64;
+        let set = encode_address_assign(5, serial).unwrap();
+        assert_eq!((set.id, set.len), (0x7E6, 8));
+        assert_eq!(&set.data[..7], &[5, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+        assert_eq!(decode_address(&rx(0x7E6, &set.data)), Some((5, serial)));
+        assert_eq!(
+            decode_address(&rx(0x0A1, &[5, 0, 0, 0, 0, 0, 0, 0])),
+            None,
+            "not an Address id"
+        );
+        assert_eq!(decode_address(&rx(0x0C6, &[5, 1, 2])), None, "too short");
+        assert!(
+            encode_address_assign(5, 0).is_err(),
+            "a zero serial is the wildcard"
+        );
+        assert!(encode_address_assign(UNADDRESSED, 7).is_err());
+        assert!(encode_address_assign(5, 1 << 48).is_err());
     }
 
     // Golden frames. "docs" = bytes shown on the ODrive CAN pages; "table" = built from the documented
