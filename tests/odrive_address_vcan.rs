@@ -13,21 +13,14 @@ fn ifname() -> String {
     std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into())
 }
 
-/// Runs the example next to this test's binary; its output as text and its exit code.
+/// Runs the example named by ODRIVE_ADDRESS_BIN (scripts/run_vcan.sh sets it: cargo does not keep test binaries and examples side by side in every layout); its output as text and its exit code.
 fn cli(args: &[&str]) -> (String, i32) {
-    let exe = std::env::current_exe().unwrap();
-    let path = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/odrive_address");
-    let out = Command::new(&path).args(args).output().unwrap_or_else(|e| {
-        panic!(
-            "run {}: {e} (build it with --example odrive_address)",
-            path.display()
-        )
-    });
+    let path = std::env::var("ODRIVE_ADDRESS_BIN")
+        .expect("set ODRIVE_ADDRESS_BIN to target/release/examples/odrive_address");
+    let out = Command::new(&path)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run {path}: {e}"));
     let text =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     (text, out.status.code().unwrap())
