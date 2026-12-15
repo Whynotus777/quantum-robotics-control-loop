@@ -426,3 +426,33 @@ fn feedback_that_stops_after_a_queue_was_drained_still_trips_the_stale_sensor_es
     let cycle = report.estop_cycle.unwrap();
     assert!((40..=70).contains(&cycle), "e-stop at cycle {cycle}");
 }
+
+#[test]
+fn a_queue_holding_many_fault_reports_fails_one_read_and_the_next_reads_the_newest_feedback() {
+    use quantum_control_core::can::odrive::{encode_estimates, encode_heartbeat, AxisState};
+    let hub = MemHub::new();
+    let codec = ODrive::new([0]).unwrap();
+    let mut sensor = CanSensor::<_, _, 1>::new(hub.endpoint(), codec, Duration::from_millis(5));
+    let mut drive = hub.endpoint();
+    // A drive that tripped its watchdog and kept reporting: an estimate per millisecond, the error in every tenth heartbeat.
+    for step in 0..100u32 {
+        drive
+            .send(&encode_estimates(0, step as f32 * 1e-3, 0.0))
+            .unwrap();
+        if step % 10 == 9 {
+            drive
+                .send(&encode_heartbeat(0, 0x2, AxisState::Idle))
+                .unwrap();
+        }
+    }
+    thread::sleep(Duration::from_millis(2));
+    assert_eq!(sensor.read().unwrap_err().kind, "drive fault");
+    let s = sensor
+        .read()
+        .expect("the faults of the queue were all taken by the first read");
+    assert!(
+        (s.values[0] - 0.099 * std::f64::consts::TAU).abs() < 1e-3,
+        "position {}",
+        s.values[0]
+    );
+}

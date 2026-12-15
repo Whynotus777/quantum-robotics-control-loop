@@ -372,6 +372,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
         // A read takes its budget of frames, then keeps going while the frames it gets were queued before it began: after
         // a stall or an idle stretch of the loop the sample is built from the newest of them, not from the oldest four.
         let (budget, mut taken, mut newest) = (FRAMES_PER_JOINT * N, 0usize, started);
+        // A drive's fault report fails the read, but only once the drain is done: a queue holds many (a drive in error
+        // repeats it in every heartbeat), and failing at the first would leave the next read the same queue to fail on.
+        let mut fault = None;
         while taken < budget || (newest < started && taken < budget + MAX_DRAIN) {
             let needed = self.needed();
             let wait = if taken >= budget || self.fresh & needed == needed {
@@ -399,7 +402,7 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
             match self.codec.decode(&frame) {
                 Some(Rx::Fault(joint)) if joint < N && at >= self.since => {
                     self.tally.drive_faults.fetch_add(1, Relaxed);
-                    self.contain(joint, "drive fault")?
+                    fault = fault.or(self.contain(joint, "drive fault").err());
                 }
                 Some(Rx::Feedback(joint, fb)) if joint < N => {
                     self.position[joint] = fb.position_rad;
@@ -422,6 +425,9 @@ impl<B: FrameBus, C: JointCodec, const N: usize> SensorInput<N> for CanSensor<B,
                 }
                 _ => {}
             }
+        }
+        if let Some(e) = fault {
+            return Err(e);
         }
         let now = self.now();
         if drained {
