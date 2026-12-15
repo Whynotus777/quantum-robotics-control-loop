@@ -76,14 +76,8 @@ fn verdict(rows: &[Row], item: &str) -> Verdict {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn a_healthy_sim_passes_and_one_that_stops_sending_fails_silence_feedback_and_watchdog() {
-    // A shared runner can have a noisy second (14 of 1000 late wakes, 1.4% against a 1% cutoff, once): up to three tries for a quiet one; the thresholds stay.
-    let mut rows = rig(None);
-    for _ in 1..3 {
-        if verdict(&rows, "loop timing against the preflight thresholds") == Verdict::Pass {
-            break;
-        }
-        rows = rig(None);
-    }
+    // One rig, no retries: the job's runner pre-flight rejects a degraded runner before the tests run.
+    let rows = rig(None);
     for item in [
         "heartbeat and axis state",
         "drive error fields (Get_Error)",

@@ -45,15 +45,10 @@ fn the_timing_item_passes_an_idle_host_and_fails_one_stalled_by_a_competing_fifo
         );
         return;
     };
-    // A shared runner can have a noisy second (12 of 1000 late wakes once, against a 1% cutoff): a quiet one within three tries proves the item passes an idle host; the thresholds stay.
-    let healthy = (1..=3)
-        .map(|try_| {
-            let row = timing_row();
-            println!("healthy, try {try_}: {:?} {}", row.verdict, row.detail);
-            row
-        })
-        .find(|row| row.verdict == Verdict::Pass);
-    assert!(healthy.is_some(), "no idle probe of three passed");
+    // One probe, no retries: the job's runner pre-flight rejects a degraded runner before the tests run.
+    let healthy = timing_row();
+    println!("healthy: {:?} {}", healthy.verdict, healthy.detail);
+    assert_eq!(healthy.verdict, Verdict::Pass, "{}", healthy.detail);
     let hogging = hog(cpu, Instant::now() + Duration::from_millis(1300));
     let stalled = timing_row();
     hogging.join().expect("hog");
