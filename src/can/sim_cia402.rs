@@ -473,6 +473,9 @@ impl<const N: usize> DriveSide for SimCia402<N> {
             let rpdo_lost = silent(a.rpdo_last, a.object((0x1400, 5)).map_or(0, u64::from));
             if (heartbeat_lost || rpdo_lost) && !a.aborted {
                 a.aborted = true;
+                eprintln!(
+                    "SIMABORT drive {j} heartbeat_lost={heartbeat_lost} rpdo_lost={rpdo_lost}"
+                );
                 let before = a.state;
                 a.abort();
                 a.aborts += u32::from(a.state != before);

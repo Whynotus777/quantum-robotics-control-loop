@@ -877,6 +877,17 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
                         .unwrap_or(s.captured_at),
                 );
                 reads.push(s.captured_at);
+                if let Some(e) = engage.filter(|&e| speeds.len() < e + 14) {
+                    eprintln!(
+                        "DRILLTRACE n={} v={:.4} read_minus_frame_ms={:.1}",
+                        speeds.len() - e,
+                        s.velocities[0],
+                        s.captured_at
+                            .saturating_duration_since(stamps[stamps.len() - 1])
+                            .as_secs_f64()
+                            * 1e3
+                    );
+                }
                 if engage.is_none() && s.velocities.iter().all(|v| v.abs() >= MOVING_RAD_S) {
                     shared.operator_stop(0);
                     engaged.store(true, Relaxed);

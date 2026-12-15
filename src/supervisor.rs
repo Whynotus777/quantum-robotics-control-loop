@@ -51,6 +51,7 @@ pub struct Ramp<const N: usize> {
     previous_velocity: [f64; N],
     since: [f64; N],
     tick: usize,
+    trace: u32,
 }
 
 impl<const N: usize> Ramp<N> {
@@ -74,6 +75,7 @@ impl<const N: usize> Ramp<N> {
             previous_velocity: *measured_velocity,
             since: [0.0; N],
             tick: 0,
+            trace: 0,
         }
     }
 
@@ -143,6 +145,10 @@ impl<const N: usize> Ramp<N> {
                     } else {
                         torque
                     };
+                    if lapsed > 1.5 || self.trace > 0 {
+                        self.trace = if lapsed > 1.5 { 12 } else { self.trace - 1 };
+                        eprintln!("RAMPTRACE tick={} lapsed={lapsed:.1} periods={periods} v={:.4} prev={:.4} decel={decel:.2} goal={goal:.2} torque={torque:.4} ({:.2} rad/s^2)", self.tick, measured_velocity[j], self.previous_velocity[j], torque.abs() / inertia);
+                    }
                     self.torque[j] = torque;
                     self.previous_velocity[j] = measured_velocity[j];
                     torque
