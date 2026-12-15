@@ -12,6 +12,48 @@ pub fn runner_stalled(timing: &StatsSummary) -> bool {
     timing.stage_max_us[1] < RUNNER_COMPUTE_US && timing.wake_max_all_us > RUNNER_WAKE_US
 }
 
+/// How long each idle cycle's wait lasts: the jog's own per-read wait (0.25 / hz at 1 kHz).
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_micros(250);
+
+/// A sensor that waits in ppoll like the CAN read does, so a wake past that timeout shows in the same wake metric the jog reports.
+struct PolledSensor<S>(S);
+
+impl<S: crate::traits::SensorInput<1>> crate::traits::SensorInput<1> for PolledSensor<S> {
+    fn read(&mut self) -> Result<crate::traits::Sample<1>, crate::traits::IoError> {
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: PROBE_WAIT.subsec_nanos() as libc::c_long,
+        };
+        let started = std::time::Instant::now();
+        // SAFETY: no descriptors are polled (nfds is zero), 'ts' is valid for the call and no signal mask changes.
+        unsafe { libc::ppoll(std::ptr::null_mut(), 0, &ts, std::ptr::null()) };
+        crate::phase::wait_timed_out(PROBE_WAIT, started.elapsed());
+        self.0.read()
+    }
+}
+
+/// Runs an idle 1 kHz loop on the real loop path (run_loop with its spin-tail wake, SCHED_FIFO where granted, each cycle waiting in ppoll) for 'duration' and returns its summary: the wake lateness the runner preflight and the readiness check judge a host by.
+pub fn idle_wake_probe(duration: std::time::Duration) -> StatsSummary {
+    use crate::sim::{shared_plant, SharedMotor, SimSensor};
+    let plant = shared_plant::<1>(0.02, 0.05);
+    let cfg = crate::LoopConfig {
+        hz: 1000.0,
+        duration,
+        ..Default::default()
+    };
+    crate::run_loop(
+        &cfg,
+        &mut PolledSensor(SimSensor::new(plant.clone())),
+        &mut SharedMotor(plant),
+        &mut crate::PdController::<1>::uniform(1.0, 0.1),
+        &mut crate::Watchdog::new(Default::default()),
+        &mut |_| [0.0],
+        &crate::StopFlag::new(),
+    )
+    .0
+    .summary
+}
+
 /// One reading of the counters, one entry per CPU.
 pub struct HostLoad {
     steal_ticks: Vec<u64>,

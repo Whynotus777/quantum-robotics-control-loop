@@ -11,7 +11,7 @@ use quantum_control_core::readiness::{check, render, safe_to_run, Config, Row, V
 use quantum_control_core::sim::shared_plant;
 
 /// The checklist over vcan; 'stop_after' makes the drive sim go quiet that long into the listen.
-fn rig(stop_after: Option<Duration>) -> Vec<Row> {
+fn rig(stop_after: Option<(Duration, &[usize])>) -> Vec<Row> {
     let ifc = std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into());
     let bus = SocketBus::open(&ifc, &[RxFilter { id: 0, mask: 0 }]).expect("open drive side");
     let drives = SimOdrive::spawn(
@@ -39,10 +39,10 @@ fn rig(stop_after: Option<Duration>) -> Vec<Row> {
     };
     let drives = &drives;
     let rows = std::thread::scope(|s| {
-        if let Some(after) = stop_after {
+        if let Some((after, dying)) = stop_after {
             s.spawn(move || {
                 std::thread::sleep(after);
-                (0..3).for_each(|a| {
+                dying.iter().for_each(|&a| {
                     drives.mute_heartbeats(a, true);
                     drives.mute_estimates(a, true);
                 });
@@ -58,8 +58,8 @@ fn rig(stop_after: Option<Duration>) -> Vec<Row> {
     });
     println!(
         "--- readiness over {ifc}, drive sim {} ---\n{}",
-        stop_after.map_or("sending throughout".to_string(), |d| format!(
-            "stops sending {d:?} into the listen"
+        stop_after.map_or("sending throughout".to_string(), |(d, who)| format!(
+            "axes {who:?} stop sending {d:?} into the listen"
         )),
         render(&rows)
     );
@@ -79,13 +79,22 @@ fn a_healthy_sim_passes_and_one_that_stops_sending_fails_silence_feedback_and_wa
     let rows = rig(None);
     for item in [
         "heartbeat and axis state",
+        "drive error fields (Get_Error)",
         "encoder feedback rate and age",
         "drive keeps sending (drive-side silence)",
         "watchdog trips when feedback stops",
     ] {
         assert_eq!(verdict(&rows, item), Verdict::Pass, "healthy: {item}");
     }
-    let rows = rig(Some(Duration::from_millis(300)));
+    // With SCHED_FIFO the real loop path must be healthy on a runner that passed its own preflight.
+    if quantum_control_core::rt::enter_once().fifo.is_ok() {
+        assert_eq!(
+            verdict(&rows, "loop timing against the preflight thresholds"),
+            Verdict::Pass,
+            "healthy host with SCHED_FIFO"
+        );
+    }
+    let rows = rig(Some((Duration::from_millis(300), &[0, 1, 2])));
     for item in [
         "drive keeps sending (drive-side silence)",
         "encoder feedback rate and age",
@@ -94,4 +103,21 @@ fn a_healthy_sim_passes_and_one_that_stops_sending_fails_silence_feedback_and_wa
         assert_eq!(verdict(&rows, item), Verdict::Fail, "drive stopped: {item}");
     }
     assert!(!safe_to_run(&rows));
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn one_drive_dying_while_the_others_keep_the_bus_busy_is_named_silent() {
+    let rows = rig(Some((Duration::from_millis(300), &[1])));
+    let silence = rows
+        .iter()
+        .find(|r| r.item == "drive keeps sending (drive-side silence)")
+        .expect("row");
+    assert_eq!(silence.verdict, Verdict::Fail);
+    assert!(
+        silence.detail.contains("node 2: the drive side is silent")
+            && silence.detail.contains("node 1: sending"),
+        "{}",
+        silence.detail
+    );
 }

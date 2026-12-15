@@ -4,11 +4,15 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use crate::can::layout::{Layout, Vendor};
-use crate::can::odrive::{axis_error_names, decode_heartbeat, encode_estimates, AxisState};
+use crate::can::odrive::{
+    axis_error_names, decode_error, decode_heartbeat, encode_estimates, encode_get_error_request,
+    AxisState,
+};
 use crate::can::FrameBus;
 use crate::clock::{Clock, SystemClock};
 use crate::commission::{run, Options, Site, Status};
 use crate::safety::{EstopReason, SafetyAction, SafetyConfig, Watchdog};
+use crate::stats::StatsSummary;
 
 /// Share of idle 1 kHz wakes more than 10 us late a host may show, and the worst single wake (us): the runner preflight's thresholds (examples/runner_probe.rs), measured on 13 hosted runners.
 pub const LATE_SHARE_CUTOFF: f64 = 0.01;
@@ -37,6 +41,8 @@ pub struct Config {
     pub max_feedback_gap: Duration,
     /// The longest acceptable silence between two heartbeats (the ODrive default period is 100 ms).
     pub max_heartbeat_gap: Duration,
+    /// How long a node has to answer a Get_Error request.
+    pub reply_within: Duration,
     /// The loop's sensor timeout the watchdog item is proved against.
     pub sensor_timeout: Duration,
     /// Loop rate of the watchdog and timing items.
@@ -55,6 +61,7 @@ impl Default for Config {
             min_feedback_hz: 20.0,
             max_feedback_gap: Duration::from_millis(50),
             max_heartbeat_gap: Duration::from_millis(250),
+            reply_within: Duration::from_millis(300),
             sensor_timeout: SafetyConfig::default().sensor_timeout,
             hz: 1000.0,
             allow_motion: false,
@@ -142,11 +149,12 @@ pub fn check<S: Site>(
         },
         Ok(()) => heartbeat_row(&nodes, &axes),
     });
+    rows.push(error_row(site, &nodes, cfg));
     rows.push(feedback_row(&nodes, &axes, cfg));
     rows.push(silence_row(&nodes, &axes, cfg, heard_until));
     rows.push(safe_stop_row(site, layout, cfg, opts, interface));
     rows.push(watchdog_row(&axes, cfg, heard_until));
-    rows.push(timing_row(cfg));
+    rows.push(timing_row());
     rows.extend(unknowns(cfg));
     rows
 }
@@ -217,6 +225,62 @@ fn feedback_row(nodes: &[u8], axes: &[Axis], cfg: &Config) -> Row {
 }
 
 /// The drive side going quiet, told apart from the software freeze: at the end of the listen every ODrive node must have sent a heartbeat and a feedback frame within the longest allowed gap. A node with neither is silent (drive, bus or power); one with heartbeats but no feedback has lost its encoder stream.
+/// Asks every node for its Get_Error (Active_Errors and Disarm_Reason, the firmware 0.6.x fields: that family has no separate motor, encoder and controller words) and requires a reply with both clear; a node that does not answer fails the item. The request is a zero-length frame like the crate's Get_Version, and whether a real drive wants it as a remote frame is not settled.
+fn error_row<S: Site>(site: &S, nodes: &[u8], cfg: &Config) -> Row {
+    let item = "drive error fields (Get_Error)";
+    let Ok((mut rx, mut tx)) = site.pair() else {
+        return Row {
+            item,
+            verdict: Verdict::Fail,
+            detail: "cannot open the bus to ask".into(),
+        };
+    };
+    for &n in nodes {
+        if tx.send(&encode_get_error_request(n)).is_err() {
+            return Row {
+                item,
+                verdict: Verdict::Fail,
+                detail: format!("could not send the request to node {n}"),
+            };
+        }
+    }
+    let mut replies = vec![None; nodes.len()];
+    let end = Instant::now() + cfg.reply_within;
+    while Instant::now() < end && replies.iter().any(Option::is_none) {
+        if let Ok(Some(f)) = rx.recv(Duration::from_millis(5)) {
+            if let Some((node, active, disarm)) = decode_error(&f) {
+                if let Some(i) = nodes.iter().position(|&n| n == node) {
+                    replies[i] = Some((active, disarm));
+                }
+            }
+        }
+    }
+    let mut detail = String::new();
+    let mut ok = true;
+    for (n, r) in nodes.iter().zip(&replies) {
+        match r {
+            None => {
+                ok = false;
+                let _ = write!(detail, "node {n}: no reply within {:?}; ", cfg.reply_within);
+            }
+            Some((active, disarm)) => {
+                ok &= *active == 0 && *disarm == 0;
+                let _ = write!(
+                    detail,
+                    "node {n}: active errors {}, disarm reason {}; ",
+                    describe_error(*active),
+                    describe_error(*disarm)
+                );
+            }
+        }
+    }
+    Row {
+        item,
+        verdict: if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
+    }
+}
+
 fn silence_row(nodes: &[u8], axes: &[Axis], cfg: &Config, heard_until: Instant) -> Row {
     let quiet =
         |t: Option<Instant>| t.map_or(Duration::MAX, |t| heard_until.saturating_duration_since(t));
@@ -359,29 +423,26 @@ fn watchdog_row(axes: &[Axis], cfg: &Config, heard_until: Instant) -> Row {
     }
 }
 
-/// Idle wake lateness of this host over one second at the loop rate, against the runner preflight's two thresholds.
-fn timing_row(cfg: &Config) -> Row {
-    let (clock, period) = (
-        SystemClock::default(),
-        Duration::from_secs_f64(1.0 / cfg.hz),
-    );
-    let cycles = cfg.hz as usize;
-    let (mut next, mut late, mut worst) = (clock.now(), 0, Duration::ZERO);
-    for _ in 0..cycles {
-        next += period;
-        clock.sleep_until(next, Duration::ZERO);
-        let lateness = clock.now().saturating_duration_since(next);
-        late += usize::from(lateness > Duration::from_micros(10));
-        worst = worst.max(lateness);
-    }
-    let share = late as f64 / cycles as f64;
-    let ok = share <= LATE_SHARE_CUTOFF && worst.as_secs_f64() * 1e6 <= WAKE_CUTOFF_US;
-    Row { item: "loop timing against the preflight thresholds", verdict: if ok { Verdict::Pass } else { Verdict::Fail }, detail: format!(
-            "{late} of {cycles} wakes over 10 us late ({:.2}% against {:.0}%), worst wake {worst:?} (limit {WAKE_CUTOFF_US:.0} us); SCHED_FIFO {}",
-            share * 100.0,
-            LATE_SHARE_CUTOFF * 100.0,
-            if crate::rt::enter_once().fifo.is_ok() { "granted" } else { "not granted: a plain timer wakes late by design" }
-        ),
+/// Whether a probe summary is within the preflight thresholds, and the line that says so: the share of wakes over 10 us late and the worst wake (the loop's release lateness or a ppoll that woke late).
+pub fn timing_verdict(s: &StatsSummary) -> (bool, String) {
+    let late: u64 = s.lateness[1..].iter().sum();
+    let share = late as f64 / s.cycles.max(1) as f64;
+    let ok = s.cycles > 0 && share <= LATE_SHARE_CUTOFF && s.wake_max_all_us <= WAKE_CUTOFF_US;
+    let rt = if crate::rt::enter_once().fifo.is_ok() {
+        "granted"
+    } else {
+        "not granted: a plain timer wakes late by design"
+    };
+    (ok, format!("{late} of {} idle 1 kHz wakes over 10 us late ({:.2}% against {:.0}%), worst wake {:.0} us (limit {WAKE_CUTOFF_US:.0} us); SCHED_FIFO {rt}", s.cycles, share * 100.0, LATE_SHARE_CUTOFF * 100.0, s.wake_max_all_us))
+}
+
+/// This host's wake timing through the runner preflight's own probe, against its thresholds.
+fn timing_row() -> Row {
+    let (ok, detail) = timing_verdict(&crate::hostload::idle_wake_probe(Duration::from_secs(1)));
+    Row {
+        item: "loop timing against the preflight thresholds",
+        verdict: if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
     }
 }
 
@@ -406,11 +467,6 @@ fn unknowns(cfg: &Config) -> Vec<Row> {
             cfg.estop_cuts_dc.map(|v| v.to_string()),
             "it does not: the check relies only on the commanded stop",
         ),
-        Row {
-            item: "motor, encoder and controller error fields",
-            verdict: Verdict::Unknown,
-            detail: "not read: the heartbeat carries one Axis_Error word (decoded above); the separate error fields are polled by request (Get_Error 0x03 on 0.6.x), which this check does not send".into(),
-        },
         fact(
             "encoder index wired",
             cfg.encoder_index_wired.map(|v| v.to_string()),
@@ -420,7 +476,7 @@ fn unknowns(cfg: &Config) -> Vec<Row> {
 }
 
 /// The items check() proves (the rest are the UNKNOWN hardware facts).
-const PROVED: usize = 6;
+const PROVED: usize = 7;
 
 /// True when the proved items all passed.
 pub fn safe_to_run(rows: &[Row]) -> bool {

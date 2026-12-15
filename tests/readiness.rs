@@ -5,8 +5,11 @@ use quantum_control_core::can::mem::{MemBus, MemHub};
 use quantum_control_core::can::sim_odrive::{sim_flat_endpoints_json, SimOdrive, SimOdriveConfig};
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::commission::{Options, Site};
-use quantum_control_core::readiness::{check, render, safe_to_run, Config, Row, Verdict};
+use quantum_control_core::readiness::{
+    check, render, safe_to_run, timing_verdict, Config, Row, Verdict,
+};
 use quantum_control_core::sim::shared_plant;
+use quantum_control_core::stats::StatsSummary;
 use std::time::Duration;
 
 struct Mem(MemHub);
@@ -30,7 +33,7 @@ impl Site for Mem {
 fn rig(
     mute_feedback: bool,
     allow_motion: bool,
-    stop_after: Option<Duration>,
+    stop_after: Option<(Duration, &[usize])>,
     error: u32,
 ) -> Vec<Row> {
     let hub = MemHub::new();
@@ -67,10 +70,10 @@ fn rig(
     };
     let drives = &drives;
     let rows = std::thread::scope(|s| {
-        if let Some(after) = stop_after {
+        if let Some((after, dying)) = stop_after {
             s.spawn(move || {
                 std::thread::sleep(after);
-                (0..3).for_each(|a| {
+                dying.iter().for_each(|&a| {
                     drives.mute_heartbeats(a, true);
                     drives.mute_estimates(a, true);
                 });
@@ -93,6 +96,7 @@ fn a_healthy_rig_passes_every_proved_item_and_lists_the_open_hardware_questions_
     let rows = rig(false, true, None, 0);
     for item in [
         "heartbeat and axis state",
+        "drive error fields (Get_Error)",
         "encoder feedback rate and age",
         "drive keeps sending (drive-side silence)",
         "safe stop within its decel limit",
@@ -142,7 +146,12 @@ fn feedback_that_stops_fails_the_feedback_and_watchdog_items_and_the_rig_is_not_
 
 #[test]
 fn a_drive_that_goes_quiet_mid_listen_fails_the_silence_item_apart_from_the_software_freeze() {
-    let rows = rig(false, false, Some(Duration::from_millis(250)), 0);
+    let rows = rig(
+        false,
+        false,
+        Some((Duration::from_millis(250), &[0, 1, 2])),
+        0,
+    );
     let silence = row(&rows, "drive keeps sending (drive-side silence)");
     assert_eq!(silence.verdict, Verdict::Fail);
     assert!(
@@ -170,4 +179,81 @@ fn an_axis_error_is_printed_decoded_and_fails_the_heartbeat_item() {
     for text in ["MOTOR_OVER_TEMP", "ESTOP_REQUESTED", "unnamed bits 0x80"] {
         assert!(beat.detail.contains(text), "{text}: {}", beat.detail);
     }
+}
+
+#[test]
+fn one_drive_dying_while_the_others_keep_the_bus_busy_is_named_silent_and_the_others_are_not() {
+    let rows = rig(false, false, Some((Duration::from_millis(250), &[1])), 0);
+    let silence = row(&rows, "drive keeps sending (drive-side silence)");
+    assert_eq!(silence.verdict, Verdict::Fail);
+    assert!(
+        silence.detail.contains("node 2: the drive side is silent"),
+        "{}",
+        silence.detail
+    );
+    assert!(
+        silence.detail.contains("node 1: sending") && silence.detail.contains("node 3: sending"),
+        "{}",
+        silence.detail
+    );
+    let errors = row(&rows, "drive error fields (Get_Error)");
+    assert_eq!(errors.verdict, Verdict::Fail);
+    assert!(
+        errors.detail.contains("node 2: no reply"),
+        "{}",
+        errors.detail
+    );
+    assert!(
+        errors.detail.contains("node 1: active errors none"),
+        "{}",
+        errors.detail
+    );
+}
+
+#[test]
+fn get_error_reads_and_decodes_the_drive_error_fields() {
+    let rows = rig(false, false, None, 0x0200_0000 | 0x2000 | 0x80);
+    let errors = row(&rows, "drive error fields (Get_Error)");
+    assert_eq!(errors.verdict, Verdict::Fail);
+    for text in [
+        "active errors 0x2002080 = MOTOR_OVER_TEMP | ESTOP_REQUESTED (unnamed bits 0x80)",
+        "disarm reason",
+    ] {
+        assert!(errors.detail.contains(text), "{text}: {}", errors.detail);
+    }
+    assert_eq!(
+        row(
+            &rig(false, false, None, 0),
+            "drive error fields (Get_Error)"
+        )
+        .verdict,
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn the_timing_verdict_passes_a_healthy_idle_loop_and_fails_a_stalled_host() {
+    let probe = |lateness: [u64; 5], wake_max_us: f64| StatsSummary {
+        cycles: 3000,
+        lateness,
+        wake_max_all_us: wake_max_us,
+        ..StatsSummary::default()
+    };
+    assert!(
+        timing_verdict(&probe([2990, 8, 2, 0, 0], 180.0)).0,
+        "0.33% late, worst 180 us"
+    );
+    let (ok, why) = timing_verdict(&probe([2999, 0, 0, 0, 1], 6600.0));
+    assert!(
+        !ok && why.contains("worst wake 6600 us"),
+        "one 6.6 ms stall (a ppoll that woke late): {why}"
+    );
+    assert!(
+        !timing_verdict(&probe([2800, 150, 50, 0, 0], 400.0)).0,
+        "a host whose wakes are routinely late"
+    );
+    assert!(
+        !timing_verdict(&StatsSummary::default()).0,
+        "no cycles proves nothing"
+    );
 }

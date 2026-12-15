@@ -34,6 +34,7 @@ const CMD_ESTOP: u32 = 0x02;
 const CMD_RX_SDO: u32 = 0x04;
 const CMD_SET_AXIS_STATE: u32 = 0x07;
 const CMD_CLEAR_ERRORS: u32 = 0x18;
+const CMD_GET_ERROR: u32 = 0x03;
 const CMD_ENCODER_ESTIMATES: u32 = 0x09;
 /// Get_Iq: Iq_Setpoint f32 | Iq_Measured f32, in A. ODrive sends it periodically once its cyclic rate is set (Set_Axis_State is not needed).
 const CMD_GET_IQ: u32 = 0x14;
@@ -392,6 +393,8 @@ pub enum HostMsg {
         input_mode: u32,
     },
     ClearErrors,
+    /// Get_Error request: the drive answers with its active errors and disarm reason.
+    GetError,
     /// Get_Version request: the drive answers with its version.
     GetVersion,
     /// RxSdo write of a 32-bit parameter: the endpoint id comes from the firmware's flat_endpoints.json.
@@ -430,6 +433,7 @@ pub fn decode_host(f: &Frame) -> Option<(u8, HostMsg)> {
             torque_ff_nm: milli_at(6),
         },
         (CMD_CLEAR_ERRORS, _) => HostMsg::ClearErrors,
+        (CMD_GET_ERROR, 0) => HostMsg::GetError,
         (CMD_RX_SDO, 8) if f.data[0] == 1 => HostMsg::WriteParam {
             endpoint: u16::from_le_bytes([f.data[1], f.data[2]]),
             value: u32_at(4),
@@ -485,6 +489,29 @@ pub fn encode_estimates(node: u8, position_turns: f32, velocity_turns_per_s: f32
     data[..4].copy_from_slice(&position_turns.to_le_bytes());
     data[4..].copy_from_slice(&velocity_turns_per_s.to_le_bytes());
     frame(id(node, CMD_ENCODER_ESTIMATES), &data)
+}
+
+/// Host side: the Get_Error request for a node (a zero-length frame, like Get_Version).
+pub fn encode_get_error_request(node: u8) -> Frame {
+    frame(id(node, CMD_GET_ERROR), &[])
+}
+
+/// Drive side: a node's Get_Error reply, Active_Errors then Disarm_Reason (firmware 0.6.x: both are 'ODrive.Error' bit words).
+pub fn encode_error(node: u8, active: u32, disarm_reason: u32) -> Frame {
+    let mut data = [0; 8];
+    data[..4].copy_from_slice(&active.to_le_bytes());
+    data[4..].copy_from_slice(&disarm_reason.to_le_bytes());
+    frame(id(node, CMD_GET_ERROR), &data)
+}
+
+/// (node, active errors, disarm reason) of a Get_Error reply.
+pub fn decode_error(f: &Frame) -> Option<(u8, u32, u32)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_GET_ERROR && f.len == 8).then(|| {
+        let word = |at: usize| {
+            u32::from_le_bytes([f.data[at], f.data[at + 1], f.data[at + 2], f.data[at + 3]])
+        };
+        ((f.id >> 5) as u8, word(0), word(4))
+    })
 }
 
 /// The names of the set bits of a heartbeat's Axis_Error word (the 'ODrive.Error' bits of firmware 0.6.x), and the bits no name is known for.
@@ -648,6 +675,21 @@ mod tests {
             odrive.decode(&rx(0x021, &[0, 0, 0, 0, 8, 0, 0, 0])),
             Some(Rx::Health(1)),
             "healthy closed-loop heartbeat"
+        );
+    }
+
+    #[test]
+    fn a_get_error_reply_round_trips_and_the_request_decodes_on_the_drive_side() {
+        let reply = encode_error(2, ESTOP_REQUESTED, 0x2000);
+        assert_eq!(decode_error(&reply), Some((2, ESTOP_REQUESTED, 0x2000)));
+        assert_eq!(
+            decode_host(&encode_get_error_request(2)),
+            Some((2, HostMsg::GetError))
+        );
+        assert_eq!(
+            decode_error(&encode_get_error_request(2)),
+            None,
+            "a request is not a reply"
         );
     }
 

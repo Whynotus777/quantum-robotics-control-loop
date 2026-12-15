@@ -15,8 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::odrive::{
-    decode_host, encode_estimates, encode_heartbeat, encode_version, AxisState, HostMsg,
-    ESTOP_REQUESTED,
+    decode_host, encode_error, encode_estimates, encode_heartbeat, encode_version, AxisState,
+    HostMsg, ESTOP_REQUESTED,
 };
 use super::{Frame, FrameBus};
 use crate::rt::{self, RtConfig};
@@ -723,6 +723,15 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
         let Some(i) = self.axes.iter().position(|a| a.node == node) else {
             return;
         };
+        let dead = |mask: &AtomicU64| (mask.load(Relaxed) >> i) & 1 == 1;
+        if dead(&self.shared.mute_heartbeats) && dead(&self.shared.mute_estimates) {
+            return; // a drive that went quiet entirely answers nothing either
+        }
+        if msg == HostMsg::GetError {
+            let error = self.axes[i].error;
+            let _ = self.buses[usize::from(self.bus_of[i])].send(&encode_error(node, error, error));
+            return;
+        }
         if msg == HostMsg::GetVersion {
             if !self.cfg.answers_version {
                 return;
