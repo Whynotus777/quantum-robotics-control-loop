@@ -99,6 +99,16 @@ fn prefault_stack() {
     std::hint::black_box(&mut stack);
 }
 
+/// SCHED_FIFO priority of a simulated drive: below the control loop's 80, so a late simulated frame is the sim's own scheduling and the sim never preempts the loop.
+pub const SIM_PRIORITY: i32 = 70;
+
+/// Puts the calling thread (and the threads it then spawns) at [SIM_PRIORITY] when QRCL_SIM_FIFO is set: the in-process simulated drives of the vcan tests, which as normal threads are late on a busy runner. Opt-in until the CI A/B decides it; a denied priority is ignored.
+pub fn enter_sim_thread() {
+    if std::env::var_os("QRCL_SIM_FIFO").is_some() {
+        let _ = sys::set_fifo(SIM_PRIORITY);
+    }
+}
+
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`): time spent blocked or preempted does not
 /// count, so differences of it measure compute and stay valid on a loaded host. Zero where unsupported.
 #[inline]

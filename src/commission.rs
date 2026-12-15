@@ -571,8 +571,10 @@ impl Seen {
             (Some(read), Some(heard)) => read.saturating_duration_since(heard),
             _ => Duration::ZERO,
         };
+        // A runner stall counts only if its worst wake was as long as the quiet it must explain.
+        let wake = Duration::from_secs_f64(timing.wake_max_all_us * 1e-6);
         self.backlog_max >= quiet.max(Duration::from_millis(1))
-            || crate::hostload::runner_stalled(timing)
+            || (crate::hostload::runner_stalled(timing) && wake >= quiet)
     }
 }
 
@@ -1796,6 +1798,18 @@ mod retry_tests {
         assert!(
             !seen(7, 1).loop_side(&idle),
             "no feedback for 7 ms and no frame waited that long: the bus was silent"
+        );
+        let wake_1_2_ms = crate::stats::StatsSummary {
+            wake_max_all_us: 1200.0,
+            ..idle
+        };
+        assert!(
+            !seen(7, 1).loop_side(&wake_1_2_ms),
+            "a 1.2 ms wake cannot explain 7 ms of quiet"
+        );
+        assert!(
+            seen(1, 1).loop_side(&wake_1_2_ms),
+            "a 1.2 ms wake explains 1 ms of quiet"
         );
         assert!(
             seen(7, 8).loop_side(&idle),

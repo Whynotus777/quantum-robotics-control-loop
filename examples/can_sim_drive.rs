@@ -23,8 +23,6 @@ const JOINTS: usize = 3;
 const TICK: Duration = Duration::from_millis(1);
 /// How late a tick may start before the sim logs it: past the 2 ms feedback gap the loop logs.
 const LATE_TICK: Duration = Duration::from_millis(2);
-/// SCHED_FIFO priority of the sim: below the control loop's 80, so a late tick is the sim's own scheduling and the sim never preempts the loop.
-const SIM_PRIORITY: i32 = 70;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -91,7 +89,7 @@ fn main() {
         });
     // Real-time like a drive would be, on the CPU the demo keeps for simulated drives; where it is denied the sim runs as before and the SIM_RT line says so.
     let granted = rt::enter(&RtConfig {
-        priority: SIM_PRIORITY,
+        priority: rt::SIM_PRIORITY,
         cpu: rt::default_drive_cpu(),
         isolated: false,
     });
