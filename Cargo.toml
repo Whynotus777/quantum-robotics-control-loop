@@ -58,3 +58,7 @@ required-features = ["socketcan"]
 name = "commission"
 path = "src/bin/commission.rs"
 required-features = ["socketcan"]
+
+[[example]]
+name = "readiness"
+required-features = ["socketcan"]

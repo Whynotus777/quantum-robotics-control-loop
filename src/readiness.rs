@@ -1,0 +1,369 @@
+//! The one-command readiness check for plugging in an ODrive: it listens to the bus for heartbeat and encoder feedback, runs commissioning's safe-stop drill, proves the watchdog trips when feedback freezes, measures this host's wake timing against the runner preflight thresholds, and prints PASS/FAIL per item plus the hardware facts nobody has told it yet as UNKNOWN.
+
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use crate::can::layout::{Layout, Vendor};
+use crate::can::odrive::{decode_heartbeat, encode_estimates, AxisState};
+use crate::can::FrameBus;
+use crate::clock::{Clock, SystemClock};
+use crate::commission::{run, Options, Site, Status};
+use crate::safety::{EstopReason, SafetyAction, SafetyConfig, Watchdog};
+
+/// Share of idle 1 kHz wakes more than 10 us late a host may show, and the worst single wake (us): the runner preflight's thresholds (examples/runner_probe.rs), measured on 13 hosted runners.
+pub const LATE_SHARE_CUTOFF: f64 = 0.01;
+pub const WAKE_CUTOFF_US: f64 = 1000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    /// Not proved either way: not run, or a hardware fact nobody has supplied.
+    Unknown,
+}
+
+pub struct Row {
+    pub item: &'static str,
+    pub verdict: Verdict,
+    pub detail: String,
+}
+
+/// What the check may do and expect. The three hardware questions are None until someone sets them; the check never relies on a guessed answer.
+pub struct Config {
+    /// How long the bus is listened to for heartbeat and feedback.
+    pub observe: Duration,
+    /// Lowest acceptable encoder feedback rate per axis (Hz) and the longest acceptable silence between two frames.
+    pub min_feedback_hz: f64,
+    pub max_feedback_gap: Duration,
+    /// The loop's sensor timeout the watchdog item is proved against.
+    pub sensor_timeout: Duration,
+    /// Loop rate of the watchdog and timing items.
+    pub hz: f64,
+    /// Run commissioning's jog and safe-stop drill, which moves the axes; without it that item is UNKNOWN.
+    pub allow_motion: bool,
+    pub odrive_model: Option<String>,
+    pub estop_cuts_dc: Option<bool>,
+    pub encoder_index_wired: Option<bool>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            observe: Duration::from_secs(1),
+            min_feedback_hz: 20.0,
+            max_feedback_gap: Duration::from_millis(50),
+            sensor_timeout: SafetyConfig::default().sensor_timeout,
+            hz: 1000.0,
+            allow_motion: false,
+            odrive_model: None,
+            estop_cuts_dc: None,
+            encoder_index_wired: None,
+        }
+    }
+}
+
+/// What the bus showed for one axis during the listen.
+#[derive(Default)]
+struct Axis {
+    heartbeats: u32,
+    state: Option<u8>,
+    error: u32,
+    feedback: Vec<Instant>,
+}
+
+/// Every check, in order. 'allow_motion' off leaves the safe-stop item UNKNOWN; the layout's non-ODrive joints are ignored.
+pub fn check<S: Site>(
+    site: &S,
+    layout: &Layout,
+    cfg: &Config,
+    opts: &Options,
+    interface: &str,
+) -> Vec<Row> {
+    let nodes: Vec<u8> = layout
+        .joints
+        .iter()
+        .filter(|j| j.vendor == Vendor::Odrive)
+        .map(|j| j.id)
+        .collect();
+    let mut axes: Vec<Axis> = nodes.iter().map(|_| Axis::default()).collect();
+    let mut rows = Vec::new();
+    let heard_until = Instant::now() + cfg.observe;
+    let listened = match site.rx() {
+        Ok(mut rx) => {
+            let end = heard_until;
+            while Instant::now() < end {
+                let Ok(Some((f, at))) = rx.recv_stamped(Duration::from_millis(5)) else {
+                    continue;
+                };
+                for (a, &n) in axes.iter_mut().zip(&nodes) {
+                    if let Some((node, error, state)) = decode_heartbeat(&f).filter(|h| h.0 == n) {
+                        let _ = node;
+                        (a.heartbeats, a.state, a.error) = (a.heartbeats + 1, Some(state), error);
+                    } else if f.id == encode_estimates(n, 0.0, 0.0).id {
+                        a.feedback.push(at);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+    rows.push(match listened {
+        Err(e) => Row {
+            item: "heartbeat and axis state",
+            verdict: Verdict::Fail,
+            detail: format!("cannot listen: {e}"),
+        },
+        Ok(()) if nodes.is_empty() => Row {
+            item: "heartbeat and axis state",
+            verdict: Verdict::Fail,
+            detail: "the layout has no ODrive joint".into(),
+        },
+        Ok(()) => heartbeat_row(&nodes, &axes),
+    });
+    rows.push(feedback_row(&nodes, &axes, cfg));
+    rows.push(safe_stop_row(site, layout, cfg, opts, interface));
+    rows.push(watchdog_row(&axes, cfg, heard_until));
+    rows.push(timing_row(cfg));
+    rows.extend(unknowns(cfg));
+    rows
+}
+
+fn heartbeat_row(nodes: &[u8], axes: &[Axis]) -> Row {
+    let mut detail = String::new();
+    let mut ok = true;
+    for (a, n) in axes.iter().zip(nodes) {
+        let healthy = a.heartbeats > 0
+            && a.error == 0
+            && matches!(a.state, Some(s) if s == AxisState::Idle as u8 || s == AxisState::ClosedLoopControl as u8);
+        ok &= healthy;
+        let _ = write!(
+            detail,
+            "node {n}: {} heartbeats, state {:?}, error {:#x}{}; ",
+            a.heartbeats,
+            a.state,
+            a.error,
+            if healthy { "" } else { " (not healthy)" }
+        );
+    }
+    Row {
+        item: "heartbeat and axis state",
+        verdict: if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
+    }
+}
+
+fn feedback_row(nodes: &[u8], axes: &[Axis], cfg: &Config) -> Row {
+    let mut detail = String::new();
+    let mut ok = true;
+    for (a, n) in axes.iter().zip(nodes) {
+        let hz = a.feedback.len() as f64 / cfg.observe.as_secs_f64();
+        let gap = a
+            .feedback
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .max()
+            .unwrap_or(Duration::MAX);
+        let age = a.feedback.last().map_or(Duration::MAX, |t| t.elapsed());
+        let healthy =
+            hz >= cfg.min_feedback_hz && gap <= cfg.max_feedback_gap && age <= cfg.max_feedback_gap;
+        ok &= healthy;
+        let shown = |d: Duration| {
+            if d == Duration::MAX {
+                "no frames".to_string()
+            } else {
+                format!("{d:?}")
+            }
+        };
+        let _ = write!(
+            detail,
+            "node {n}: {hz:.0} Hz, longest gap {}, last frame {} ago{}; ",
+            shown(gap),
+            shown(age),
+            if healthy {
+                ""
+            } else {
+                " (below the floor or too quiet)"
+            }
+        );
+    }
+    Row {
+        item: "encoder feedback rate and age",
+        verdict: if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
+    }
+}
+
+fn safe_stop_row<S: Site>(
+    site: &S,
+    layout: &Layout,
+    cfg: &Config,
+    opts: &Options,
+    interface: &str,
+) -> Row {
+    let item = "safe stop within its decel limit";
+    if !cfg.allow_motion {
+        return Row {
+            item,
+            verdict: Verdict::Unknown,
+            detail: "not run: it moves the axes; pass --yes to allow motion".into(),
+        };
+    }
+    let report = run(
+        site,
+        layout,
+        &Options {
+            yes: true,
+            ..opts.clone()
+        },
+        interface,
+        &mut |_| true,
+    );
+    match report.stages.iter().find(|s| s.name == "safe_stop") {
+        Some(s) => Row {
+            item,
+            verdict: if s.status == Status::Pass {
+                Verdict::Pass
+            } else {
+                Verdict::Fail
+            },
+            detail: s.detail.clone(),
+        },
+        None => Row {
+            item,
+            verdict: Verdict::Fail,
+            detail: "commissioning stopped before the safe-stop drill".into(),
+        },
+    }
+}
+
+/// The loop's watchdog against feedback that stops: live feedback is required first (a bus with none cannot prove anything), then the loop stops consuming it, as a frozen sensor would, and the watchdog must latch StaleSensor within its timeout plus two periods and command zero. The drive's own reaction to host silence is commissioning's job.
+fn watchdog_row(axes: &[Axis], cfg: &Config, heard_until: Instant) -> Row {
+    let item = "watchdog trips when feedback stops";
+    let Some(last) = axes.iter().filter_map(|a| a.feedback.last()).max() else {
+        return Row {
+            item,
+            verdict: Verdict::Fail,
+            detail: "no feedback was heard, so there is no live feedback to freeze".into(),
+        };
+    };
+    let quiet = heard_until.saturating_duration_since(*last);
+    if quiet > cfg.max_feedback_gap {
+        return Row {
+            item,
+            verdict: Verdict::Fail,
+            detail: format!("feedback had already stopped {quiet:?} before the listen ended"),
+        };
+    }
+    let mut dog = Watchdog::<1>::new(SafetyConfig {
+        sensor_timeout: cfg.sensor_timeout,
+        ..SafetyConfig::default()
+    });
+    let (clock, period) = (
+        SystemClock::default(),
+        Duration::from_secs_f64(1.0 / cfg.hz),
+    );
+    let (frozen, mut next) = (clock.now(), clock.now());
+    let limit = cfg.sensor_timeout + 2 * period;
+    loop {
+        let age = frozen.elapsed();
+        if let SafetyAction::Estop(reason) = dog.check_sensor(age) {
+            let mut command = [1.0];
+            dog.filter(&mut command);
+            let ok = reason == EstopReason::StaleSensor && age <= limit && command == [0.0];
+            return Row { item, verdict: if ok { Verdict::Pass } else { Verdict::Fail }, detail: format!("tripped {reason:?} after {age:?} of frozen feedback (limit {limit:?}), command {command:?}") };
+        }
+        if age > limit {
+            return Row {
+                item,
+                verdict: Verdict::Fail,
+                detail: format!("still running after {age:?} of frozen feedback (limit {limit:?})"),
+            };
+        }
+        next += period;
+        clock.sleep_until(next, Duration::ZERO);
+    }
+}
+
+/// Idle wake lateness of this host over one second at the loop rate, against the runner preflight's two thresholds.
+fn timing_row(cfg: &Config) -> Row {
+    let (clock, period) = (
+        SystemClock::default(),
+        Duration::from_secs_f64(1.0 / cfg.hz),
+    );
+    let cycles = cfg.hz as usize;
+    let (mut next, mut late, mut worst) = (clock.now(), 0, Duration::ZERO);
+    for _ in 0..cycles {
+        next += period;
+        clock.sleep_until(next, Duration::ZERO);
+        let lateness = clock.now().saturating_duration_since(next);
+        late += usize::from(lateness > Duration::from_micros(10));
+        worst = worst.max(lateness);
+    }
+    let share = late as f64 / cycles as f64;
+    let ok = share <= LATE_SHARE_CUTOFF && worst.as_secs_f64() * 1e6 <= WAKE_CUTOFF_US;
+    Row { item: "loop timing against the preflight thresholds", verdict: if ok { Verdict::Pass } else { Verdict::Fail }, detail: format!(
+            "{late} of {cycles} wakes over 10 us late ({:.2}% against {:.0}%), worst wake {worst:?} (limit {WAKE_CUTOFF_US:.0} us); SCHED_FIFO {}",
+            share * 100.0,
+            LATE_SHARE_CUTOFF * 100.0,
+            if crate::rt::enter_once().fifo.is_ok() { "granted" } else { "not granted: a plain timer wakes late by design" }
+        ),
+    }
+}
+
+/// The open hardware questions: UNKNOWN until set, with the safe assumption the check makes meanwhile.
+fn unknowns(cfg: &Config) -> Vec<Row> {
+    let fact = |item, set: Option<String>, assumed: &str| Row {
+        item,
+        verdict: Verdict::Unknown,
+        detail: set.map_or_else(
+            || format!("not set; assumed for safety: {assumed}"),
+            |v| format!("set to {v}, not verified by this check"),
+        ),
+    };
+    vec![
+        fact(
+            "ODrive model",
+            cfg.odrive_model.clone(),
+            "nothing model-specific is relied on",
+        ),
+        fact(
+            "e-stop cuts DC power",
+            cfg.estop_cuts_dc.map(|v| v.to_string()),
+            "it does not: the check relies only on the commanded stop",
+        ),
+        fact(
+            "encoder index wired",
+            cfg.encoder_index_wired.map(|v| v.to_string()),
+            "it is not: no index search or homing is relied on",
+        ),
+    ]
+}
+
+/// True when nothing failed and the four proved items all passed.
+pub fn safe_to_run(rows: &[Row]) -> bool {
+    rows.iter().take(5).all(|r| r.verdict == Verdict::Pass)
+}
+
+/// One line per item, 'PASS', 'FAIL' or 'UNKNOWN' first, then the verdict on the whole.
+pub fn render(rows: &[Row]) -> String {
+    let mut out = String::new();
+    for r in rows {
+        let tag = match r.verdict {
+            Verdict::Pass => "PASS   ",
+            Verdict::Fail => "FAIL   ",
+            Verdict::Unknown => "UNKNOWN",
+        };
+        let _ = writeln!(out, "{tag} {}: {}", r.item, r.detail);
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        if safe_to_run(rows) {
+            "READY: every proved item passed (nothing here is a hardware result unless run on a real bus)"
+        } else {
+            "NOT READY: at least one item did not pass"
+        }
+    );
+    out
+}
