@@ -487,6 +487,45 @@ pub fn encode_estimates(node: u8, position_turns: f32, velocity_turns_per_s: f32
     frame(id(node, CMD_ENCODER_ESTIMATES), &data)
 }
 
+/// The names of the set bits of a heartbeat's Axis_Error word (the 'ODrive.Error' bits of firmware 0.6.x), and the bits no name is known for.
+pub fn axis_error_names(error: u32) -> (Vec<&'static str>, u32) {
+    const BITS: [(u32, &str); 22] = [
+        (0x1, "INITIALIZING"),
+        (0x2, "SYSTEM_LEVEL"),
+        (0x4, "TIMING_ERROR"),
+        (0x8, "MISSING_ESTIMATE"),
+        (0x10, "BAD_CONFIG"),
+        (0x20, "DRV_FAULT"),
+        (0x40, "MISSING_INPUT"),
+        (0x100, "DC_BUS_OVER_VOLTAGE"),
+        (0x200, "DC_BUS_UNDER_VOLTAGE"),
+        (0x400, "DC_BUS_OVER_CURRENT"),
+        (0x800, "DC_BUS_OVER_REGEN_CURRENT"),
+        (0x1000, "CURRENT_LIMIT_VIOLATION"),
+        (0x2000, "MOTOR_OVER_TEMP"),
+        (0x4000, "INVERTER_OVER_TEMP"),
+        (0x8000, "VELOCITY_LIMIT_VIOLATION"),
+        (0x1_0000, "POSITION_LIMIT_VIOLATION"),
+        (WATCHDOG_TIMER_EXPIRED, "WATCHDOG_TIMER_EXPIRED"),
+        (ESTOP_REQUESTED, "ESTOP_REQUESTED"),
+        (0x400_0000, "SPINOUT_DETECTED"),
+        (0x800_0000, "BRAKE_RESISTOR_DISARMED"),
+        (0x1000_0000, "THERMISTOR_DISCONNECTED"),
+        (0x4000_0000, "CALIBRATION_ERROR"),
+    ];
+    let names: Vec<_> = BITS
+        .iter()
+        .filter(|(b, _)| error & b != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    let known: u32 = BITS
+        .iter()
+        .filter(|(b, _)| error & b != 0)
+        .map(|(b, _)| b)
+        .sum();
+    (names, error & !known)
+}
+
 /// (node, error word, axis state) of a heartbeat frame.
 pub fn decode_heartbeat(f: &Frame) -> Option<(u8, u32, u8)> {
     (f.id <= 0x7FF && f.id & 0x1F == CMD_HEARTBEAT && f.len >= 5).then(|| {
@@ -610,6 +649,23 @@ mod tests {
             Some(Rx::Health(1)),
             "healthy closed-loop heartbeat"
         );
+    }
+
+    #[test]
+    fn error_words_decode_to_names_and_leave_unnamed_bits_separate() {
+        assert_eq!(axis_error_names(0), (vec![], 0));
+        assert_eq!(
+            axis_error_names(ESTOP_REQUESTED | WATCHDOG_TIMER_EXPIRED | 0x2000),
+            (
+                vec![
+                    "MOTOR_OVER_TEMP",
+                    "WATCHDOG_TIMER_EXPIRED",
+                    "ESTOP_REQUESTED"
+                ],
+                0
+            )
+        );
+        assert_eq!(axis_error_names(0x4 | 0x80), (vec!["TIMING_ERROR"], 0x80));
     }
 
     #[test]

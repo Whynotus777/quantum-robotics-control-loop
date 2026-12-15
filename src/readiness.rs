@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use crate::can::layout::{Layout, Vendor};
-use crate::can::odrive::{decode_heartbeat, encode_estimates, AxisState};
+use crate::can::odrive::{axis_error_names, decode_heartbeat, encode_estimates, AxisState};
 use crate::can::FrameBus;
 use crate::clock::{Clock, SystemClock};
 use crate::commission::{run, Options, Site, Status};
@@ -35,6 +35,8 @@ pub struct Config {
     /// Lowest acceptable encoder feedback rate per axis (Hz) and the longest acceptable silence between two frames.
     pub min_feedback_hz: f64,
     pub max_feedback_gap: Duration,
+    /// The longest acceptable silence between two heartbeats (the ODrive default period is 100 ms).
+    pub max_heartbeat_gap: Duration,
     /// The loop's sensor timeout the watchdog item is proved against.
     pub sensor_timeout: Duration,
     /// Loop rate of the watchdog and timing items.
@@ -52,6 +54,7 @@ impl Default for Config {
             observe: Duration::from_secs(1),
             min_feedback_hz: 20.0,
             max_feedback_gap: Duration::from_millis(50),
+            max_heartbeat_gap: Duration::from_millis(250),
             sensor_timeout: SafetyConfig::default().sensor_timeout,
             hz: 1000.0,
             allow_motion: false,
@@ -69,6 +72,22 @@ struct Axis {
     state: Option<u8>,
     error: u32,
     feedback: Vec<Instant>,
+    /// When any frame of this node last arrived (heartbeat or feedback).
+    last_any: Option<Instant>,
+    last_heartbeat: Option<Instant>,
+}
+
+/// The decoded Axis_Error word: "none", or the names of its set bits and any unnamed remainder.
+fn describe_error(error: u32) -> String {
+    let (names, rest) = axis_error_names(error);
+    match (names.is_empty(), rest) {
+        (true, 0) => "none".to_string(),
+        (_, 0) => format!("{error:#x} = {}", names.join(" | ")),
+        _ => format!(
+            "{error:#x} = {} (unnamed bits {rest:#x})",
+            names.join(" | ")
+        ),
+    }
 }
 
 /// Every check, in order. 'allow_motion' off leaves the safe-stop item UNKNOWN; the layout's non-ODrive joints are ignored.
@@ -99,8 +118,10 @@ pub fn check<S: Site>(
                     if let Some((node, error, state)) = decode_heartbeat(&f).filter(|h| h.0 == n) {
                         let _ = node;
                         (a.heartbeats, a.state, a.error) = (a.heartbeats + 1, Some(state), error);
+                        (a.last_any, a.last_heartbeat) = (Some(at), Some(at));
                     } else if f.id == encode_estimates(n, 0.0, 0.0).id {
                         a.feedback.push(at);
+                        a.last_any = Some(at);
                     }
                 }
             }
@@ -122,6 +143,7 @@ pub fn check<S: Site>(
         Ok(()) => heartbeat_row(&nodes, &axes),
     });
     rows.push(feedback_row(&nodes, &axes, cfg));
+    rows.push(silence_row(&nodes, &axes, cfg, heard_until));
     rows.push(safe_stop_row(site, layout, cfg, opts, interface));
     rows.push(watchdog_row(&axes, cfg, heard_until));
     rows.push(timing_row(cfg));
@@ -139,10 +161,10 @@ fn heartbeat_row(nodes: &[u8], axes: &[Axis]) -> Row {
         ok &= healthy;
         let _ = write!(
             detail,
-            "node {n}: {} heartbeats, state {:?}, error {:#x}{}; ",
+            "node {n}: {} heartbeats, state {:?}, error {}{}; ",
             a.heartbeats,
             a.state,
-            a.error,
+            describe_error(a.error),
             if healthy { "" } else { " (not healthy)" }
         );
     }
@@ -191,6 +213,58 @@ fn feedback_row(nodes: &[u8], axes: &[Axis], cfg: &Config) -> Row {
         item: "encoder feedback rate and age",
         verdict: if ok { Verdict::Pass } else { Verdict::Fail },
         detail,
+    }
+}
+
+/// The drive side going quiet, told apart from the software freeze: at the end of the listen every ODrive node must have sent a heartbeat and a feedback frame within the longest allowed gap. A node with neither is silent (drive, bus or power); one with heartbeats but no feedback has lost its encoder stream.
+fn silence_row(nodes: &[u8], axes: &[Axis], cfg: &Config, heard_until: Instant) -> Row {
+    let quiet =
+        |t: Option<Instant>| t.map_or(Duration::MAX, |t| heard_until.saturating_duration_since(t));
+    let mut detail = String::new();
+    let mut ok = true;
+    for (a, n) in axes.iter().zip(nodes) {
+        let (any, beat, feed) = (
+            quiet(a.last_any),
+            quiet(a.last_heartbeat),
+            quiet(a.feedback.last().copied()),
+        );
+        let problem = if any > cfg.max_feedback_gap {
+            Some(format!(
+                "the drive side is silent: no frame of any kind for {}",
+                shown(any)
+            ))
+        } else if feed > cfg.max_feedback_gap {
+            Some(format!(
+                "heartbeats continue but feedback has been silent for {}",
+                shown(feed)
+            ))
+        } else if beat > cfg.max_heartbeat_gap {
+            Some(format!(
+                "feedback continues but heartbeats have been silent for {}",
+                shown(beat)
+            ))
+        } else {
+            None
+        };
+        ok &= problem.is_none();
+        let _ = write!(
+            detail,
+            "node {n}: {}; ",
+            problem.unwrap_or_else(|| "sending".into())
+        );
+    }
+    Row {
+        item: "drive keeps sending (drive-side silence)",
+        verdict: if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
+    }
+}
+
+fn shown(d: Duration) -> String {
+    if d == Duration::MAX {
+        "the whole listen".to_string()
+    } else {
+        format!("{d:?}")
     }
 }
 
@@ -332,6 +406,11 @@ fn unknowns(cfg: &Config) -> Vec<Row> {
             cfg.estop_cuts_dc.map(|v| v.to_string()),
             "it does not: the check relies only on the commanded stop",
         ),
+        Row {
+            item: "motor, encoder and controller error fields",
+            verdict: Verdict::Unknown,
+            detail: "not read: the heartbeat carries one Axis_Error word (decoded above); the separate error fields are polled by request (Get_Error 0x03 on 0.6.x), which this check does not send".into(),
+        },
         fact(
             "encoder index wired",
             cfg.encoder_index_wired.map(|v| v.to_string()),
@@ -340,9 +419,12 @@ fn unknowns(cfg: &Config) -> Vec<Row> {
     ]
 }
 
-/// True when nothing failed and the four proved items all passed.
+/// The items check() proves (the rest are the UNKNOWN hardware facts).
+const PROVED: usize = 6;
+
+/// True when the proved items all passed.
 pub fn safe_to_run(rows: &[Row]) -> bool {
-    rows.iter().take(5).all(|r| r.verdict == Verdict::Pass)
+    rows.iter().take(PROVED).all(|r| r.verdict == Verdict::Pass)
 }
 
 /// One line per item, 'PASS', 'FAIL' or 'UNKNOWN' first, then the verdict on the whole.

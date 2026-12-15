@@ -1,0 +1,97 @@
+//! Ignored test of the readiness check over a Linux virtual CAN interface against the simulated ODrive, through SocketSite: a healthy rig passes the proved items, and a drive sim that stops sending mid-listen fails the silence, feedback and watchdog items. Prints each run's checklist for the CI log. Run by scripts/run_vcan.sh.
+#![cfg(all(feature = "socketcan", target_os = "linux"))]
+
+use std::time::Duration;
+
+use quantum_control_core::can::layout::Layout;
+use quantum_control_core::can::sim_odrive::{SimOdrive, SimOdriveConfig};
+use quantum_control_core::can::socket::{RxFilter, SocketBus};
+use quantum_control_core::commission::{Options, SocketSite};
+use quantum_control_core::readiness::{check, render, safe_to_run, Config, Row, Verdict};
+use quantum_control_core::sim::shared_plant;
+
+/// The checklist over vcan; 'stop_after' makes the drive sim go quiet that long into the listen.
+fn rig(stop_after: Option<Duration>) -> Vec<Row> {
+    let ifc = std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into());
+    let bus = SocketBus::open(&ifc, &[RxFilter { id: 0, mask: 0 }]).expect("open drive side");
+    let drives = SimOdrive::spawn(
+        bus,
+        [1, 2, 3],
+        shared_plant::<3>(0.02, 0.05),
+        SimOdriveConfig {
+            heartbeat_period: Duration::from_millis(20),
+            ..SimOdriveConfig::default()
+        },
+    );
+    let mut text =
+        String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
+    for i in 0..3 {
+        text += &format!(
+            "joint {i} odrive id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3\n",
+            i + 1
+        );
+    }
+    let layout = Layout::parse(&text).expect("layout");
+    let cfg = Config {
+        observe: Duration::from_millis(800),
+        hz: 250.0,
+        ..Config::default()
+    };
+    let drives = &drives;
+    let rows = std::thread::scope(|s| {
+        if let Some(after) = stop_after {
+            s.spawn(move || {
+                std::thread::sleep(after);
+                (0..3).for_each(|a| {
+                    drives.mute_heartbeats(a, true);
+                    drives.mute_estimates(a, true);
+                });
+            });
+        }
+        check(
+            &SocketSite(ifc.clone()),
+            &layout,
+            &cfg,
+            &Options::default(),
+            &ifc,
+        )
+    });
+    println!(
+        "--- readiness over {ifc}, drive sim {} ---\n{}",
+        stop_after.map_or("sending throughout".to_string(), |d| format!(
+            "stops sending {d:?} into the listen"
+        )),
+        render(&rows)
+    );
+    rows
+}
+
+fn verdict(rows: &[Row], item: &str) -> Verdict {
+    rows.iter()
+        .find(|r| r.item == item)
+        .unwrap_or_else(|| panic!("no row {item}"))
+        .verdict
+}
+
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn a_healthy_sim_passes_and_one_that_stops_sending_fails_silence_feedback_and_watchdog() {
+    let rows = rig(None);
+    for item in [
+        "heartbeat and axis state",
+        "encoder feedback rate and age",
+        "drive keeps sending (drive-side silence)",
+        "watchdog trips when feedback stops",
+    ] {
+        assert_eq!(verdict(&rows, item), Verdict::Pass, "healthy: {item}");
+    }
+    let rows = rig(Some(Duration::from_millis(300)));
+    for item in [
+        "drive keeps sending (drive-side silence)",
+        "encoder feedback rate and age",
+        "watchdog trips when feedback stops",
+    ] {
+        assert_eq!(verdict(&rows, item), Verdict::Fail, "drive stopped: {item}");
+    }
+    assert!(!safe_to_run(&rows));
+}
