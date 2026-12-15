@@ -80,8 +80,9 @@ impl Site for SocketSite {
         let any = [crate::can::socket::RxFilter { id: 0, mask: 0 }];
         Self::Rx::open_pair(&self.0, &any).map_err(|e| format!("open {}: {e}", self.0))
     }
+    /// Waits to each release with `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`, which cannot oversleep by the time spent between computing the wait and starting it (the relative sleep can). A SCHED_FIFO thread`s timer slack is already ignored by the kernel, so there is none to set.
     fn clock(&self) -> Self::Clk {
-        Self::Clk::default()
+        crate::clock::SystemClock { absolute: true }
     }
 }
 
