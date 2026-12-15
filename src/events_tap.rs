@@ -472,6 +472,8 @@ pub struct ObservedMotor<M, const N: usize> {
     ramp: Option<Ramp<N>>,
     engaged: bool,
     stopped: bool,
+    /// When the safe-stop ramp last stepped, so a stalled host reads its deceleration over the time that passed.
+    stepped: Option<Instant>,
     last: [f64; N],
     faults: Option<JointFaults>,
 }
@@ -491,6 +493,7 @@ impl<M, const N: usize> ObservedMotor<M, N> {
             ramp: None,
             engaged: false,
             stopped: false,
+            stepped: None,
             last: [0.0; N],
             faults: None,
         }
@@ -526,6 +529,7 @@ impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for ObservedMotor<M, N> {
                     faults.clear();
                 }
                 self.ramp = None;
+                self.stepped = None;
                 self.engaged = false;
                 self.stopped = false;
             }
@@ -539,8 +543,17 @@ impl<M: MotorOutput<N>, const N: usize> MotorOutput<N> for ObservedMotor<M, N> {
                     .ramp
                     .get_or_insert_with(|| Ramp::start(limits, &self.last, &velocity, &position));
                 let fresh = self.shared.fresh.swap(false, Relaxed);
-                let (ramped, at_rest) =
-                    ramp.step(limits, &velocity, fresh, self.shared.faulted.load(Relaxed));
+                let now = Instant::now();
+                let lapsed = self.stepped.replace(now).map_or(1.0, |at| {
+                    now.duration_since(at).as_secs_f64() / limits.period_s
+                });
+                let (ramped, at_rest) = ramp.step(
+                    limits,
+                    &velocity,
+                    fresh,
+                    lapsed,
+                    self.shared.faulted.load(Relaxed),
+                );
                 out = ramped;
                 let at = Joint {
                     velocity: velocity[joint],

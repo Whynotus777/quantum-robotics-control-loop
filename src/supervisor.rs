@@ -77,12 +77,13 @@ impl<const N: usize> Ramp<N> {
         }
     }
 
-    /// One period of the ramp ('fresh': the measured velocities are new since the last period, which a drive that reports slower than the loop only is on some periods): the command for every joint in its own mode, and whether all are at rest (reference at zero and measured speed below [STILL_RAD_S]); the joints in 'faulted' (bit i is joint i) report nothing to judge by and their own drive stops them, so they do not count.
+    /// One period of the ramp ('lapsed': the control periods of wall time since the previous step, one on pace and more after a host stall that the held torque braked through, so the deceleration is read over the time that passed; 'fresh': the measured velocities are new since the last period, which a drive that reports slower than the loop only is on some periods): the command for every joint in its own mode, and whether all are at rest (reference at zero and measured speed below [STILL_RAD_S]); the joints in 'faulted' (bit i is joint i) report nothing to judge by and their own drive stops them, so they do not count.
     pub fn step(
         &mut self,
         limits: &Limits<N>,
         measured_velocity: &[f64; N],
         fresh: bool,
+        lapsed: f64,
         faulted: u64,
     ) -> ([f64; N], bool) {
         let mut out = [0.0; N];
@@ -117,7 +118,7 @@ impl<const N: usize> Ramp<N> {
                         1.0
                     };
                     // A stale reading says nothing new: the torque holds, instead of braking blind and then over-reading the next step as one period's deceleration.
-                    self.since[j] += 1.0;
+                    self.since[j] += lapsed.max(1.0);
                     if !fresh {
                         out[j] = self.torque[j];
                         continue;
