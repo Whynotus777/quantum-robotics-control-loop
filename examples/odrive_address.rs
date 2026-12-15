@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use quantum_control_core::can::odrive_address::{assign, enumerate, plan_assign};
-use quantum_control_core::can::socket::SocketBus;
+use quantum_control_core::can::socket::{RxFilter, SocketBus};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,7 +39,9 @@ fn main() {
         }
         return;
     }
-    let mut bus = SocketBus::open(iface, &[]).unwrap_or_else(|e| panic!("open {iface}: {e}"));
+    // An empty filter list would make the socket transmit-only: listen for the Address command (cmd 6) of any node.
+    let mut bus = SocketBus::open(iface, &[RxFilter { id: 6, mask: 0x1F }])
+        .unwrap_or_else(|e| panic!("open {iface}: {e}"));
     if let Some((serial, node)) = assignment {
         match assign(&mut bus, serial, node, window).expect("bus") {
             Ok(()) => println!("serial {serial:#x} answers at node {node}; save the drive's configuration to keep it"),
