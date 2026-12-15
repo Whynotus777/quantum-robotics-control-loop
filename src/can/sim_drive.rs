@@ -106,9 +106,6 @@ impl<const N: usize> SimDrive<N> {
             .last_tick
             .replace(now)
             .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-        for (j, rad) in self.side.placements().into_iter().filter(|p| p.0 < N) {
-            self.motor.0.lock().expect("plant poisoned").place(j, rad);
-        }
         let mut heard = [false; N];
         for msg in commands {
             if let DriveMsg::Command(j, c) = msg {
@@ -146,6 +143,10 @@ impl<const N: usize> SimDrive<N> {
             if !self.watchdog[j].is_zero() && self.quiet[j] >= self.watchdog[j] {
                 self.target[j] = JointCommand::torque(0.0);
             }
+        }
+        // Placed after this tick's frames, so a homing that finishes in this tick moves the plant before the feedback a SYNC in the same tick asks for.
+        for (j, rad) in self.side.placements().into_iter().filter(|p| p.0 < N) {
+            self.motor.0.lock().expect("plant poisoned").place(j, rad);
         }
         let s = self.sensor.read()?;
         let mut torque = [0.0; N];
