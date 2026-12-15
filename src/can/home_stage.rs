@@ -149,8 +149,9 @@ fn hard_stop(iface: &str, j: &Joint, iq: Option<Iq>) -> Result<(String, f64, f64
     let spec = j.setup.homing().ok_or("no homing configured")?;
     let mut setup =
         SocketBus::open(iface, &[RxFilter { id: 0, mask: 0 }]).map_err(|e| e.to_string())?;
-    let frames = std::iter::once(codec.clear_errors(0)).chain(codec.arm(0, ControlMode::Torque));
-    for f in frames {
+    clear_errors_confirmed(&codec, &mut setup, Duration::from_secs(1))
+        .map_err(|e| format!("the latched e-stop did not clear: {e}"))?;
+    for f in codec.arm(0, ControlMode::Torque) {
         setup.send(&f).map_err(|e| e.kind.to_string())?;
     }
     let filters: Vec<RxFilter> = codec

@@ -240,6 +240,8 @@ fn stream(cfg: &Config, homed: &[Option<f64>; AXES]) -> Result<Moved, String> {
                     Duration::from_millis(500),
                 )
                 .map_err(|e| format!("joint {j} did not take the position mapping: {e:?}"))?;
+                cia402::seed_target(&mut setup, nodes[j], Duration::from_millis(500))
+                    .map_err(|e| format!("joint {j} did not take its target position: {e:?}"))?;
                 send(&mut setup, codec.arm(j, ControlMode::Position))?;
             }
             drop(setup);

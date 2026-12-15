@@ -606,6 +606,24 @@ pub fn configure<B: FrameBus>(
 pub const CONTROLWORD: u16 = 0x6040;
 pub const STATUSWORD: u16 = 0x6041;
 pub const POSITION_ACTUAL: u16 = 0x6064;
+pub const TARGET_POSITION: u16 = 0x607A;
+
+/// Writes the target position (0x607A) to the position the drive reports (0x6064) and returns it: a CSP drive enabled before the host's first RPDO lands then holds where it is instead of driving to a stale target (0 at power-up).
+pub fn seed_target<B: FrameBus>(
+    bus: &mut B,
+    node: u8,
+    timeout: Duration,
+) -> Result<i32, ConfigError> {
+    let at = read_object(bus, node, POSITION_ACTUAL, 0, timeout)?;
+    let (index, sub) = (TARGET_POSITION, 0);
+    match exchange(bus, node, &sdo_download(node, index, sub, at, 4), timeout)? {
+        Some((i, s, SdoReply::Ack)) if (i, s) == (index, sub) => Ok(at as i32),
+        Some((i, s, SdoReply::Abort(code))) if (i, s) == (index, sub) => {
+            Err(ConfigError::Aborted { index, sub, code })
+        }
+        _ => Err(ConfigError::NoReply { index, sub }),
+    }
+}
 pub const HOMING_METHOD: u16 = 0x6098;
 /// Mode of operation 6: homing.
 pub const MODE_HOMING: u8 = 6;

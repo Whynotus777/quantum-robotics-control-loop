@@ -65,6 +65,10 @@ struct Axis {
     home_error: bool,
     home_fault: bool,
     position_obj: i32,
+    /// The target position object (0x607A, user units): 0 at power-up, set by SDO or by a CSP RPDO; an enabled CSP drive drives to it until the next RPDO lands.
+    target: i32,
+    /// The state the plant was last commanded for: a state change by SDO (homing's switch-off, an enable) commands the plant too, not only an RPDO.
+    plant_state: State,
 }
 
 impl Axis {
@@ -169,6 +173,8 @@ impl<const N: usize> SimCia402<N> {
             home_error: false,
             home_fault: false,
             position_obj: 0,
+            target: 0,
+            plant_state: State::SwitchOnDisabled,
         };
         Self {
             ids,
@@ -299,6 +305,13 @@ impl<const N: usize> SimCia402<N> {
                     a.dictionary.retain(|(k, _)| *k != (index, sub));
                     a.dictionary.push(((index, sub), value));
                     reply[0] = 0x60;
+                    // Writing a watch's time restarts it (CiA 301): it runs again from the first heartbeat or RPDO after the write, not from one seen before (a commissioning drill's).
+                    match (index, sub) {
+                        (CONSUMER_HEARTBEAT, 1) => (a.hb_last, a.hb_seen) = (None, false),
+                        (0x1400, 5) => (a.rpdo_last, a.rpdo_seen) = (None, false),
+                        (TARGET_POSITION, 0) => a.target = value as i32,
+                        _ => {}
+                    }
                     if index == CONTROLWORD {
                         let cw = value as u16;
                         a.apply(cw);
@@ -395,6 +408,10 @@ impl<const N: usize> DriveSide for SimCia402<N> {
                 Some(ControlMode::Torque) => JointCommand::torque(nm(2)),
                 None => a.state.hold(),
             };
+            if matches!(mode, Some(ControlMode::Position)) {
+                a.target = raw as i32;
+            }
+            a.plant_state = a.state;
             return Some(DriveMsg::Command(j, cmd));
         }
         None
@@ -422,6 +439,20 @@ impl<const N: usize> DriveSide for SimCia402<N> {
         let mut frames = Vec::new();
         let mut commands = Vec::new();
         for (j, a) in g.axes.iter_mut().enumerate() {
+            if a.state != a.plant_state {
+                a.plant_state = a.state;
+                let csp = a.state == State::OperationEnabled
+                    && matches!(a.mode(), Some(ControlMode::Position));
+                let at = f64::from(a.target) / self.units[j].pos_per_rad;
+                commands.push(DriveMsg::Command(
+                    j,
+                    if csp {
+                        JointCommand::setpoint(ControlMode::Position, at)
+                    } else {
+                        a.state.hold()
+                    },
+                ));
+            }
             if std::mem::take(&mut a.hb_seen) {
                 (a.hb_last, a.aborted) = (Some(now), false);
             }
@@ -446,6 +477,7 @@ impl<const N: usize> DriveSide for SimCia402<N> {
                 a.abort();
                 a.aborts += u32::from(a.state != before);
                 commands.push(DriveMsg::Command(j, a.state.hold()));
+                a.plant_state = a.state;
             }
         }
         // An emergency frame (CiA 301: 0x080+n, error code 0x1000 generic error) once per entry into Fault.
