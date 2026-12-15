@@ -52,9 +52,15 @@ const MIN_JOG_RAD: f64 = 0.01;
 /// Said in a jog's stop message when [crate::hostload::runner_stalled] holds, and what lets a jog stopped by missed deadlines be run again where SCHED_FIFO is granted.
 const RUNNER_STALL: &str = "runner-side stall (control stage under 50 us, a wake over 1 ms)";
 
-/// Whether a failed jog attempt is run again: a stop by missed deadlines always where SCHED_FIFO is not granted, and where it is only when the attempt showed a runner stall; a controller-side miss (compute ran long, no late wake) and every other stop is a fault and is not retried.
+/// Said in a stale-sensor stop's message when the joint's feedback came back after the stop, which is what lets that stop be run again.
+const SENSOR_STALL: &str = "stall ended: feedback resumed after the stop";
+/// How long after a stale-sensor stop the jog listens for the joint's feedback before calling the silence a fault.
+const RESUME_WITHIN: Duration = Duration::from_millis(100);
+
+/// Whether a failed jog attempt is run again: a stop by missed deadlines always where SCHED_FIFO is not granted, and where it is only when the attempt showed a runner stall; a stale-sensor stop only when the feedback came back after it ([SENSOR_STALL]); a controller-side miss (compute ran long, no late wake), a silent drive and every other stop is a fault and is not retried.
 fn retry_jog(result: &Result<String, String>, fifo: bool) -> bool {
-    matches!(result, Err(e) if e.contains("DeadlineMisses") && (!fifo || e.contains(RUNNER_STALL)))
+    matches!(result, Err(e) if (e.contains("DeadlineMisses") && (!fifo || e.contains(RUNNER_STALL)))
+        || (e.contains("StaleSensor") && e.contains(SENSOR_STALL)))
 }
 
 pub const SCHEMA: &str = "control.commission/1";
@@ -512,6 +518,8 @@ struct Seen {
     read_at: Option<std::time::Instant>,
     feedback_at: Option<std::time::Instant>,
     any_frame_at: Option<std::time::Instant>,
+    /// The longest a joint's feedback frame sat between its kernel arrival stamp (the drive sim's send, on vcan) and the read that returned it: the loop's own lag.
+    backlog_max: Duration,
 }
 
 impl Seen {
@@ -525,10 +533,30 @@ impl Seen {
             _ => "never".to_string(),
         };
         format!(
-            "stale sensor: the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), measured feedback period {period:?}",
+            "stale sensor: the jog joint's last feedback was {} before the last read, the last frame of any kind {} before it (a drive side idle that long would show the same), a feedback frame sat at most {:.1} ms in the socket before it was read, measured feedback period {period:?}",
             ago(self.feedback_at),
-            ago(self.any_frame_at)
+            ago(self.any_frame_at),
+            self.backlog_max.as_secs_f64() * 1e3
         )
+    }
+
+    /// Whether the loop side stalled: a feedback frame waited 1 ms or more in the socket (stamped on arrival, read late), or the jog's timing shows a runner stall. Otherwise the loop read promptly and the frames were not there: the drive sim or the bus stalled.
+    fn loop_side(&self, timing: &crate::stats::StatsSummary) -> bool {
+        self.backlog_max >= Duration::from_millis(1) || crate::hostload::runner_stalled(timing)
+    }
+}
+
+/// The side a stale-sensor stop's evidence names, and whether it was a stall that ended: feedback resumed after the stop (a drive that stays silent is a fault and is not tagged). Only a tagged stop is retried.
+fn stale_verdict(loop_side: bool, resumed: bool) -> String {
+    let side = if loop_side {
+        "loop/runner side stalled: a frame was stamped on arrival and read late"
+    } else {
+        "drive sim/bus side stalled: the loop read promptly and the frames were not there"
+    };
+    if resumed {
+        format!("{side}; {SENSOR_STALL}")
+    } else {
+        format!("{side}; feedback did not resume within {RESUME_WITHIN:?} of the stop: a fault, not a stall")
     }
 }
 
@@ -541,10 +569,16 @@ struct Spy<B, C> {
 impl<B: FrameBus, C: JointCodec> SensorInput<1> for Spy<B, C> {
     fn read(&mut self) -> Result<Sample<1>, IoError> {
         let r = self.inner.read();
-        *self.seen.lock().expect("seen") = Seen {
-            read_at: Some(std::time::Instant::now()),
-            feedback_at: self.inner.frame_at(),
+        let (now, feedback_at) = (std::time::Instant::now(), self.inner.frame_at());
+        let mut seen = self.seen.lock().expect("seen");
+        let fresh = feedback_at.filter(|_| feedback_at != seen.feedback_at);
+        *seen = Seen {
+            read_at: Some(now),
+            feedback_at,
             any_frame_at: self.inner.any_frame_at(),
+            backlog_max: seen
+                .backlog_max
+                .max(fresh.map_or(Duration::ZERO, |t| now.saturating_duration_since(t))),
         };
         r
     }
@@ -789,7 +823,18 @@ impl<S: Site> Jog<'_, S> {
             host += &format!("; {RUNNER_STALL}");
         }
         if out.estop_reason == Some(crate::safety::EstopReason::StaleSensor) {
-            host += &format!("; {}", seen.lock().expect("seen").brief(feedback.period()));
+            let seen = *seen.lock().expect("seen");
+            // The drive is already stopped, so listening for its feedback again is passive: it tells a stall that ended from a drive that went silent.
+            let resumed = self.site.rx().is_ok_and(|rx| {
+                CanSensor::<_, _, 1>::new(rx, codec.clone(), Duration::from_secs_f64(0.25 / o.hz))
+                    .wait_for_feedback(RESUME_WITHIN)
+                    .is_ok()
+            });
+            host += &format!(
+                "; {}; {}",
+                seen.brief(feedback.period()),
+                stale_verdict(seen.loop_side(&out.timing), resumed)
+            );
         }
         match (out.safety, out.estop_reason) {
             (SafetyState::Running, _) if out.peak_excursion_rad < MIN_JOG_RAD => Err(format!(
@@ -1655,6 +1700,48 @@ mod tests {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn a_stale_sensor_stop_is_retried_only_when_the_feedback_came_back() {
+        let stop = |verdict: String| {
+            Err::<String, String>(format!(
+                "stopped (Some(StaleSensor)) after moved 0.022 rad; {verdict}"
+            ))
+        };
+        for loop_side in [true, false] {
+            let stall = stop(stale_verdict(loop_side, true));
+            assert!(
+                retry_jog(&stall, true) && retry_jog(&stall, false),
+                "loop_side {loop_side}"
+            );
+            let fault = stop(stale_verdict(loop_side, false));
+            assert!(
+                !retry_jog(&fault, true) && !retry_jog(&fault, false),
+                "a silent drive, loop_side {loop_side}"
+            );
+        }
+        assert!(stale_verdict(true, true).contains("loop/runner side"));
+        assert!(stale_verdict(false, true).contains("drive sim/bus side"));
+    }
+
+    #[test]
+    fn the_loop_side_is_named_by_a_frame_that_waited_in_the_socket_or_a_runner_stall() {
+        let seen = |ms| Seen {
+            backlog_max: Duration::from_millis(ms),
+            ..Seen::default()
+        };
+        let idle = crate::stats::StatsSummary::default();
+        let stalled = crate::stats::StatsSummary {
+            wake_max_all_us: 6600.0,
+            ..idle
+        };
+        assert!(
+            !seen(0).loop_side(&idle),
+            "read promptly, nothing late: the sim side"
+        );
+        assert!(seen(2).loop_side(&idle), "a frame waited 2 ms to be read");
+        assert!(seen(0).loop_side(&stalled), "the runner stalled");
+    }
 
     #[test]
     fn a_controller_side_deadline_miss_is_not_retried_and_a_runner_stall_is() {
