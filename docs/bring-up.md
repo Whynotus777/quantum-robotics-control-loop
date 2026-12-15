@@ -2,6 +2,16 @@
 
 One page: bus up, the readiness check, then the first jog. Nothing here has been run on real hardware; every behaviour named is exercised only on the in-memory sim and on vcan in CI. The longer procedure and the stop screens are in `docs/odrive-first-power-on.md`; do the "Before power" steps of `docs/bench-checklist.md` first, with the e-stop in reach.
 
+## 0. Day one: one command
+
+```
+scripts/day_one.sh --if can0 --layout robot.layout                       # dry run: prints every command and frame, sends nothing
+scripts/day_one.sh --if can0 --layout robot.layout --assign 0x<serial>:3  # also shows the node-id frame for a new drive
+scripts/day_one.sh --if can0 --layout robot.layout --live                # brings the link up, lists drives by serial, runs readiness without --yes
+```
+
+It chains `can_bringup.sh --classic`, `odrive_address enumerate`, `odrive_address assign --dry-run` and `readiness --dry-run` (sections 1 to 3). Nothing moves in either mode and it never sends a node-id assignment: a new drive (node id 0x3f, silent until there is traffic) is given its id by hand with `target/release/examples/odrive_address assign can0 0x<serial> <node>`, then the drive's configuration is saved so the id survives a power cycle. `odrive_address` is tested in CI against simulated drives on vcan; no real drive has answered it yet.
+
 ## 1. Host permissions, bus up
 
 Reading and writing a SocketCAN interface needs no root once it is up; bringing it up (`ip link`) does. The loop asks for SCHED_FIFO priority 80 and mlockall, which need real-time limits, or the check's timing item FAILs: put `@dialout - rtprio 95` and `@dialout - memlock unlimited` in `/etc/security/limits.d/qrcl.conf` (log in again, check with `ulimit -r`), or run as root.
