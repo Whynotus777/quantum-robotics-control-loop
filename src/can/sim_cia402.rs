@@ -299,6 +299,12 @@ impl<const N: usize> SimCia402<N> {
                     a.dictionary.retain(|(k, _)| *k != (index, sub));
                     a.dictionary.push(((index, sub), value));
                     reply[0] = 0x60;
+                    // Writing a watch's time restarts it (CiA 301): it runs again from the first heartbeat or RPDO after the write, not from one seen before (a commissioning drill's).
+                    match (index, sub) {
+                        (CONSUMER_HEARTBEAT, 1) => (a.hb_last, a.hb_seen) = (None, false),
+                        (0x1400, 5) => (a.rpdo_last, a.rpdo_seen) = (None, false),
+                        _ => {}
+                    }
                     if index == CONTROLWORD {
                         let cw = value as u16;
                         a.apply(cw);
