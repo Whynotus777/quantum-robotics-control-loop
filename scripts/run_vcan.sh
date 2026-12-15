@@ -50,14 +50,16 @@ if [ "$(printenv BENCH_CHECK || echo 1)" = 1 ]; then
 fi
 
 # Commissioning with the operator confirm typed on stdin (the other runs use --yes): the report must say so and every stage must pass against the simulated CiA 402 drives.
-target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds 30 &
+simlog="$(mktemp)"
+target/release/examples/can_sim_drive --can "$CAN_IF" --vendor cia402 --seconds 30 2>"$simlog" &
 drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
 layout="$(mktemp)"; report="$(mktemp)"
 { printf 'layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n'
   for i in 0 1 2; do printf 'joint %s cia402 id=%s mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n' "$i" "$((i + 1))"; done; } >"$layout"
 out="$(mktemp)"
-echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" || { code=$?; echo "commission output:" >&2; cat "$out" >&2; kill -0 "$drive" 2>/dev/null || echo "the simulated drive had already exited (its 30 s ran out or it died)" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
+echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" || { code=$?; echo "commission output:" >&2; cat "$out" >&2; kill -0 "$drive" 2>/dev/null || echo "the simulated drive had already exited (its 30 s ran out or it died)" >&2; grep SIM_LATE "$simlog" >&2 || echo "SIM_LATE: none (the sim sent every tick within 2 ms of its slot)" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
 kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
+grep SIM_LATE "$simlog" || true; rm -f "$simlog"
 python3 - "$report" <<'PY' || { echo "FAIL: commission report" >&2; exit 1; }
 import json, sys
 r = json.load(open(sys.argv[1]))

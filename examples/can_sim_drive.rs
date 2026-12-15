@@ -20,6 +20,8 @@ use quantum_control_core::can::{Ak, AkServo, DriveSide, GenericV1, Rmd};
 
 const JOINTS: usize = 3;
 const TICK: Duration = Duration::from_millis(1);
+/// How late a tick may start before the sim logs it: past the 2 ms feedback gap the loop logs.
+const LATE_TICK: Duration = Duration::from_millis(2);
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -84,6 +86,8 @@ fn main() {
                 s.parse::<f64>().expect("--fault-after"),
             )
         });
+    // A tick that starts more than LATE_TICK behind its slot is logged with the host's monotonic clock, so a feedback gap the loop saw can be matched to a sim that sent late (the lines are in the demo's log).
+    let mut tick = 0u64;
     while start.elapsed().as_secs_f64() < seconds {
         if let Some((sim, joint, after)) = &fault {
             if start.elapsed().as_secs_f64() >= *after {
@@ -94,5 +98,14 @@ fn main() {
         drive.tick(&mut bus).expect("sim drive tick");
         next += TICK;
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        tick += 1;
+        let late = Instant::now().saturating_duration_since(next);
+        if late > LATE_TICK {
+            eprintln!(
+                "SIM_LATE tick={tick} late_ms={:.1} mono_ns={}",
+                late.as_secs_f64() * 1e3,
+                quantum_control_core::clock::mono_ns(Instant::now())
+            );
+        }
     }
 }

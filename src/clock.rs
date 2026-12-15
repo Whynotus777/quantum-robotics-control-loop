@@ -15,6 +15,26 @@ pub trait Clock {
     }
 }
 
+/// 'at' as nanoseconds on CLOCK_MONOTONIC, the clock every process on a host shares: how a line in one process's log names an instant in another's (0 where there is no such clock).
+pub fn mono_ns(at: Instant) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid timespec for the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let now = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+        now.saturating_sub(Instant::now().saturating_duration_since(at).as_nanos() as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = at;
+        0
+    }
+}
+
 /// The monotonic system clock; `absolute` waits with `clock_nanosleep(TIMER_ABSTIME)` instead of a relative sleep.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock {

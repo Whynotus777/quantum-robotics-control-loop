@@ -86,7 +86,7 @@ jobs:
             if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run $i: run_vcan.sh did not finish within 10 min; a demo or test is hung"; exit 1; fi
             grep -q JOG_RETRIED "$log" && retried=$((retried + 1))
             grep -q '"rt_granted":false' "$log" && denied=$((denied + 1))
-            grep -h -e '"event":"jog_host"' -e 'JOG_ATTEMPT_FAILED' "$log" | sed "s/^/run $i /" >> "$RUNNER_TEMP/jog_host.txt" || true
+            grep -h -e '"event":"jog_host"' -e 'JOG_ATTEMPT_FAILED' -e SIM_LATE "$log" | sed "s/^/run $i /" >> "$RUNNER_TEMP/jog_host.txt" || true
           done
           echo "---- every jog: steal, softirq and NET_RX gained per CPU while it ran, next to its worst wake lateness"
           cat "$RUNNER_TEMP/jog_host.txt" || true

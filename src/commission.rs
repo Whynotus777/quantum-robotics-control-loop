@@ -550,9 +550,10 @@ impl Seen {
         let gaps = match self.gaps {
             (0, _) | (_, None) => "no feedback gap over 2 ms between arrival stamps".to_string(),
             (n, Some((gap, ended))) => format!(
-                "{n} feedback gap(s) over 2 ms between arrival stamps, the latest {:.1} ms long, ended by a frame that arrived {} before the last read",
+                "{n} feedback gap(s) over 2 ms between arrival stamps, the latest {:.1} ms long, ended by a frame that arrived {} before the last read (CLOCK_MONOTONIC {} ns; a SIM_LATE line near it in the demo log means the sim sent late)",
                 gap.as_secs_f64() * 1e3,
-                ago(Some(ended))
+                ago(Some(ended)),
+                crate::clock::mono_ns(ended)
             ),
         };
         format!(
