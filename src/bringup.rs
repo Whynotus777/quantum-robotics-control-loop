@@ -78,6 +78,8 @@ struct Moved {
     stop: String,
     /// The first records that explain a stop: emergencies, state changes, quick stops and the safe stop's trigger.
     events: String,
+    /// How fast the loop really ran: cycles, mean and longest period, samples read and reads that timed out.
+    pace: String,
 }
 
 /// The layout as commissioning sees one bus: its joints alone, on bus 0.
@@ -227,7 +229,7 @@ fn motion(cfg: &Config, homed: &[Option<f64>; AXES]) -> (Result<String, String>,
                 m.max_error_rad.map(|e| (e * 1e4).round() / 1e4),
                 m.rms_error_rad.map(|e| (e * 1e4).round() / 1e4),
                 m.final_speed_rad_s.map(|e| (e * 1e4).round() / 1e4)
-            );
+            ) + &format!("; loop {}", m.pace);
             let result = if m.stop != "completed" {
                 Err(format!(
                     "stopped early ({}); {report}; events: {}",
@@ -422,7 +424,11 @@ fn follow<C: JointCodec + Clone>(
         0u32,
         "completed".to_string(),
     );
+    let (mut cycles, mut longest, mut timeouts, mut prev) =
+        (0u32, Duration::ZERO, 0u32, Instant::now());
     while t0.elapsed().as_secs_f64() < total_s + 0.5 {
+        (cycles, longest) = (cycles + 1, longest.max(prev.elapsed()));
+        prev = Instant::now();
         let _ = motor.write(&follower.step(&last));
         next += Duration::from_millis(1);
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -439,7 +445,7 @@ fn follow<C: JointCodec + Clone>(
                 n += 1;
             }
             Err(_) => {
-                silent += 1;
+                (silent, timeouts) = (silent + 1, timeouts + 1);
                 if silent >= SILENT_CYCLES {
                     let _ = motor.emergency_stop();
                     stop = "comm_loss".into();
@@ -484,5 +490,11 @@ fn follow<C: JointCodec + Clone>(
         final_speed_rad_s: last.velocities,
         stop,
         events,
+        pace: format!(
+            "{cycles} cycles in {:.3} s (mean {:.2} ms, longest {:.2} ms), {n} samples, {timeouts} reads timed out",
+            t0.elapsed().as_secs_f64(),
+            t0.elapsed().as_secs_f64() * 1e3 / f64::from(cycles.max(1)),
+            longest.as_secs_f64() * 1e3
+        ),
     })
 }
