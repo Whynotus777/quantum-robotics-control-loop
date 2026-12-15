@@ -65,7 +65,11 @@ jobs:
           set -o pipefail # the probe exits 1 on a degraded runner; without this the pipe into tee hides it
           cargo build -q --release --example runner_probe
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
-          target/release/examples/runner_probe | tee -a "$GITHUB_STEP_SUMMARY"
+          code=0; target/release/examples/runner_probe 2>"$RUNNER_TEMP/probe.err" | tee -a "$GITHUB_STEP_SUMMARY" || code=$?
+          cat "$RUNNER_TEMP/probe.err" >&2
+          # One countable line per job: grep the logs for PREFLIGHT.
+          echo "PREFLIGHT job=vcan-demo $([ "$code" -eq 0 ] && echo accepted || echo "rejected: $(sed -n 's/^::error:://p' "$RUNNER_TEMP/probe.err" | head -1 | cut -c1-160)")" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$code"
 
       - name: The vcan demo starts cleanly in a row, with real-time scheduling granted and no jog retried
         env:
