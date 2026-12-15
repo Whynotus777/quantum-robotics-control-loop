@@ -102,9 +102,9 @@ fn prefault_stack() {
 /// SCHED_FIFO priority of a simulated drive: below the control loop's 80, so a late simulated frame is the sim's own scheduling and the sim never preempts the loop.
 pub const SIM_PRIORITY: i32 = 70;
 
-/// Puts the calling thread (and the threads it then spawns) at [SIM_PRIORITY] when QRCL_SIM_FIFO is set: the in-process simulated drives of the vcan tests, which as normal threads are late on a busy runner. Opt-in until the CI A/B decides it; a denied priority is ignored.
+/// Puts the calling thread (and the threads it then spawns) at [SIM_PRIORITY] unless QRCL_SIM_FIFO=0: the in-process simulated drives of the vcan tests are runnable but unscheduled for up to ~10 ms on a busy runner as normal threads, and never late at this priority (A/B run 49555793529: 5 of 90 plain iterations failed, 0 of 90 fifo). A denied priority is ignored.
 pub fn enter_sim_thread() {
-    if std::env::var_os("QRCL_SIM_FIFO").is_some() {
+    if std::env::var("QRCL_SIM_FIFO").as_deref() != Ok("0") {
         let _ = sys::set_fifo(SIM_PRIORITY);
     }
 }

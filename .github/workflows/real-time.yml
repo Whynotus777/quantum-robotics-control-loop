@@ -71,7 +71,7 @@ jobs:
           sudo modprobe vcan || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vcan; }
           sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
           sudo prlimit --pid $$ --rtprio=99:99 --memlock=unlimited:unlimited
-          [ "$MODE" = fifo ] && export QRCL_SIM_FIFO=1
+          [ "$MODE" = plain ] && export QRCL_SIM_FIFO=0
           cargo test -q --release --features socketcan --test bench_bringup_cia402_vcan --test commission_vcan --no-run
           fail=0; pids=""
           if [ "$LOAD" = loaded ]; then for _ in $(seq "$(nproc)"); do (while :; do :; done) & pids="$pids $!"; done; fi
