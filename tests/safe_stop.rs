@@ -784,3 +784,51 @@ fn a_stall_before_the_ramp_has_measured_anything_does_not_let_the_start_torque_p
         }
     }
 }
+
+/// A joint held at 0.3 rad/s against 0.25 N m of dry friction (12.5 rad/s^2 if the torque is cut) is braked at the limit through a host stall of 'stall' periods at the 4th step, once the ramp has measured the holding torque: the drive holds the last torque meanwhile. Returns the fastest deceleration over any one step after the stalled reading, while the joint still turns above 0.05 rad/s.
+fn worst_decel_after_a_stall_against_friction(stall: usize) -> f64 {
+    use quantum_control_core::supervisor::Ramp;
+    let limits = Limits {
+        decel_rad_s2: [5.0],
+        modes: [ControlMode::Torque],
+        inertia_kg_m2: [0.02],
+        period_s: 1e-3,
+    };
+    let (inertia, friction) = (0.02, 0.25);
+    let step =
+        |v: f64, torque: f64| (v + (torque - friction * v.signum()) / inertia * 1e-3).max(0.0);
+    let (mut v, mut torque) = (0.3_f64, friction);
+    let mut ramp = Ramp::start(&limits, &[torque], &[v], &[0.0]);
+    let mut speeds = Vec::new();
+    for k in 0..300 {
+        let mut interval = 1.0;
+        if k == 3 {
+            for _ in 0..stall {
+                v = step(v, torque);
+            }
+            interval = stall as f64;
+        }
+        let (out, _) = ramp.step(&limits, &[v], true, interval, 0);
+        torque = out[0];
+        v = step(v, torque);
+        if k >= 3 {
+            speeds.push(v);
+        }
+    }
+    speeds
+        .windows(2)
+        .filter(|w| w[1] > 0.05)
+        .map(|w| (w[0] - w[1]) / 1e-3)
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_joint_held_at_speed_against_friction_keeps_its_holding_torque_through_a_host_stall() {
+    for stall in [30, 60, 100] {
+        let worst = worst_decel_after_a_stall_against_friction(stall);
+        assert!(
+            worst <= 5.0 * 1.1,
+            "stall {stall} ms: braked at {worst:.2} rad/s^2 after the stall, past 1.1x the limit"
+        );
+    }
+}

@@ -33,11 +33,14 @@ pub struct Summary {
     worst: [u64; 5],
     /// Cycles that took more than 70%, 90% and 100% of the period, and all cycles.
     util: [u64; 4],
+    /// Waits that ran out their timeout and then woke late: the worst lateness (ns) and how many were over [OVERRUN_NS].
+    wait_late_max_ns: u64,
+    wait_overruns: u64,
 }
 
 thread_local! {
     static CYCLE: [Cell<u64>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
-    static RUN: RefCell<Summary> = const { RefCell::new(Summary { phases: [Spread { max_ns: 0, hist: [0; 4] }; 4], worst: [0; 5], util: [0; 4] }) };
+    static RUN: RefCell<Summary> = const { RefCell::new(Summary { phases: [Spread { max_ns: 0, hist: [0; 4] }; 4], worst: [0; 5], util: [0; 4], wait_late_max_ns: 0, wait_overruns: 0 }) };
 }
 
 /// Runs 'f' and charges its duration to 'phase' for the current cycle.
@@ -47,6 +50,19 @@ pub fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
     let ns = start.elapsed().as_nanos() as u64;
     CYCLE.with(|c| c[phase as usize].set(c[phase as usize].get() + ns));
     out
+}
+
+/// A timed-out wait woke this much past its timeout (ns) before it counts as an overrun: the lateness histogram's first edge.
+pub const OVERRUN_NS: u64 = crate::stats::LATENESS_EDGES_NS[0];
+
+/// Records that a wait with 'timeout' ran 'took' before it returned empty-handed: a wake past the timeout is a stall of the runner, which the loop's own release lateness does not see when it happens inside the wait.
+pub fn wait_timed_out(timeout: Duration, took: Duration) {
+    let late = took.saturating_sub(timeout).as_nanos() as u64;
+    RUN.with(|r| {
+        let mut r = r.borrow_mut();
+        r.wait_late_max_ns = r.wait_late_max_ns.max(late);
+        r.wait_overruns += u64::from(late > OVERRUN_NS);
+    });
 }
 
 /// Starts a cycle's accounting from zero.
@@ -89,6 +105,16 @@ pub fn summary() -> Summary {
 }
 
 impl Summary {
+    /// The latest a timed-out wait woke past its timeout (us).
+    pub fn wait_late_max_us(&self) -> f64 {
+        self.wait_late_max_ns as f64 / 1000.0
+    }
+
+    /// How many timed-out waits woke more than [OVERRUN_NS] late.
+    pub fn wait_overruns(&self) -> u64 {
+        self.wait_overruns
+    }
+
     /// The longest time any cycle spent in the named phase (us): send, recv, wait or compute.
     pub fn max_us(&self, name: &str) -> u64 {
         NAMES
@@ -120,7 +146,7 @@ impl Summary {
         };
         let w = self.worst.map(|ns| ns / 1000);
         format!(
-            r#"{{"edges_us":[50,500,2000],{},{},{},{},"worst_cycle_us":{{"total":{},"send":{},"recv":{},"wait":{},"compute":{}}},"cycles":{},"over_70_pct":{},"over_90_pct":{},"over_100_pct":{}}}"#,
+            r#"{{"edges_us":[50,500,2000],{},{},{},{},"worst_cycle_us":{{"total":{},"send":{},"recv":{},"wait":{},"compute":{}}},"cycles":{},"over_70_pct":{},"over_90_pct":{},"over_100_pct":{},"wait_late_max_us":{},"wait_overruns":{}}}"#,
             phase(0),
             phase(1),
             phase(2),
@@ -133,7 +159,9 @@ impl Summary {
             self.util[3],
             self.util[0],
             self.util[1],
-            self.util[2]
+            self.util[2],
+            self.wait_late_max_ns / 1000,
+            self.wait_overruns
         )
     }
 }

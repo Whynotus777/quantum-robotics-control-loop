@@ -64,7 +64,7 @@ pub struct StatsSummary {
     pub late_starts: u64,
     /// Cycles per release-lateness bucket (edges in LATENESS_EDGES_NS), counted from cycle 0 so a stall in the warmup window shows.
     pub lateness: [u64; BUCKETS],
-    /// Worst wake lateness over every cycle, warmup included.
+    /// Worst wake lateness over every cycle, warmup included, counting a wait that ran past its timeout ([crate::phase::wait_timed_out]).
     pub wake_max_all_us: f64,
     /// Mean microseconds per stage: sense, control and safety, actuate.
     pub stage_mean_us: [f64; 3],
@@ -158,11 +158,13 @@ impl LoopStats {
             overruns: self.overruns,
             late_starts: self.late_starts,
             lateness: self.lateness,
+            // The loop's own release lateness, or a wait that woke past its timeout if that was later: one number for both kinds of runner stall.
             wake_max_all_us: self
                 .jitter_ns
                 .iter()
                 .max()
-                .map_or(0.0, |v| *v as f64 / 1000.0),
+                .map_or(0.0, |v| *v as f64 / 1000.0)
+                .max(crate::phase::summary().wait_late_max_us()),
             stage_mean_us: std::array::from_fn(|i| {
                 self.stage_sum_ns[i] as f64 / self.cycles.max(1) as f64 / 1000.0
             }),

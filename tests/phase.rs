@@ -86,3 +86,24 @@ fn utilisation_counts_cycles_above_each_share_of_the_period() {
         [Some(8), Some(6), Some(4), Some(2)]
     );
 }
+
+#[test]
+fn a_wait_that_wakes_past_its_timeout_is_counted_and_reaches_the_wake_metric() {
+    use quantum_control_core::phase::wait_timed_out;
+    use quantum_control_core::stats::LoopStats;
+    reset();
+    // On time (10 us over is the histogram's first edge, not over it), then a 250 us wait that took 6.8 ms: the runner stalled inside the poll.
+    wait_timed_out(Duration::from_micros(250), Duration::from_micros(260));
+    assert_eq!(summary().wait_overruns(), 0);
+    wait_timed_out(Duration::from_micros(250), Duration::from_micros(6800));
+    let s = summary();
+    assert_eq!(s.wait_overruns(), 1);
+    assert_eq!(s.wait_late_max_us(), 6550.0);
+    let v: serde_json::Value = serde_json::from_str(&s.json()).unwrap();
+    assert_eq!(v["wait_overruns"], 1);
+    assert_eq!(v["wait_late_max_us"], 6550);
+    // The loop's own release lateness saw nothing (an empty run), yet the wake metric carries the stall.
+    assert_eq!(LoopStats::default().summary(0).wake_max_all_us, 6550.0);
+    reset();
+    assert_eq!(LoopStats::default().summary(0).wake_max_all_us, 0.0);
+}

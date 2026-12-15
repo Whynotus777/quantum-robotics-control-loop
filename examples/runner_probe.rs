@@ -5,9 +5,29 @@
 use std::time::Duration;
 
 use quantum_control_core::sim::{shared_plant, SharedMotor, SimSensor};
+use quantum_control_core::traits::{IoError, Sample, SensorInput};
 use quantum_control_core::{rt, run_loop, LoopConfig, PdController, StopFlag, Watchdog};
 
 const CUTOFF: f64 = 0.01;
+/// How long each cycle's idle wait lasts: the jog's own per-read wait (0.25 / hz).
+const WAIT: Duration = Duration::from_micros(250);
+
+/// A sensor that waits in ppoll like the CAN read does, so a wake past that timeout shows in the same wake metric the jog reports.
+struct PolledSensor<S>(S);
+
+impl<S: SensorInput<1>> SensorInput<1> for PolledSensor<S> {
+    fn read(&mut self) -> Result<Sample<1>, IoError> {
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: WAIT.subsec_nanos() as libc::c_long,
+        };
+        let started = std::time::Instant::now();
+        // SAFETY: no descriptors are polled (nfds is zero), 'ts' is valid for the call and no signal mask changes.
+        unsafe { libc::ppoll(std::ptr::null_mut(), 0, &ts, std::ptr::null()) };
+        quantum_control_core::phase::wait_timed_out(WAIT, started.elapsed());
+        self.0.read()
+    }
+}
 /// The worst single wake (us) a runner may show. Measured on 13 demo jobs (Dec 14-15, 2026): the two whose jogs then stopped on DeadlineMisses or StaleSensor probed 2610 and 1980 us, all eleven clean ones 0-226 us; the share cutoff accepted all thirteen. 1 ms sits 4.4x above the worst clean runner and 2x below the better bad one.
 const WAKE_CUTOFF_US: f64 = 1000.0;
 
@@ -20,7 +40,7 @@ fn main() {
     };
     let (report, ..) = run_loop(
         &cfg,
-        &mut SimSensor::new(plant.clone()),
+        &mut PolledSensor(SimSensor::new(plant.clone())),
         &mut SharedMotor(plant),
         &mut PdController::<1>::uniform(1.0, 0.1),
         &mut Watchdog::new(Default::default()),

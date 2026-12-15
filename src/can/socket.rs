@@ -442,6 +442,7 @@ impl<R> FrameBus for SocketBus<R> {
             tv_nsec: timeout.subsec_nanos() as libc::c_long,
         };
         // SAFETY: `pfds` holds at least `buses.len()` valid entries and `ts` is valid for the call; no signal mask is changed.
+        let waited = std::time::Instant::now();
         match crate::phase::timed(crate::phase::Phase::Wait, || unsafe {
             libc::ppoll(
                 pfds.as_mut_ptr(),
@@ -450,7 +451,10 @@ impl<R> FrameBus for SocketBus<R> {
                 std::ptr::null(),
             )
         }) {
-            0 => return Ok(None),
+            0 => {
+                crate::phase::wait_timed_out(timeout, waited.elapsed());
+                return Ok(None);
+            }
             n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {
                 return Ok(None)
             }
