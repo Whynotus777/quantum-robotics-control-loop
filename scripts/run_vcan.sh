@@ -56,10 +56,11 @@ drive=$!; sleep 0.3; trap 'kill "$drive" 2>/dev/null || true' EXIT
 layout="$(mktemp)"; report="$(mktemp)"
 { printf 'layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n'
   for i in 0 1 2; do printf 'joint %s cia402 id=%s mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n' "$i" "$((i + 1))"; done; } >"$layout"
-out="$(mktemp)"
-echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" || { code=$?; echo "commission output:" >&2; cat "$out" >&2; kill -0 "$drive" 2>/dev/null || echo "the simulated drive had already exited (its 30 s ran out or it died)" >&2; grep SIM_LATE "$simlog" >&2 || echo "SIM_LATE: none (the sim sent every tick within 2 ms of its slot)" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
+out="$(mktemp)"; cerr="$(mktemp)"
+echo y | target/release/commission --can "$CAN_IF" --layout "$layout" --seconds 0.6 --json "$report" >"$out" 2>"$cerr" || { code=$?; cat "$cerr" >&2; echo "commission output:" >&2; cat "$out" >&2; kill -0 "$drive" 2>/dev/null || echo "the simulated drive had already exited (its 30 s ran out or it died)" >&2; grep SIM_LATE "$simlog" >&2 || echo "SIM_LATE: none (the sim sent every tick within 2 ms of its slot)" >&2; echo "FAIL: commission exit status $code" >&2; exit 1; }
 kill "$drive" 2>/dev/null || true; wait "$drive" 2>/dev/null || true
-grep SIM_LATE "$simlog" || true; rm -f "$simlog"
+cat "$cerr" >&2
+grep -E 'SIM_RT|SIM_LATE' "$simlog" || true; rm -f "$simlog"
 python3 - "$report" <<'PY' || { echo "FAIL: commission report" >&2; exit 1; }
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -73,5 +74,10 @@ assert r["schema"] == "control.commission/1" and r["verdict"] == "pass" and r["c
 assert [s["stage"] for s in r["stages"]] == ["scan", "firmware", "configure", "confirm", "jog", "host_silence", "safe_stop"]
 print("commission: typed confirm, all 7 stages pass on the simulated CiA 402 bus")
 PY
-rm -f "$layout" "$report" "$out"
+# A jog the host stopped is retried inside commission and the stage still passes: name every failed attempt and its stop reason, so the demo can count them.
+if grep -q 'of 3: the host missed a deadline' "$report"; then
+  reasons="$(grep -oE 'JOG_ATTEMPT_FAILED attempt [0-9]+: stopped \(Some\([A-Za-z]+' "$cerr" | sed -E 's/JOG_ATTEMPT_FAILED attempt ([0-9]+): stopped \(Some\(/JOG_RETRIED attempt=\1 reason=/')"
+  echo "${reasons:-JOG_RETRIED reason=unknown}"
+fi
+rm -f "$layout" "$report" "$out" "$cerr"
 echo "OK: commission over $CAN_IF"

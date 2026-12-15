@@ -565,9 +565,14 @@ impl Seen {
         )
     }
 
-    /// Whether the loop side stalled: a feedback frame waited 1 ms or more in the socket (stamped on arrival, read late), or the jog's timing shows a runner stall. Otherwise the loop read promptly and the frames were not there: the drive sim or the bus stalled.
+    /// Whether the loop side stalled: a feedback frame waited in the socket (stamped on arrival, read late) for 1 ms or more and for as long as the feedback had been quiet at the last read, so the wait can explain the silence, or the jog's timing shows a runner stall. Otherwise the loop read promptly and the frames were not there: the drive sim or the bus stalled.
     fn loop_side(&self, timing: &crate::stats::StatsSummary) -> bool {
-        self.backlog_max >= Duration::from_millis(1) || crate::hostload::runner_stalled(timing)
+        let quiet = match (self.read_at, self.feedback_at) {
+            (Some(read), Some(heard)) => read.saturating_duration_since(heard),
+            _ => Duration::ZERO,
+        };
+        self.backlog_max >= quiet.max(Duration::from_millis(1))
+            || crate::hostload::runner_stalled(timing)
     }
 }
 
@@ -1776,6 +1781,30 @@ mod retry_tests {
         );
         assert!(seen(2).loop_side(&idle), "a frame waited 2 ms to be read");
         assert!(seen(0).loop_side(&stalled), "the runner stalled");
+    }
+
+    #[test]
+    fn a_silent_bus_is_the_sim_side_however_long_the_longest_socket_wait_was_earlier() {
+        let now = std::time::Instant::now();
+        let seen = |quiet_ms: u64, wait_ms: u64| Seen {
+            read_at: Some(now),
+            feedback_at: now.checked_sub(Duration::from_millis(quiet_ms)),
+            backlog_max: Duration::from_millis(wait_ms),
+            ..Seen::default()
+        };
+        let idle = crate::stats::StatsSummary::default();
+        assert!(
+            !seen(7, 1).loop_side(&idle),
+            "no feedback for 7 ms and no frame waited that long: the bus was silent"
+        );
+        assert!(
+            seen(7, 8).loop_side(&idle),
+            "a frame waited 8 ms in the socket, long enough to explain 7 ms of quiet"
+        );
+        assert!(
+            seen(0, 2).loop_side(&idle),
+            "fresh feedback read after a 2 ms wait is still the loop's lag"
+        );
     }
 
     #[test]

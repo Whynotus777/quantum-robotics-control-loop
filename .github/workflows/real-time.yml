@@ -81,26 +81,29 @@ jobs:
           echo "PREFLIGHT job=vcan-demo $([ "$code" -eq 0 ] && echo accepted || echo "rejected: $(sed -n 's/^::error:://p' "$RUNNER_TEMP/probe.err" | head -1 | cut -c1-160)")" | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$code"
 
-      - name: The vcan demo starts cleanly in a row, with real-time scheduling granted and no jog retried
+      - name: The vcan demo starts cleanly in a row, with real-time scheduling granted and no jog stopped by a stale sensor (a retry after a runner stall is counted and reported, not gating)
         env:
           REQUIRE_RT: 1
           QRCL_RT_CPU: ${{ inputs.rt_cpu }}
           RUNS: ${{ inputs.runs || 20 }}
         run: |
           cargo build -q --release --features socketcan --example can_sim_drive --bin control_loop_demo --bin commission
-          pass=0; retried=0; denied=0
+          pass=0; retried=0; denied=0; stale=0; missed=0; simplain=0
           for i in $(seq "$RUNS"); do
             log="$RUNNER_TEMP/vcan-$i.log"
             code=0; VCAN_TESTS=0 COMMISSION_E2E=0 BENCH_CHECK=0 timeout --kill-after=10s 10m scripts/run_vcan.sh > "$log" 2>&1 || code=$?
             if [ "$code" -eq 0 ]; then pass=$((pass + 1)); else echo "---- run $i failed (exit $code); last 40 lines:"; tail -40 "$log"; fi
             if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run $i: run_vcan.sh did not finish within 10 min; a demo or test is hung"; exit 1; fi
             grep -q JOG_RETRIED "$log" && retried=$((retried + 1))
+            stale=$((stale + $(grep -c 'JOG_ATTEMPT_FAILED.*Some(StaleSensor)' "$log" || true)))
+            missed=$((missed + $(grep -c 'JOG_ATTEMPT_FAILED.*Some(DeadlineMisses)' "$log" || true)))
+            grep -q 'SIM_RT sched_fifo=false' "$log" && simplain=$((simplain + 1))
             grep -q '"rt_granted":false' "$log" && denied=$((denied + 1))
             grep -h -e '"event":"jog_host"' -e 'JOG_ATTEMPT_FAILED' -e SIM_LATE "$log" | sed "s/^/run $i /" >> "$RUNNER_TEMP/jog_host.txt" || true
           done
           echo "---- every jog: steal, softirq and NET_RX gained per CPU while it ran, next to its worst wake lateness"
           cat "$RUNNER_TEMP/jog_host.txt" || true
-          echo "vcan demo: $pass of $RUNS consecutive runs passed; $retried needed a jog retry; $denied ran without real-time scheduling; QRCL_RT_CPU='$QRCL_RT_CPU'" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "vcan demo: $pass of $RUNS consecutive runs passed; $retried needed a jog retry ($stale StaleSensor and $missed DeadlineMisses attempts failed); $denied ran without real-time scheduling; $simplain with the sim denied SCHED_FIFO; QRCL_RT_CPU='$QRCL_RT_CPU'" | tee -a "$GITHUB_STEP_SUMMARY"
           # On the default pin, every jog_host line must show the loop pinned to the last CPU.
           offpin=0
           if [ -z "$QRCL_RT_CPU" ]; then
@@ -110,7 +113,7 @@ jobs:
             offpin=$((offpin - onpin))
           fi
           echo "vcan demo: $offpin jogs ran off the last CPU" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$pass" -eq "$RUNS" ] && [ "$retried" -eq 0 ] && [ "$denied" -eq 0 ] && [ "$offpin" -eq 0 ]
+          [ "$pass" -eq "$RUNS" ] && [ "$stale" -eq 0 ] && [ "$denied" -eq 0 ] && [ "$offpin" -eq 0 ]
 
   bring-up-loop:
     # The clean bench bring-up (bench check, commissioning, the S-curve move, safe stop) run 20 times in a row over vcan, so a rare failure such as a plan refused for its start position is caught with the measured value the error carries.

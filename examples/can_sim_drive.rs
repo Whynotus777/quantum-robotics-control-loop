@@ -17,11 +17,14 @@ use quantum_control_core::can::sim_cia402::SimCia402;
 use quantum_control_core::can::sim_drive::SimDrive;
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 use quantum_control_core::can::{Ak, AkServo, DriveSide, GenericV1, Rmd};
+use quantum_control_core::rt::{self, RtConfig};
 
 const JOINTS: usize = 3;
 const TICK: Duration = Duration::from_millis(1);
 /// How late a tick may start before the sim logs it: past the 2 ms feedback gap the loop logs.
 const LATE_TICK: Duration = Duration::from_millis(2);
+/// SCHED_FIFO priority of the sim: below the control loop's 80, so a late tick is the sim's own scheduling and the sim never preempts the loop.
+const SIM_PRIORITY: i32 = 70;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -86,6 +89,17 @@ fn main() {
                 s.parse::<f64>().expect("--fault-after"),
             )
         });
+    // Real-time like a drive would be, on the CPU the demo keeps for simulated drives; where it is denied the sim runs as before and the SIM_RT line says so.
+    let granted = rt::enter(&RtConfig {
+        priority: SIM_PRIORITY,
+        cpu: rt::default_drive_cpu(),
+        isolated: false,
+    });
+    eprintln!(
+        "SIM_RT sched_fifo={} affinity={}",
+        granted.fifo.is_ok(),
+        granted.affinity.is_ok()
+    );
     // A tick that starts more than LATE_TICK behind its slot is logged with the host's monotonic clock, so a feedback gap the loop saw can be matched to a sim that sent late (the lines are in the demo's log).
     let mut tick = 0u64;
     while start.elapsed().as_secs_f64() < seconds {
