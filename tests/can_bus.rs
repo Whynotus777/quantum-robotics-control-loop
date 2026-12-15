@@ -456,3 +456,52 @@ fn a_queue_holding_many_fault_reports_fails_one_read_and_the_next_reads_the_newe
         s.values[0]
     );
 }
+
+/// The delay from a fault report to the loop seeing it, in reads and frames, behind a queue of old feedback (printed for the log).
+#[test]
+fn a_fault_report_behind_a_queue_is_returned_by_the_read_that_meets_it() {
+    use quantum_control_core::can::odrive::{encode_estimates, encode_heartbeat, AxisState};
+    let hub = MemHub::new();
+    let mut sensor = CanSensor::<_, _, 1>::new(
+        hub.endpoint(),
+        ODrive::new([0]).unwrap(),
+        Duration::from_millis(5),
+    );
+    let mut drive = hub.endpoint();
+    // One estimate is one frame: its bits calibrate frames from the sensor's bit count.
+    drive.send(&encode_estimates(0, 0.0, 0.0)).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    sensor.read().unwrap();
+    let per_frame = sensor.bus_bits();
+    // A drive in error: 40 estimates, the fault report (frame 41), 300 more estimates, all queued before the first read.
+    for step in 0..340u32 {
+        if step == 40 {
+            drive
+                .send(&encode_heartbeat(0, 0x2, AxisState::Idle))
+                .unwrap();
+        }
+        drive
+            .send(&encode_estimates(0, step as f32 * 1e-3, 0.0))
+            .unwrap();
+    }
+    thread::sleep(Duration::from_millis(5));
+    let before = sensor.bus_bits();
+    let (mut reads, mut slowest) = (0, Duration::ZERO);
+    loop {
+        let t = Instant::now();
+        let r = sensor.read();
+        slowest = slowest.max(t.elapsed());
+        reads += 1;
+        if r.is_err() {
+            break;
+        }
+        assert!(reads < 100, "the fault report was never returned");
+    }
+    let frames = (sensor.bus_bits() - before) / per_frame;
+    println!("fault latency: the fault report was frame 41 of the queue; returned on read {reads}, after {frames} frames read in all, slowest read call {slowest:?}");
+    assert_eq!(
+        (reads, frames),
+        (1, 41),
+        "the read that meets the fault ends there"
+    );
+}
