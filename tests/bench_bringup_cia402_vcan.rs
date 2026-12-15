@@ -57,6 +57,76 @@ fn config() -> Config {
     }
 }
 
+/// Where the sim thread's time goes, against its absolute 1 ms schedule: a sleep that returned more than 2 ms late is a stall (catch-up ticks after it are counted, not called late), with the CPU time the thread ran and the time it waited runnable in between (/proc/thread-self/schedstat), which separates being preempted (wait ~ overshoot) from a late timer wake (wait ~ 0).
+struct StallWatch {
+    schedstat: Option<std::fs::File>,
+    ticks: u32,
+    catch_up: u32,
+    stalls: u32,
+    worst_us: [u128; 2],
+}
+
+impl StallWatch {
+    fn new() -> Self {
+        Self {
+            schedstat: std::fs::File::open("/proc/thread-self/schedstat").ok(),
+            ticks: 0,
+            catch_up: 0,
+            stalls: 0,
+            worst_us: [0; 2],
+        }
+    }
+
+    /// (ns on CPU, ns runnable and waiting) so far.
+    fn sched(&self) -> (u64, u64) {
+        use std::os::unix::fs::FileExt;
+        let mut text = [0u8; 64];
+        let n = self
+            .schedstat
+            .as_ref()
+            .and_then(|f| f.read_at(&mut text, 0).ok())
+            .unwrap_or(0);
+        let mut it = std::str::from_utf8(&text[..n])
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|v| v.parse().unwrap_or(0));
+        (it.next().unwrap_or(0), it.next().unwrap_or(0))
+    }
+
+    fn ticked(&mut self, spent: Duration) {
+        self.ticks += 1;
+        self.worst_us[1] = self.worst_us[1].max(spent.as_micros());
+        if spent > Duration::from_millis(2) {
+            eprintln!("SIM_STALL kind=tick tick_us={}", spent.as_micros());
+        }
+    }
+
+    fn woke(&mut self, slept: bool, over: Duration, before: (u64, u64)) {
+        if !slept {
+            self.catch_up += 1;
+            return;
+        }
+        self.worst_us[0] = self.worst_us[0].max(over.as_micros());
+        if over > Duration::from_millis(2) {
+            let after = self.sched();
+            self.stalls += 1;
+            eprintln!(
+                "SIM_STALL kind=wake over_us={} ran_us={} waited_us={}",
+                over.as_micros(),
+                after.0.saturating_sub(before.0) / 1000,
+                after.1.saturating_sub(before.1) / 1000
+            );
+        }
+    }
+
+    fn report(&self) {
+        eprintln!(
+            "SIM_STALLS ticks={} catch_up={} stalls={} worst_over_us={} worst_tick_us={}",
+            self.ticks, self.catch_up, self.stalls, self.worst_us[0], self.worst_us[1]
+        );
+    }
+}
+
 /// Runs the bring-up against simulated servos; 'silence_in_move' mutes them 400 ms after the move has switched them to CSP.
 fn bring_up(silence_in_move: bool) -> serde_json::Value {
     let sim = SimCia402::new([1, 2, 3], [Units::new(5.0); 3])
@@ -71,13 +141,25 @@ fn bring_up(silence_in_move: bool) -> serde_json::Value {
             quantum_control_core::rt::enter_sim_thread();
             let mut d = SimDrive::<3>::new(Box::new(sim));
             let mut next = Instant::now();
+            let mut watch = StallWatch::new();
             while !done.load(Ordering::SeqCst) {
+                let started = Instant::now();
                 if !muted.load(Ordering::SeqCst) {
                     d.tick(&mut bus).expect("drive tick");
                 }
+                watch.ticked(started.elapsed());
                 next += Duration::from_millis(1);
-                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                let before = watch.sched();
+                let sleep = next.saturating_duration_since(Instant::now());
+                std::thread::sleep(sleep);
+                // A tick that runs behind its schedule is a catch-up tick; only a sleep that returned late is a stall.
+                watch.woke(
+                    !sleep.is_zero(),
+                    Instant::now().saturating_duration_since(next),
+                    before,
+                );
             }
+            watch.report();
         })
     };
     let muter = silence_in_move.then(|| {
