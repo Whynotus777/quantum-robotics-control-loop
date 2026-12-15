@@ -351,7 +351,24 @@ fn frames_queued_on_a_real_socket_before_a_read_are_drained_to_the_newest_and_a_
         "drained {} past the budget",
         sensor.leftover_frames()
     );
-    // The feed has stopped for good: the next read, 60 ms on, is past the 20 ms limit and fails.
-    thread::sleep(Duration::from_millis(60));
-    assert!(sensor.read().is_err(), "a frozen feed was read as healthy");
+    // The feed has stopped for good. Reads that keep coming (a loop that is not stalled) must fail it past the 20 ms limit and not before.
+    let frozen = Instant::now();
+    let failed_after = loop {
+        if sensor.read().is_err() {
+            break frozen.elapsed();
+        }
+        assert!(
+            frozen.elapsed() < Duration::from_millis(200),
+            "a frozen feed was read as healthy for 200 ms"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        failed_after >= Duration::from_millis(15),
+        "failed after {failed_after:?}, before its limit"
+    );
+    assert!(
+        failed_after <= Duration::from_millis(80),
+        "failed after {failed_after:?}, long past its limit"
+    );
 }
