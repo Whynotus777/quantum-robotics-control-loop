@@ -640,7 +640,10 @@ fn a_drive_whose_reports_arrive_in_lumps_with_irregular_gaps_is_still_braked_to_
     }
 }
 
-/// Brakes a torque joint turning at 0.3 rad/s through a host stall of 'stall' periods at the sixth step: the drive keeps its last torque meanwhile, 'stale' steps follow on the old reading, then the fresh reading arrives 'stall' periods after the last one ('timed': the ramp is told so, else it is told nothing). Returns the largest torque the ramp commanded as a deceleration, the torque of the first step on the fresh reading, and the speed it ends at.
+/// Steps of braking before the stall, enough for the torque to have built up and slowed the joint.
+const BRAKING_FOR: usize = 40;
+
+/// Brakes a torque joint turning at 0.3 rad/s through a host stall of 'stall' periods after BRAKING_FOR steps: the drive keeps its last torque meanwhile, 'stale' steps follow on the old reading, then the fresh reading arrives 'stall' periods after the last one ('timed': the ramp is told so, else it is told nothing). Returns the largest torque the ramp commanded as a deceleration, the torque of the first step on the fresh reading, and the speed it ends at.
 fn command_through_a_stall(stall: usize, stale: usize, timed: bool) -> (f64, f64, f64) {
     use quantum_control_core::supervisor::Ramp;
     let limits = Limits {
@@ -655,18 +658,20 @@ fn command_through_a_stall(stall: usize, stale: usize, timed: bool) -> (f64, f64
     let (mut peak, mut after): (f64, f64) = (0.0, 0.0);
     let mut old = v;
     for k in 0..2500 {
-        if k == 5 {
+        if k == BRAKING_FOR {
             old = v;
             for _ in 0..stall {
-                v += (torque - damping * v) / inertia * 1e-3;
+                let next = v + (torque - damping * v) / inertia * 1e-3;
+                // A joint the held torque brings to a stop stays there; it does not reverse.
+                v = if next * v <= 0.0 { 0.0 } else { next };
             }
         }
-        let (reading, fresh) = if (5..5 + stale).contains(&k) {
+        let (reading, fresh) = if (BRAKING_FOR..BRAKING_FOR + stale).contains(&k) {
             (old, false)
         } else {
             (v, true)
         };
-        let interval = if fresh && timed && k == 5 + stale {
+        let interval = if fresh && timed && k == BRAKING_FOR + stale {
             stall as f64
         } else {
             1.0
@@ -674,7 +679,7 @@ fn command_through_a_stall(stall: usize, stale: usize, timed: bool) -> (f64, f64
         let (out, _) = ramp.step(&limits, &[reading], fresh, interval, 0);
         torque = out[0];
         peak = peak.max(torque.abs() / inertia);
-        if k == 5 + stale {
+        if k == BRAKING_FOR + stale {
             after = torque.abs() / inertia;
         }
         v += (torque - damping * v) / inertia * 1e-3;
