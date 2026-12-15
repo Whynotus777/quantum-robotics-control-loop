@@ -72,3 +72,7 @@ target/release/commission --can can0 --layout robot.layout --endpoints bundled -
 ```
 
 A stop prints one `JOG_ATTEMPT_FAILED` line with the reason and timing; read it before changing anything. Raise torque only in steps (`--max-torque`; above 5 N m needs `--bringup-allow-limits`).
+
+## 7. StaleSensor investigation: closed (round 92)
+
+The demo's StaleSensor jog stops are closed with the feed/budget fix (exact per-node kernel filters, `f38aff3`, with the read drain) accepted as root cause: 630 demo runs on the attempt counters (25 jobs, run ids 49532174755 to 49545376639) had 0 StaleSensor attempts, and the only 2 failed attempts were DeadlineMisses on a stalled runner (49535768515), retried and passed; the one StaleSensor attempt since was in a test's in-process simulated drive thread (49535655907), not the demo feed.
