@@ -43,7 +43,7 @@ pub struct Config {
     pub max_heartbeat_gap: Duration,
     /// How long a node has to answer a Get_Error request.
     pub reply_within: Duration,
-    /// Send Get_Error as a remote frame (what the ODrive docs describe) instead of an empty data frame; off until a real drive has been seen to answer it.
+    /// Send Get_Error as a remote frame, which is what the ODrive CAN docs specify (https://docs.odriverobotics.com/v/latest/manual/can-protocol.html: "the master sends a message with the RTR bit set"); false sends the empty data frame the docs call "susceptible to collisions with the ODrive's response". Neither has been seen answered by a real drive.
     pub get_error_rtr: bool,
     /// The loop's sensor timeout the watchdog item is proved against.
     pub sensor_timeout: Duration,
@@ -64,7 +64,7 @@ impl Default for Config {
             max_feedback_gap: Duration::from_millis(50),
             max_heartbeat_gap: Duration::from_millis(250),
             reply_within: Duration::from_millis(300),
-            get_error_rtr: false,
+            get_error_rtr: true,
             sensor_timeout: SafetyConfig::default().sensor_timeout,
             hz: 1000.0,
             allow_motion: false,
@@ -115,6 +115,8 @@ pub fn check<S: Site>(
         .map(|j| j.id)
         .collect();
     let mut axes: Vec<Axis> = nodes.iter().map(|_| Axis::default()).collect();
+    // The probe runs first, while nothing of this check is listening or moving, so its verdict is the host's and not the check's own load.
+    let timing = timing_row();
     let mut rows = Vec::new();
     let heard_until = Instant::now() + cfg.observe;
     let listened = match site.rx() {
@@ -157,7 +159,7 @@ pub fn check<S: Site>(
     rows.push(silence_row(&nodes, &axes, cfg, heard_until));
     rows.push(safe_stop_row(site, layout, cfg, opts, interface));
     rows.push(watchdog_row(&axes, cfg, heard_until));
-    rows.push(timing_row());
+    rows.push(timing);
     rows.extend(unknowns(cfg));
     rows
 }
@@ -451,8 +453,26 @@ pub fn timing_row() -> Row {
     Row {
         item: "loop timing against the preflight thresholds",
         verdict: if ok { Verdict::Pass } else { Verdict::Fail },
-        detail,
+        detail: format!("{detail}; {}", what_else_runs()),
     }
+}
+
+/// What else was running when the probe did: the other threads of this process and the 1-minute load average (everything else on the host).
+fn what_else_runs() -> String {
+    let threads = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Threads:")?.trim().parse::<u32>().ok())
+        });
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_string));
+    format!(
+        "probe ran before the listen and any motion; other threads in this process: {}, load average {}",
+        threads.map_or("unknown".to_string(), |n| n.saturating_sub(1).to_string()),
+        load.as_deref().unwrap_or("unknown")
+    )
 }
 
 /// The open hardware questions: UNKNOWN until set, with the safe assumption the check makes meanwhile.
@@ -513,4 +533,29 @@ pub fn render(rows: &[Row]) -> String {
         }
     );
     out
+}
+
+/// The checklist as one machine-readable JSON object (schema control.readiness/1): whether it is safe to run and every item's verdict and detail.
+pub fn render_json(rows: &[Row]) -> String {
+    use crate::report::json_str;
+    let items: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let verdict = match r.verdict {
+                Verdict::Pass => "pass",
+                Verdict::Fail => "fail",
+                Verdict::Unknown => "unknown",
+            };
+            format!(
+                r#"{{"item":{},"verdict":"{verdict}","detail":{}}}"#,
+                json_str(r.item),
+                json_str(&r.detail)
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"schema":"control.readiness/1","safe_to_run":{},"items":[{}]}}"#,
+        safe_to_run(rows),
+        items.join(",")
+    )
 }

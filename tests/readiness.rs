@@ -6,7 +6,7 @@ use quantum_control_core::can::sim_odrive::{sim_flat_endpoints_json, SimOdrive, 
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::commission::{Options, Site};
 use quantum_control_core::readiness::{
-    check, render, safe_to_run, timing_verdict, Config, Row, Verdict,
+    check, render, render_json, safe_to_run, timing_verdict, Config, Row, Verdict,
 };
 use quantum_control_core::sim::shared_plant;
 use quantum_control_core::stats::StatsSummary;
@@ -304,5 +304,33 @@ fn get_error_is_answered_in_either_framing() {
             "rtr {rtr}: {}",
             errors.detail
         );
+    }
+}
+
+#[test]
+fn the_json_report_carries_every_item_and_the_overall_verdict() {
+    let rows = rig(true, false, None, 0);
+    let v: serde_json::Value = serde_json::from_str(&render_json(&rows)).expect("valid json");
+    assert_eq!(v["schema"], "control.readiness/1");
+    assert_eq!(v["safe_to_run"], false);
+    let items = v["items"].as_array().expect("items");
+    assert_eq!(items.len(), rows.len());
+    let feedback = items
+        .iter()
+        .find(|i| i["item"] == "encoder feedback rate and age")
+        .expect("feedback");
+    assert_eq!(feedback["verdict"], "fail");
+    assert!(items.iter().any(|i| i["verdict"] == "unknown"));
+}
+
+#[test]
+fn the_timing_item_says_what_else_was_running() {
+    let detail = quantum_control_core::readiness::timing_row().detail;
+    for text in [
+        "probe ran before the listen and any motion",
+        "other threads in this process",
+        "load average",
+    ] {
+        assert!(detail.contains(text), "{text}: {detail}");
     }
 }

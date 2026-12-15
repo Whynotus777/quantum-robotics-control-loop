@@ -52,4 +52,12 @@ fn with_motion_allowed_the_safe_stop_item_passes_over_vcan() {
         .find(|r| r.item == "safe stop within its decel limit")
         .expect("row");
     assert_eq!(stop.verdict, Verdict::Pass, "{}", stop.detail);
+    // The probe runs before the listen and the drill, so the check's own load no longer fails it.
+    let timing = rows
+        .iter()
+        .find(|r| r.item == "loop timing against the preflight thresholds")
+        .expect("row");
+    if quantum_control_core::rt::enter_once().fifo.is_ok() {
+        assert_eq!(timing.verdict, Verdict::Pass, "{}", timing.detail);
+    }
 }
