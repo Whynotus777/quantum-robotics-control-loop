@@ -68,6 +68,7 @@ fn bring_up(silence_in_move: bool) -> serde_json::Value {
     let drive = {
         let (sim, muted, done) = (sim.clone(), muted.clone(), done.clone());
         std::thread::spawn(move || {
+            quantum_control_core::rt::enter_sim_thread();
             let mut d = SimDrive::<3>::new(Box::new(sim));
             let mut next = Instant::now();
             while !done.load(Ordering::SeqCst) {

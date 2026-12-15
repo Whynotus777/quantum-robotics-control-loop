@@ -66,6 +66,7 @@ fn start(vendor: &str, ids: [u8; 3]) -> Drives {
         if let Some(cpu) = quantum_control_core::rt::default_drive_cpu() {
             let _ = quantum_control_core::rt::pin_current_thread(cpu);
         }
+        quantum_control_core::rt::enter_sim_thread();
         start_here(&vendor, ids)
     })
     .join()
