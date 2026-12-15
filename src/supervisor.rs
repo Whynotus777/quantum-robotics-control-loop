@@ -12,6 +12,8 @@ const TORQUE_BUILD: f64 = 28.0;
 /// Torque-mode stop: the share of the limit the torque aims for, leaving room for feedback quantization and drive lag.
 const TORQUE_SHARE: f64 = 0.99;
 const TORQUE_GAIN: f64 = 0.52;
+/// Torque-mode stop: a step this many periods after the last is a host stall, across which no deceleration is read.
+const STALL_PERIODS: f64 = 3.0;
 
 /// Per joint: how hard it may decelerate, the mode its command is in and, for torque mode, its inertia.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +53,8 @@ pub struct Ramp<const N: usize> {
     previous_velocity: [f64; N],
     since: [f64; N],
     tick: usize,
+    /// Per torque joint, the most the ramp may command either way: its braking limit, or the torque it was already commanding if that is larger.
+    ceiling: [f64; N],
 }
 
 impl<const N: usize> Ramp<N> {
@@ -74,6 +78,9 @@ impl<const N: usize> Ramp<N> {
             previous_velocity: *measured_velocity,
             since: [0.0; N],
             tick: 0,
+            ceiling: std::array::from_fn(|j| {
+                (limits.inertia_kg_m2[j] * limits.decel_rad_s2[j]).max(last_command[j].abs())
+            }),
         }
     }
 
@@ -124,6 +131,17 @@ impl<const N: usize> Ramp<N> {
                         continue;
                     }
                     let periods = std::mem::take(&mut self.since[j]);
+                    // A speed change across a host stall says nothing about the deceleration the torque makes: the drive held the old torque for the whole gap.
+                    // So the estimate restarts from this reading; a joint that came to rest in the gap has nothing left to brake.
+                    if lapsed > STALL_PERIODS {
+                        self.previous_velocity[j] = measured_velocity[j];
+                        if measured_velocity[j].abs() < STILL_RAD_S {
+                            self.torque[j] = 0.0;
+                        }
+                        out[j] = self.torque[j].clamp(-self.ceiling[j], self.ceiling[j]);
+                        self.torque[j] = out[j];
+                        continue;
+                    }
                     let decel = (self.previous_velocity[j] - measured_velocity[j]) * along
                         / (periods * limits.period_s);
                     // The torque that holds the speed is the last torque less the acceleration it produced times J; braking J times the
@@ -137,12 +155,13 @@ impl<const N: usize> Ramp<N> {
                     .min(measured_velocity[j].abs() / (periods * limits.period_s));
                     let target = self.torque[j] + along * inertia * (decel - goal);
                     let torque = self.torque[j] + TORQUE_GAIN * (target - self.torque[j]);
-                    // Braking (against the motion, or either way once the joint is still) never exceeds J times the limit.
-                    let torque = if torque * measured_velocity[j] <= 0.0 {
-                        torque.clamp(-cap, cap)
+                    // Braking (against the motion, or either way once the joint is still) never exceeds J times the limit, and nothing exceeds the ceiling.
+                    let bound = if torque * measured_velocity[j] <= 0.0 {
+                        cap
                     } else {
-                        torque
+                        self.ceiling[j]
                     };
+                    let torque = torque.clamp(-bound, bound);
                     self.torque[j] = torque;
                     self.previous_velocity[j] = measured_velocity[j];
                     torque

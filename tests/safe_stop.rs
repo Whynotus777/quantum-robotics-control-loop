@@ -640,8 +640,8 @@ fn a_drive_whose_reports_arrive_in_lumps_with_irregular_gaps_is_still_braked_to_
     }
 }
 
-/// Brakes a torque joint turning at 0.3 rad/s with the host stalled for 'stall' periods at the sixth step (the drive keeps its last torque meanwhile), and returns the largest braking deceleration the ramp commanded. 'lapsed' is what the ramp is told about the stall: the periods that passed, or 1 as it was before it read the clock.
-fn peak_command_through_a_stall(stall: usize, tell: bool) -> f64 {
+/// Brakes a torque joint turning at 0.3 rad/s with the host stalled for 'stall' periods at the sixth step (the drive keeps its last torque meanwhile), and returns the largest torque the ramp commanded as a deceleration, and the speed it ends at.
+fn command_through_a_stall(stall: usize) -> (f64, f64) {
     use quantum_control_core::supervisor::Ramp;
     let limits = Limits {
         decel_rad_s2: [5.0],
@@ -653,39 +653,27 @@ fn peak_command_through_a_stall(stall: usize, tell: bool) -> f64 {
     let (mut v, mut torque) = (0.3_f64, 0.3 * 0.05);
     let mut ramp = Ramp::start(&limits, &[torque], &[v], &[0.0]);
     let mut peak: f64 = 0.0;
-    let mut k = 0;
-    while k < 1500 {
+    for k in 0..2500 {
         let lapsed = if k == 5 { stall } else { 1 };
         for _ in 1..lapsed {
             v += (torque - damping * v) / inertia * 1e-3;
         }
-        let (out, _) = ramp.step(
-            &limits,
-            &[v],
-            true,
-            if tell { lapsed as f64 } else { 1.0 },
-            0,
-        );
+        let (out, _) = ramp.step(&limits, &[v], true, lapsed as f64, 0);
         torque = out[0];
         peak = peak.max(torque.abs() / inertia);
         v += (torque - damping * v) / inertia * 1e-3;
-        k += 1;
     }
-    peak
+    (peak, v.abs())
 }
 
 #[test]
-fn a_host_stall_during_the_stop_is_read_over_the_time_that_passed_not_as_one_period() {
-    for stall in [30, 60, 100, 200] {
-        let told = peak_command_through_a_stall(stall, true);
+fn no_host_stall_makes_the_ramp_command_more_than_the_limit_and_the_joint_still_comes_to_rest() {
+    for stall in (30..=500).step_by(10) {
+        let (peak, rest) = command_through_a_stall(stall);
         assert!(
-            told <= 5.0 * 1.001,
-            "stall {stall} ms: commanded {told} rad/s^2"
+            peak <= 5.0 * 1.001,
+            "stall {stall} ms: commanded {peak} rad/s^2"
         );
+        assert!(rest < 0.02, "stall {stall} ms: ends at {rest} rad/s");
     }
-    let blind = peak_command_through_a_stall(100, false);
-    assert!(
-        blind > 5.0 * 1.001,
-        "reading the stall as one period must show the old over-braking: {blind}"
-    );
 }
