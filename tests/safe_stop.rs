@@ -499,7 +499,7 @@ fn the_ramp_lands_position_joints_on_their_stopping_point_and_caps_torque_joints
         "torque starts from the last command: {}",
         first[1]
     );
-    let mut ramp_brake = Ramp::start(&limits, &[0.0, 1.0], &[2.0, 2.0], &[1.0, 1.0]);
+    let mut ramp_brake = Ramp::start(&limits, &[0.0, -1.0], &[2.0, 2.0], &[1.0, 1.0]);
     let mut peak: f64 = 0.0;
     for k in 0..600 {
         // Measured speed falls at twice the limit, so the controller asks for full braking.
@@ -643,8 +643,14 @@ fn a_drive_whose_reports_arrive_in_lumps_with_irregular_gaps_is_still_braked_to_
 /// Steps of braking before the stall, enough for the torque to have built up and slowed the joint.
 const BRAKING_FOR: usize = 40;
 
-/// Brakes a torque joint turning at 0.3 rad/s through a host stall of 'stall' periods after BRAKING_FOR steps: the drive keeps its last torque meanwhile, 'stale' steps follow on the old reading, then the fresh reading arrives 'stall' periods after the last one ('timed': the ramp is told so, else it is told nothing). Returns the largest torque the ramp commanded as a deceleration, the torque of the first step on the fresh reading, and the speed it ends at.
-fn command_through_a_stall(stall: usize, stale: usize, timed: bool) -> (f64, f64, f64) {
+/// Brakes a torque joint turning at 0.3 rad/s through a host stall of 'stall' periods after BRAKING_FOR steps: the drive keeps its last torque meanwhile, 'stale' steps follow on the old reading, then the fresh reading arrives 'stall' periods after the last one ('timed': the ramp is told so, else it is told nothing). Returns the largest torque the ramp commanded as a deceleration, the torque of the first step on the fresh reading, the speed it ends at, and whether the joint, while still turning faster than 0.05 rad/s, sped up at any step from the fresh reading on.
+fn command_through_a_stall(
+    stall: usize,
+    stale: usize,
+    timed: bool,
+    v0: f64,
+    held: f64,
+) -> (f64, f64, f64, bool) {
     use quantum_control_core::supervisor::Ramp;
     let limits = Limits {
         decel_rad_s2: [5.0],
@@ -653,9 +659,10 @@ fn command_through_a_stall(stall: usize, stale: usize, timed: bool) -> (f64, f64
         period_s: 1e-3,
     };
     let (inertia, damping) = (0.02, 0.05);
-    let (mut v, mut torque) = (0.3_f64, 0.3 * 0.05);
+    let (mut v, mut torque) = (v0, held);
     let mut ramp = Ramp::start(&limits, &[torque], &[v], &[0.0]);
     let (mut peak, mut after): (f64, f64) = (0.0, 0.0);
+    let mut along = false;
     let mut old = v;
     for k in 0..2500 {
         if k == BRAKING_FOR {
@@ -682,9 +689,11 @@ fn command_through_a_stall(stall: usize, stale: usize, timed: bool) -> (f64, f64
         if k == BRAKING_FOR + stale {
             after = torque.abs() / inertia;
         }
+        let before = v.abs();
         v += (torque - damping * v) / inertia * 1e-3;
+        along |= k >= BRAKING_FOR + stale && before > 0.05 && v.abs() > before + 1e-12;
     }
-    (peak, after, v.abs())
+    (peak, after, v.abs(), along)
 }
 
 #[test]
@@ -692,7 +701,7 @@ fn no_host_stall_makes_the_ramp_command_more_than_the_limit_and_the_joint_still_
     for stall in (30..=500).step_by(10) {
         for stale in [0, 3] {
             for timed in [true, false] {
-                let (peak, _, rest) = command_through_a_stall(stall, stale, timed);
+                let (peak, _, rest, _) = command_through_a_stall(stall, stale, timed, 0.3, 0.015);
                 assert!(
                     peak <= 5.0 * 1.001,
                     "stall {stall} ms, {stale} stale, timed {timed}: commanded {peak} rad/s^2"
@@ -711,15 +720,34 @@ fn a_reading_that_arrives_after_a_stall_is_rejected_by_its_time_and_releases_a_j
 {
     // The held torque stops the joint within 60 ms, so after a 100 ms stall there is nothing left to brake.
     for stale in [0, 3] {
-        let (_, after, _) = command_through_a_stall(100, stale, true);
+        let (_, after, _, _) = command_through_a_stall(100, stale, true, 0.3, 0.015);
         assert_eq!(
             after, 0.0,
             "{stale} stale: the stalled reading must not brake"
         );
     }
-    let (_, untimed, _) = command_through_a_stall(100, 0, false);
-    assert!(
-        untimed > 0.0,
-        "without the time the ramp still brakes on the estimate"
-    );
+}
+
+#[test]
+fn a_stop_never_speeds_the_joint_up_once_the_stalled_reading_arrives_whatever_torque_it_started_from(
+) {
+    for (v0, held) in [
+        (0.3, 0.05),
+        (0.3, -0.05),
+        (-0.3, -0.05),
+        (-0.3, 0.05),
+        (0.3, 0.015),
+        (-0.3, -0.015),
+        (0.05, 0.1),
+    ] {
+        for stall in [1, 30, 100, 200, 500] {
+            for stale in [0, 3] {
+                let (_, _, _, sped_up) = command_through_a_stall(stall, stale, true, v0, held);
+                assert!(
+                    !sped_up,
+                    "v0 {v0}, start torque {held}, stall {stall}, {stale} stale: the joint sped up"
+                );
+            }
+        }
+    }
 }

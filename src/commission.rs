@@ -933,42 +933,49 @@ impl<S: Site, const N: usize> Visit<N> for Drill<'_, S> {
     }
 }
 
-/// The fastest deceleration (rad/s^2) after 'engage', over five periods plus twice the longest stretch a moving joint repeated one reading, timed by 'stamps'.
+/// The fastest deceleration (rad/s^2) after 'engage': per joint, the median of the slopes between the readings of a sliding window of six distinct readings (a repeated value is the same frame read again, so only its first stamp counts), timed by 'stamps'.
+/// A median of pairwise slopes instead of one pair of endpoints because a stamp is a measurement: one frame that arrived 5 ms late (a runner stalling the receive thread) moves four of the ten pairs and not the median, where it moved the only pair there was and read a 5.9 rad/s^2 stop as 7.4.
+/// A stop that really brakes too hard slopes every pair, so it still reads high.
 fn peak_decel<const N: usize>(
     speeds: &[[f64; N]],
     stamps: &[Instant],
     engage: usize,
     hz: f64,
 ) -> f64 {
-    let secs = |a: usize, b: usize| stamps[b].saturating_duration_since(stamps[a]).as_secs_f64();
-    let repeats = (0..N)
+    const WINDOW: usize = 6;
+    // The pairs of a window at least two readings apart: 4 + 3 + 2 + 1.
+    const PAIRS: usize = 10;
+    let origin = stamps[engage];
+    (0..N)
         .map(|j| {
-            speeds
-                .windows(2)
-                .scan(0, |run, w| {
-                    *run = if w[0][j] == w[1][j] && w[0][j].abs() >= STILL_RAD_S {
-                        *run + 1
-                    } else {
-                        0
-                    };
-                    Some(*run)
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            for k in engage..speeds.len() {
+                if points.last().is_none_or(|p| p.1 != speeds[k][j]) {
+                    let t = stamps[k].saturating_duration_since(origin).as_secs_f64();
+                    points.push((t, speeds[k][j]));
+                }
+            }
+            points
+                .windows(WINDOW)
+                .map(|w| {
+                    let mut slopes = [0.0_f64; PAIRS];
+                    let mut n = 0;
+                    for (a, p) in w.iter().enumerate() {
+                        for (b, q) in w.iter().enumerate().skip(a + 2) {
+                            let gap = (b - a) as f64;
+                            slopes[n] = (p.1 - q.1).abs() / (q.0 - p.0).max(0.2 * gap / hz);
+                            n += 1;
+                        }
+                    }
+                    slopes[..n].sort_by(f64::total_cmp);
+                    slopes[n / 2]
                 })
-                .max()
-                .unwrap_or(0)
+                .fold(0.0, f64::max)
         })
-        .max()
-        .unwrap_or(0);
-    let window = 5 + 2 * repeats;
-    (engage + window..speeds.len())
-        .flat_map(|k| (0..N).map(move |j| (j, k)))
-        .map(|(j, k)| {
-            (speeds[k - window][j] - speeds[k][j]).abs()
-                / secs(k - window, k).max(0.2 * window as f64 / hz)
-        })
-        .fold(0.0_f64, f64::max)
+        .fold(0.0, f64::max)
 }
 
-/// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged over five periods plus twice the longest stretch a moving joint repeated one reading, so a drive that reports slower than the loop is not read as braking in one lump; tolerance as in the vcan check).
+/// The drill passes when the joints were moving at the stop, came to rest in time and never decelerated faster than their limit (judged by [peak_decel]'s median slope over six distinct readings, so neither a drive that reports slower than the loop nor one late frame stamp reads as braking in one lump; tolerance as in the vcan check).
 fn judge_stop<const N: usize>(
     speeds: &[[f64; N]],
     stamps: &[Instant],
@@ -1666,17 +1673,56 @@ mod judge_tests {
     fn a_read_that_ran_late_in_a_stop_at_the_limit_is_judged_on_the_frames_arrival() {
         let o = Options::default();
         let (v, arrival, e) = stop(o.decel_rad_s2, None);
-        // One read ran 1.8 ms after its frame arrived (a late wake): on read times the next window is 3.2 ms for 5 ms of braking.
+        // One read ran 1.8 ms after its frame arrived (a late wake): the median slope shrugs it off on read times too, and arrival times show the 5 rad/s^2 stop.
         let mut read = arrival.clone();
         read[130] += Duration::from_secs_f64(1.8e-3);
+        assert!(judge_stop(&v, &read, e, &o).is_ok());
+        assert!(judge_stop(&v, &arrival, e, &o).is_ok());
+    }
+
+    /// A 250 Hz drive's stop from 0.3 rad/s at 'decel', with every frame in 'late' (index, seconds) stamped that much after it arrived.
+    fn at_250_hz(decel: f64, late: &[(usize, f64)]) -> (Vec<[f64; 1]>, Vec<Instant>, usize) {
+        let t0 = Instant::now();
+        let (mut speeds, mut stamps) = (Vec::new(), Vec::new());
+        for k in 0..120 {
+            let t = k as f64 * 4e-3;
+            let by = late.iter().find(|l| l.0 == k).map_or(0.0, |l| l.1);
+            speeds.push([(0.3 - decel * (t - 0.04).max(0.0)).max(0.0)]);
+            stamps.push(t0 + Duration::from_secs_f64(t + by));
+        }
+        (speeds, stamps, 10)
+    }
+
+    #[test]
+    fn one_frame_stamped_late_does_not_read_a_stop_at_the_limit_as_braking_harder() {
+        let o = Options::default();
+        // 5.9 rad/s^2 is the stop the sim drive makes (1.18x the limit, inside the 1.25x tolerance); the frame at index 12 is stamped 3 ms late.
+        let (v, t, e) = at_250_hz(5.9, &[(12, 3e-3)]);
+        let secs = |a: usize, b: usize| t[b].duration_since(t[a]).as_secs_f64();
+        let one_pair = (v[12][0] - v[17][0]) / secs(12, 17);
         assert!(
-            judge_stop(&v, &read, e, &o).is_err(),
-            "read times fool the judge"
+            one_pair > 1.25 * o.decel_rad_s2,
+            "the jitter must be big enough to fool a single pair of endpoints: {one_pair:.2}"
         );
+        // The method absorbs one outlying stamp per window of six readings, not a run of them.
         assert!(
-            judge_stop(&v, &arrival, e, &o).is_ok(),
-            "arrival times show the 5 rad/s^2 stop"
-        );
+            judge_stop(&v, &t, e, &o).is_ok(),
+            "{:?}",
+            judge_stop(&v, &t, e, &o) // The method absorbs one outlying stamp per window of six readings, not a run of them.
+    }
+
+    #[test]
+    fn a_stop_that_really_brakes_too_hard_fails_with_or_without_jitter() {
+        let o = Options::default();
+        for decel in [7.0, 8.0, 12.0] {
+            for late in [vec![], vec![(12, 3e-3)], vec![(12, -3e-3)]] {
+                let (v, t, e) = at_250_hz(decel, &late);
+                assert!(
+                    judge_stop(&v, &t, e, &o).is_err(),
+                    "{decel} rad/s^2 with {late:?}"
+                );
+            }
+        }
     }
 
     #[test]

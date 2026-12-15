@@ -17,6 +17,16 @@ const STALL_PERIODS: f64 = 3.0;
 /// A traced ramp prints this many steps from the stop.
 const TRACE_STEPS: usize = 40;
 
+/// The part of 'torque' that opposes a joint turning at 'velocity': all of it when it does, none when it pushes along (a joint at exactly zero may only be braked toward positive).
+/// Used where the ramp cannot see the joint (after a host stall): the torque the drive held across the gap may have been speeding the joint up, and nothing is known that would justify more.
+fn opposing(torque: f64, velocity: f64) -> f64 {
+    if velocity < 0.0 {
+        torque.max(0.0)
+    } else {
+        torque.min(0.0)
+    }
+}
+
 /// Per joint: how hard it may decelerate, the mode its command is in and, for torque mode, its inertia.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits<const N: usize> {
@@ -150,7 +160,8 @@ impl<const N: usize> Ramp<N> {
                         if measured_velocity[j].abs() < STILL_RAD_S {
                             self.torque[j] = 0.0;
                         }
-                        out[j] = self.torque[j].clamp(-self.ceiling[j], self.ceiling[j]);
+                        out[j] = opposing(self.torque[j], measured_velocity[j])
+                            .clamp(-self.ceiling[j], self.ceiling[j]);
                         self.torque[j] = out[j];
                         self.note(
                             j,
