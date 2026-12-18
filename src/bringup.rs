@@ -131,6 +131,7 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
     let mut homed = [None; AXES];
     macro_rules! commission_stage {
         () => {
+            let waits = std::cell::RefCell::new(Vec::new());
             seq.stage("commission", || {
                 let mut lines = Vec::new();
                 for (b, bus) in cfg.buses.iter().enumerate() {
@@ -143,6 +144,13 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
                         &cfg.commission,
                         &bus.iface,
                         confirm,
+                    );
+                    waits.borrow_mut().extend(
+                        report
+                            .stages
+                            .iter()
+                            .find(|s| s.name == "jog")
+                            .and_then(|s| s.worst_wait_us),
                     );
                     if report.verdict() == Verdict::Pass {
                         lines.push(format!("bus {b}: {}", report.status_line()));
@@ -171,6 +179,7 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
                 }
                 Ok(lines.join("; "))
             });
+            seq.set_jog_worst_wait_us(waits.into_inner());
         };
     }
     macro_rules! home_stage {

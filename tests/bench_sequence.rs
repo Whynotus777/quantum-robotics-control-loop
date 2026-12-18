@@ -91,3 +91,40 @@ fn stages_not_offered_are_reported_skipped_and_the_run_is_not_a_pass() {
 fn a_stage_out_of_order_is_refused() {
     Sequence::new().stage("move", || Ok(String::new()));
 }
+
+#[test]
+fn the_commission_stage_carries_each_bus_jog_worst_wait_and_other_stages_and_skipped_commission_do_not(
+) {
+    let mut seq = Sequence::new();
+    assert!(seq.stage("bench_check", || Ok("fine".into())));
+    assert!(!seq.stage("commission", || Err("jog stopped".into())));
+    seq.set_jog_worst_wait_us(vec![6997, 558]);
+    let v: serde_json::Value = serde_json::from_str(&seq.to_json()).unwrap();
+    assert_eq!(
+        v["stages"][1]["jog_worst_wait_us"],
+        serde_json::json!([6997, 558]),
+        "{v}"
+    );
+    assert!(v["stages"][0].get("jog_worst_wait_us").is_none(), "{v}");
+
+    let mut skipped = Sequence::new();
+    assert!(!skipped.stage("bench_check", || Err("late".into())));
+    skipped.stage("commission", || Ok("never".into()));
+    skipped.set_jog_worst_wait_us(vec![6997]);
+    let v: serde_json::Value = serde_json::from_str(&skipped.to_json()).unwrap();
+    assert_eq!(v["stages"][1]["status"], "skipped");
+    assert!(v["stages"][1].get("jog_worst_wait_us").is_none(), "{v}");
+
+    let mut unrecorded = Sequence::new();
+    unrecorded.stage("bench_check", || Ok("fine".into()));
+    unrecorded.stage("commission", || Ok("fine".into()));
+    let v: serde_json::Value = serde_json::from_str(&unrecorded.to_json()).unwrap();
+    assert!(
+        v["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("jog_worst_wait_us").is_none()),
+        "{v}"
+    );
+}

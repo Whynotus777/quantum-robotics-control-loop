@@ -32,6 +32,8 @@ pub struct StageReport {
     pub status: Status,
     pub detail: String,
     pub ms: f64,
+    /// Commission stage only: each commissioned bus's jog-stage worst_wait_us (the longest worst-cycle ppoll wait of its jogs, us), so a failed bring-up can be read against the simulator's send gaps.
+    pub jog_worst_wait_us: Option<Vec<u64>>,
 }
 
 /// A run in progress: stages are offered in order, and after one fails the rest are recorded as skipped without running.
@@ -91,8 +93,18 @@ impl Sequence {
             status,
             detail,
             ms,
+            jog_worst_wait_us: None,
         });
         status == Status::Pass
+    }
+
+    /// Records each commissioned bus's jog-stage worst_wait_us on the commission stage just recorded; does nothing when that stage was skipped or no bus jogged.
+    pub fn set_jog_worst_wait_us(&mut self, waits: Vec<u64>) {
+        if let Some(s) = self.stages.last_mut() {
+            if s.name == "commission" && s.status != Status::Skipped && !waits.is_empty() {
+                s.jog_worst_wait_us = Some(waits);
+            }
+        }
     }
 
     /// Why the motion stopped (the supervisor's trigger, the watchdog's reason, or "completed"), for the report.
@@ -118,10 +130,14 @@ impl Sequence {
             .enumerate()
             .map(|(i, name)| match self.stages.get(i) {
                 Some(s) => format!(
-                    r#"{{"stage":"{name}","status":"{}","ms":{:.1},"detail":{}}}"#,
+                    r#"{{"stage":"{name}","status":"{}","ms":{:.1},"detail":{}{}}}"#,
                     s.status.name(),
                     s.ms,
-                    json_str(&s.detail)
+                    json_str(&s.detail),
+                    s.jog_worst_wait_us.as_ref().map_or(String::new(), |w| {
+                        let w: Vec<String> = w.iter().map(u64::to_string).collect();
+                        format!(r#","jog_worst_wait_us":[{}]"#, w.join(","))
+                    })
                 ),
                 None => format!(
                     r#"{{"stage":"{name}","status":"skipped","ms":0.0,"detail":"not reached"}}"#
