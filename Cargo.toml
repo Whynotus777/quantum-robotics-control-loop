@@ -70,3 +70,7 @@ required-features = ["socketcan"]
 [[example]]
 name = "odrive_diag"
 required-features = ["socketcan"]
+
+[[example]]
+name = "bus_diag"
+required-features = ["socketcan"]

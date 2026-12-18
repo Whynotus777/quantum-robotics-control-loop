@@ -6,6 +6,7 @@
 
 pub mod ak_servo;
 pub mod bringup;
+pub mod bus_diag;
 pub mod bus_load;
 pub mod cia402;
 pub mod cubemars;
