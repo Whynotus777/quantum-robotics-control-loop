@@ -171,7 +171,7 @@ pub fn diff(before: &Value, after: &Value) -> Value {
     })
 }
 
-/// Which failures make the diff exit 1: Any keeps the regression verdict; Hardware exits 1 on a joint regression or an after run whose verdict is hardware_failure, while an after run that failed only on runner loop timing (and has no joint regression) is non-fatal.
+/// Which failures make the diff exit 1: Any keeps the regression verdict; Hardware exits 1 on a joint regression, an after run whose verdict is hardware_failure, or any regression the after run's timing-only verdict does not explain, while an after run that failed only on runner loop timing (and has no joint regression) is non-fatal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FailOn {
     Any,
@@ -196,7 +196,12 @@ pub fn apply_fail_on(mut d: Value, fail_on: FailOn) -> Value {
         .any(|r| r["kind"] == "joint");
     let fail = match fail_on {
         FailOn::Any => d["regressed"] == true,
-        FailOn::Hardware => joint_regression || d["after_verdict"] == "hardware_failure",
+        // A regression is excused only when the after run failed solely on runner loop timing.
+        FailOn::Hardware => {
+            joint_regression
+                || d["after_verdict"] == "hardware_failure"
+                || (d["regressed"] == true && d["after_verdict"] != "timing_only")
+        }
     };
     d["fail_on"] = json!(match fail_on {
         FailOn::Any => "any",

@@ -563,3 +563,101 @@ fn diff_fail_on_accepts_any_or_hardware_only_together_with_baseline() {
         assert_eq!(code, 0, "{ok}: {out}");
     }
 }
+
+#[test]
+fn fail_on_sets_both_trend_and_diff_modes_unless_an_explicit_flag_conflicts() {
+    let base_path =
+        std::env::temp_dir().join(format!("qrcl_fail_on_base_{}.json", std::process::id()));
+    std::fs::write(&base_path, "{}").unwrap();
+    let base = base_path.to_str().unwrap().to_string();
+    let history = "/tmp/qrcl_fail_on_unused";
+    let accepted: [&[&str]; 3] = [
+        &[
+            "--history",
+            history,
+            "--trend-fail",
+            "--fail-on",
+            "hardware",
+        ],
+        &["--baseline", &base, "--fail-on", "hardware"],
+        &[
+            "--history",
+            history,
+            "--trend-fail",
+            "--baseline",
+            &base,
+            "--fail-on",
+            "hardware",
+        ],
+    ];
+    for args in accepted {
+        let (out, code) = day_one(args);
+        assert_eq!(code, 0, "{args:?}: {out}");
+    }
+    for args in [
+        &[
+            "--history",
+            history,
+            "--trend-fail",
+            "--fail-on",
+            "hardware",
+            "--trend-fail-on",
+            "hardware",
+        ][..],
+        &[
+            "--baseline",
+            &base,
+            "--fail-on",
+            "hardware",
+            "--diff-fail-on",
+            "hardware",
+        ][..],
+    ] {
+        let (out, code) = day_one(args);
+        assert_eq!(code, 0, "{args:?}: {out}");
+    }
+    let refused: [(&[&str], &str); 6] = [
+        (
+            &["--fail-on", "hardware"],
+            "--fail-on needs --trend-fail or --baseline",
+        ),
+        (
+            &["--fail-on", "sometimes", "--baseline", &base],
+            "--fail-on needs any or hardware",
+        ),
+        (&["--fail-on"], "--fail-on needs any or hardware"),
+        (
+            &[
+                "--history",
+                history,
+                "--trend-fail",
+                "--fail-on",
+                "hardware",
+                "--trend-fail-on",
+                "any",
+            ],
+            "conflicts with --trend-fail-on any",
+        ),
+        (
+            &[
+                "--baseline",
+                &base,
+                "--fail-on",
+                "hardware",
+                "--diff-fail-on",
+                "any",
+            ],
+            "conflicts with --diff-fail-on any",
+        ),
+        (
+            &["--history", history, "--fail-on", "hardware"],
+            "--fail-on needs --trend-fail or --baseline",
+        ),
+    ];
+    for (args, msg) in refused {
+        let (out, code) = day_one(args);
+        assert_eq!(code, 64, "{args:?}: {out}");
+        assert!(out.contains(msg), "{args:?}: {out}");
+    }
+    let _ = std::fs::remove_file(&base_path);
+}

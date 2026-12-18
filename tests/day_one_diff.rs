@@ -329,3 +329,45 @@ fn fail_on_hardware_ignores_a_timing_only_after_run_and_fails_joint_or_hardware_
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fail_on_hardware_still_fails_a_readiness_regression_whose_after_verdict_is_ok() {
+    let root = std::env::temp_dir().join(format!("qrcl_day_one_diff_ready_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let pass = json!([{"name": "loop timing against the preflight thresholds", "status": "pass", "detail": "fine"}]);
+    let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
+        "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
+    let ok = archived(&root, "ok", true, "not_ready", &[], Some(pass.clone()));
+    // Readiness got worse (not_ready -> fail) but the receipt is still ok, so the after verdict is ok.
+    let readiness_worse = archived(&root, "ready_worse", true, "fail", &[], Some(pass));
+    let timing_only = archived(&root, "timing", false, "fail", &[], Some(timing));
+
+    let (out, code) = diff_cli(&ok, &readiness_worse, &["--json"]);
+    let d: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(d["regressed"], true, "{d}");
+    assert_eq!(d["after_verdict"], "ok", "{d}");
+    assert_eq!(code, 1, "{d}");
+    for extra in [
+        vec![],
+        vec!["--fail-on", "any"],
+        vec!["--fail-on", "hardware"],
+    ] {
+        let (out, code) = diff_cli(&ok, &readiness_worse, &extra);
+        assert_eq!(code, 1, "{extra:?}: {out}");
+        let (out, code) = diff_cli(
+            &ok,
+            &readiness_worse,
+            &[extra.as_slice(), &["--json"]].concat(),
+        );
+        let d: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(code, 1, "{extra:?}: {d}");
+    }
+    let (out, code) = diff_cli(&ok, &timing_only, &["--fail-on", "hardware", "--json"]);
+    let d: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(d["after_verdict"], "timing_only", "{d}");
+    assert_eq!(d["regressed"], true, "{d}");
+    assert_eq!(code, 0, "{d}");
+    let (_, code) = diff_cli(&ok, &timing_only, &[]);
+    assert_eq!(code, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}

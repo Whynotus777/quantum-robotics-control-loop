@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; FAIL_ON=any; DIFF_FAIL_ON=any; KEEP=""
+IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; FAIL_ON=any; DIFF_FAIL_ON=any; BOTH_FAIL_ON=""; TREND_FAIL_ON_SET=0; DIFF_FAIL_ON_SET=0; KEEP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
@@ -18,8 +18,9 @@ while [ $# -gt 0 ]; do
     --baseline) BASELINE="$2"; shift 2 ;;
     --history) [ $# -ge 2 ] || { echo "--history needs a directory" >&2; exit 64; }; HISTORY="$2"; shift 2 ;;
     --trend-fail) TREND_FAIL=1; shift ;;
-    --diff-fail-on) [ $# -ge 2 ] || { echo "--diff-fail-on needs any or hardware" >&2; exit 64; }; DIFF_FAIL_ON="$2"; shift 2 ;;
-    --trend-fail-on) [ $# -ge 2 ] || { echo "--trend-fail-on needs any or hardware" >&2; exit 64; }; FAIL_ON="$2"; shift 2 ;;
+    --fail-on) [ $# -ge 2 ] || { echo "--fail-on needs any or hardware" >&2; exit 64; }; BOTH_FAIL_ON="$2"; shift 2 ;;
+    --diff-fail-on) [ $# -ge 2 ] || { echo "--diff-fail-on needs any or hardware" >&2; exit 64; }; DIFF_FAIL_ON="$2"; DIFF_FAIL_ON_SET=1; shift 2 ;;
+    --trend-fail-on) [ $# -ge 2 ] || { echo "--trend-fail-on needs any or hardware" >&2; exit 64; }; FAIL_ON="$2"; TREND_FAIL_ON_SET=1; shift 2 ;;
     --history-keep) [ $# -ge 2 ] || { echo "--history-keep needs a positive integer" >&2; exit 64; }; KEEP="$2"; shift 2 ;;
     --live) LIVE=1; shift ;;
     *) echo "unknown option $1" >&2; exit 64 ;;
@@ -31,6 +32,14 @@ done
 [ -z "$KEEP" ] || [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || { echo "--history-keep needs a positive integer, got $KEEP" >&2; exit 64; }
 [ "$TREND_FAIL" = 0 ] || [ -n "$HISTORY" ] || { echo "--trend-fail needs --history DIR" >&2; exit 64; }
 [ -z "$HISTORY" ] || [ ! -e "$HISTORY" ] || [ -d "$HISTORY" ] || { echo "history $HISTORY is not a directory" >&2; exit 64; }
+if [ -n "$BOTH_FAIL_ON" ]; then
+  case "$BOTH_FAIL_ON" in any|hardware) ;; *) echo "--fail-on needs any or hardware, got $BOTH_FAIL_ON" >&2; exit 64 ;; esac
+  [ "$TREND_FAIL" = 1 ] || [ -n "$BASELINE" ] || { echo "--fail-on needs --trend-fail or --baseline" >&2; exit 64; }
+  if [ "$TREND_FAIL_ON_SET" = 1 ] && [ "$FAIL_ON" != "$BOTH_FAIL_ON" ]; then echo "--fail-on $BOTH_FAIL_ON conflicts with --trend-fail-on $FAIL_ON" >&2; exit 64; fi
+  if [ "$DIFF_FAIL_ON_SET" = 1 ] && [ "$DIFF_FAIL_ON" != "$BOTH_FAIL_ON" ]; then echo "--fail-on $BOTH_FAIL_ON conflicts with --diff-fail-on $DIFF_FAIL_ON" >&2; exit 64; fi
+  [ "$TREND_FAIL" = 0 ] || [ "$TREND_FAIL_ON_SET" = 1 ] || FAIL_ON="$BOTH_FAIL_ON"
+  [ -z "$BASELINE" ] || [ "$DIFF_FAIL_ON_SET" = 1 ] || DIFF_FAIL_ON="$BOTH_FAIL_ON"
+fi
 case "$FAIL_ON" in any|hardware) ;; *) echo "--trend-fail-on needs any or hardware, got $FAIL_ON" >&2; exit 64 ;; esac
 [ "$FAIL_ON" = any ] || [ "$TREND_FAIL" = 1 ] || { echo "--trend-fail-on needs --trend-fail" >&2; exit 64; }
 case "$DIFF_FAIL_ON" in any|hardware) ;; *) echo "--diff-fail-on needs any or hardware, got $DIFF_FAIL_ON" >&2; exit 64 ;; esac
