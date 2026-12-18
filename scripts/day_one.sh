@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Day-one bring-up of a real robot in one command: bus up, ODrive drives found by serial, a read-only health snapshot (odrive_diag for ODrive-only layouts, bus_diag for every vendor), readiness check, nothing moves. Default is a dry run (prints every command and frame, sends nothing); --live does the steps that only read and saves the snapshot JSON plus a control.day_one/1 receipt (summary.json) under the artifact directory, also when a step fails.
+# Day-one bring-up of a real robot in one command: bus up, ODrive drives found by serial, a read-only health snapshot (odrive_diag for ODrive-only layouts, bus_diag for every vendor), readiness check, nothing moves. Default is a dry run (prints every command and frame, sends nothing); --live does the steps that only read and saves the snapshot JSON, readiness.json and a typed control.day_one/1 receipt (summary.json, written by day_one_receipt) under the artifact directory, also when a step fails.
 # Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--live]
 # --assign shows the node-id frame for a new drive (serial from the label or 'odrive_address enumerate'); this script never sends one, run odrive_address assign by hand.
 set -uo pipefail
@@ -20,23 +20,21 @@ done
 VENDORS="$(awk '$1=="joint" { print $3 }' "$LAYOUT" | sort -u | tr '\n' ' ')"
 BUSES="$(awk '$1=="bus" { print $2 }' "$LAYOUT" | tr '\n' ' ')"
 step() { echo; echo "== $*"; }
-json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"; }
 
 # Receipt state, written to $OUT/summary.json at the end of a live run.
-BUS_UP=0; ENUMERATE=null; READY=null; READY_STATUS=not_run; BUSES_JSON=(); IFACES=("$IF"); OK=1
+BUS_UP=0; ENUMERATE=null; READY=null; BUSES_JSON=(); IFACES=("$IF"); OK=1
 receipt() {
-  local buses; buses="$(IFS=,; echo "${BUSES_JSON[*]}")"
-  local ifaces=""; for i in "${IFACES[@]}"; do ifaces+="${ifaces:+,}$(json_str "$i")"; done
-  printf '{"schema":"control.day_one/1","timestamp":"%s","layout":%s,"interfaces":[%s],"bus_up_exit":%s,"enumerate_exit":%s,"buses":[%s],"readiness_exit":%s,"readiness_status":"%s","readiness_path":%s,"ok":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(json_str "$LAYOUT")" "$ifaces" "$BUS_UP" "$ENUMERATE" "$buses" "$READY" "$READY_STATUS" "$(json_str "$OUT/readiness.json")" "$([ "$OK" = 1 ] && echo true || echo false)" > "$OUT/summary.json"
-  echo "saved $OUT/summary.json"
+  local args=()
+  for spec in "${BUSES_JSON[@]}"; do args+=(--bus "$spec"); done
+  for i in "${IFACES[@]}"; do args+=(--interface "$i"); done
+  "$RECEIPT" --out "$OUT/summary.json" --layout "$LAYOUT" --bus-up-exit "$BUS_UP" --enumerate-exit "$ENUMERATE" --readiness-exit "$READY" --readiness "$OUT/readiness.json" "${args[@]}" || OK=0
 }
 # Ends a live run: writes the receipt, then exits with the given status.
-finish() { receipt; exit "$1"; }
+finish() { receipt; [ "$OK" = 1 ] || echo "not ok: see $OUT/summary.json"; exit "$([ "$OK" = 1 ] && echo 0 || echo 1)"; }
 
 step "build"
-cargo build -q --release --features socketcan --example readiness --example odrive_address --example odrive_diag --example bus_diag || exit 1
-READINESS=target/release/examples/readiness; ADDRESS=target/release/examples/odrive_address; DIAG=target/release/examples/odrive_diag; BUSDIAG=target/release/examples/bus_diag
+cargo build -q --release --features socketcan --example readiness --example odrive_address --example odrive_diag --example bus_diag --example day_one_receipt || exit 1
+READINESS=target/release/examples/readiness; ADDRESS=target/release/examples/odrive_address; DIAG=target/release/examples/odrive_diag; BUSDIAG=target/release/examples/bus_diag; RECEIPT=target/release/examples/day_one_receipt
 
 step "1. bus up (ODrive CAN is classic; the link must come up ERROR-ACTIVE)"
 if [ "$LIVE" != 1 ]; then
@@ -81,7 +79,7 @@ for b in $BUSES; do
   bif="$IF"; [ "$(echo $BUSES | wc -w)" = 1 ] || bif="can$b"
   [ "$bif" = "$IF" ] || IFACES+=("$bif")
   snapshot "$BUSDIAG" "bus_diag-bus$b.json" --can "$bif" --layout "$LAYOUT" --bus "$b"
-  [ "$LIVE" = 1 ] && BUSES_JSON+=("{\"bus\":$b,\"interface\":$(json_str "$bif"),\"path\":$(json_str "$OUT/bus_diag-bus$b.json"),\"exit\":$SNAP_CODE}")
+  [ "$LIVE" = 1 ] && BUSES_JSON+=("$b:$bif:$OUT/bus_diag-bus$b.json:$SNAP_CODE")
 done
 
 step "4. what readiness will look at (opens no socket)"
@@ -91,10 +89,6 @@ step "5. readiness, nothing moves (no --yes)"
 if [ "$LIVE" = 1 ]; then
   READY=0; "$READINESS" --can "$IF" --layout "$LAYOUT" --report json > "$OUT/readiness.json" || READY=$?
   cat "$OUT/readiness.json"
-  # The status comes from the control.readiness/1 report: ready, not_ready (a proved item UNKNOWN, as the safe-stop drill is without --yes) or fail; an unreadable report counts as fail.
-  READY_STATUS=$(grep -o '"status":"[a-z_]*"' "$OUT/readiness.json" | head -1 | cut -d'"' -f4)
-  READY_STATUS="${READY_STATUS:-fail}"
-  [ "$READY_STATUS" = fail ] && OK=0
 else
   echo "+ $READINESS --can $IF --layout $LAYOUT --report json > $OUT/readiness.json"
 fi
@@ -102,9 +96,8 @@ fi
 echo
 if [ "$LIVE" = 1 ]; then
   [ "$BUS_UP" = 0 ] || OK=0
-  [ "$OK" = 1 ] || echo "not ok: see $OUT/summary.json"
   echo "done: fix every FAIL above before docs/bring-up.md section 6"
-  finish "$([ "$OK" = 1 ] && echo 0 || echo 1)"
+  finish
 else
   echo "would write $OUT/readiness.json (control.readiness/1) and $OUT/summary.json (control.day_one/1) on --live"
   echo "dry run only: nothing was sent. Re-run with --live to do steps 1, 2, 3 and 5."

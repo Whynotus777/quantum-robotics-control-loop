@@ -121,6 +121,11 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(code, 0, "{out}\n{summary}");
     assert_eq!(summary["ok"], true, "{out}\n{summary}");
     assert_eq!(summary["buses"][0]["exit"], 0);
+    assert_eq!(summary["bus_summary"]["fault"], 0, "{summary}");
+    assert_eq!(summary["bus_summary"]["no_response"], 0, "{summary}");
+    assert_eq!(summary["bus_summary"]["total"], 4, "{summary}");
+    assert_eq!(summary["failed_joints"], serde_json::json!([]), "{summary}");
+    assert_eq!(summary["buses"][0]["failed_joints"], serde_json::json!([]));
     let ready = json(&healthy.join("readiness.json"));
     assert_eq!(ready["schema"], "control.readiness/1", "{ready}");
     assert_eq!(
@@ -154,6 +159,18 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(summary["buses"][0]["exit"], 1, "{summary}");
     assert_eq!(snap["joints"][3]["status"], "fault", "{snap}");
     assert_eq!(snap["joints"][2]["status"], "no_response", "{snap}");
+    let failed = serde_json::json!([
+        {"vendor": "rmd", "id": 3, "rating": "no_response"},
+        {"vendor": "ak", "id": 7, "rating": "fault"},
+    ]);
+    assert_eq!(summary["failed_joints"], failed, "{summary}");
+    assert_eq!(summary["buses"][0]["failed_joints"], failed, "{summary}");
+    assert_eq!(summary["bus_summary"]["fault"], 1, "{summary}");
+    assert_eq!(summary["bus_summary"]["no_response"], 1, "{summary}");
+    assert_eq!(
+        summary["bus_summary"], summary["buses"][0]["summary"],
+        "{summary}"
+    );
     let ready = json(&faulted.join("readiness.json"));
     assert_eq!(ready["schema"], "control.readiness/1", "{ready}");
     assert_eq!(
