@@ -5,6 +5,7 @@ use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::layout::{Layout, Vendor};
 use super::odrive::{
     axis_error_names, decode_bus_voltage_current, decode_error, decode_estimates, decode_heartbeat,
     decode_iq, decode_temperature, decode_version, encode_clear_errors,
@@ -12,6 +13,7 @@ use super::odrive::{
     encode_get_temperature_request, encode_reboot, RebootAction,
 };
 use super::odrive_endpoints::{firmware_gate, version_request, Version};
+use super::scan::vendor_name;
 use super::{Frame, FrameBus};
 use crate::traits::IoError;
 
@@ -24,6 +26,58 @@ pub struct Thresholds {
     pub max_vbus_v: Option<f32>,
     pub max_fet_c: Option<f32>,
     pub max_motor_c: Option<f32>,
+}
+
+/// ODrive node ids extracted from a layout (optionally filtered to one bus index) and any non-ODrive joints skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutSelection {
+    pub nodes: Vec<u8>,
+    pub bus: Option<usize>,
+    pub skipped: Vec<(usize, &'static str, u8)>,
+}
+
+/// Extracts ODrive node ids from `layout` (all buses when `bus` is `None`, or one bus index) and lists skipped non-ODrive joints.
+pub fn nodes_from_layout(layout: &Layout, bus: Option<usize>) -> LayoutSelection {
+    let mut nodes = Vec::new();
+    let mut skipped = Vec::new();
+    for (idx, j) in layout.joints.iter().enumerate() {
+        if bus.is_some_and(|b| j.bus != b) {
+            continue;
+        }
+        if j.vendor == Vendor::Odrive {
+            if !nodes.contains(&j.id) {
+                nodes.push(j.id);
+            }
+        } else {
+            skipped.push((idx, vendor_name(j.vendor), j.id));
+        }
+    }
+    LayoutSelection {
+        nodes,
+        bus,
+        skipped,
+    }
+}
+
+/// Default SocketCAN interface name for a layout bus index (`can0` when omitted).
+pub fn default_interface(bus: Option<usize>) -> String {
+    format!("can{}", bus.unwrap_or(0))
+}
+
+/// Compact summary of skipped non-ODrive joints, or `None` when every selected joint is an ODrive.
+pub fn format_skipped(skipped: &[(usize, &'static str, u8)]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = skipped
+        .iter()
+        .map(|(idx, vendor, id)| format!("joint {idx} {vendor} id={id}"))
+        .collect();
+    Some(format!(
+        "skipped {} non-odrive joint(s): {}",
+        skipped.len(),
+        list.join(", ")
+    ))
 }
 
 /// Parameters for one read-only diagnostics snapshot.

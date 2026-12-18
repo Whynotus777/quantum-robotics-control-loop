@@ -1,13 +1,15 @@
-//! Queries ODrive hardware health (firmware, decoded errors, bus voltage/current, FET/motor temperatures) as text, control.odrive_diag/1 JSON, or --watch NDJSON streams, and sends guarded SaveConfiguration or ClearErrors frames.
+//! Queries ODrive hardware health (firmware, decoded errors, bus voltage/current, FET/motor temperatures) from --layout or --nodes as text, control.odrive_diag/1 JSON, or --watch NDJSON streams, and sends guarded SaveConfiguration or ClearErrors frames.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::odrive_diag::{
-    clear_errors, plan, plan_clear_errors, plan_save_config, render, render_json, save_config,
-    snapshot, watch, DiagConfig, Thresholds, WatchOptions,
+    clear_errors, default_interface, format_skipped, nodes_from_layout, plan, plan_clear_errors,
+    plan_save_config, render, render_json, save_config, snapshot, watch, DiagConfig, DiagReport,
+    Thresholds, WatchOptions,
 };
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
 
@@ -26,6 +28,13 @@ fn sleep_interruptible(mut left: Duration) {
     }
 }
 
+fn usage() -> ! {
+    eprintln!("usage: odrive_diag [--can IFACE] (--layout FILE [--bus N] | --nodes 1,2,3) [--window-ms 500] [--min-vbus V] [--max-vbus V] [--max-fet-c C] [--max-motor-c C] [--report json] [--watch [--interval-ms 1000] [--count N]] [--dry-run]");
+    eprintln!("       odrive_diag --can IFACE --save-config NODE [--dry-run | --confirm]");
+    eprintln!("       odrive_diag --can IFACE --clear-errors NODE [--dry-run | --confirm]");
+    std::process::exit(2);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| {
@@ -35,11 +44,23 @@ fn main() {
             .cloned()
     };
     let has = |name: &str| args.iter().any(|a| a == name);
-    let Some(iface) = flag("--can") else {
-        eprintln!("usage: odrive_diag --can IFACE --nodes 1,2,3 [--window-ms 500] [--min-vbus V] [--max-vbus V] [--max-fet-c C] [--max-motor-c C] [--report json] [--watch [--interval-ms 1000] [--count N]] [--dry-run]");
-        eprintln!("       odrive_diag --can IFACE --save-config NODE [--dry-run | --confirm]");
-        eprintln!("       odrive_diag --can IFACE --clear-errors NODE [--dry-run | --confirm]");
-        std::process::exit(2);
+
+    let bus_filter: Option<usize> = match flag("--bus") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(b) => Some(b),
+            Err(_) => {
+                eprintln!("invalid --bus index: {raw}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+
+    let layout_path = flag("--layout");
+    let iface = match (flag("--can"), layout_path.is_some()) {
+        (Some(i), _) => i,
+        (None, true) => default_interface(bus_filter),
+        (None, false) => usage(),
     };
 
     if let Some(raw_node) = flag("--save-config") {
@@ -100,18 +121,35 @@ fn main() {
         return;
     }
 
-    let Some(raw_nodes) = flag("--nodes") else {
-        eprintln!("--nodes 1,2,3 (or --save-config / --clear-errors) is required");
+    let layout_sel = layout_path.as_deref().map(|path| {
+        let layout = Layout::load(path).unwrap_or_else(|e| {
+            eprintln!("layout {path}: {e:?}");
+            std::process::exit(2);
+        });
+        nodes_from_layout(&layout, bus_filter)
+    });
+
+    let nodes = if let Some(raw_nodes) = flag("--nodes") {
+        let parsed: Result<Vec<u8>, _> = raw_nodes
+            .split(',')
+            .map(|s| s.trim().parse::<u8>())
+            .collect();
+        let Some(v) = parsed.ok().filter(|v| !v.is_empty()) else {
+            eprintln!("invalid --nodes list: {raw_nodes}");
+            std::process::exit(2);
+        };
+        v
+    } else if let Some(sel) = &layout_sel {
+        sel.nodes.clone()
+    } else {
+        eprintln!("--layout FILE or --nodes 1,2,3 (or --save-config / --clear-errors) is required");
         std::process::exit(2);
     };
-    let nodes: Result<Vec<u8>, _> = raw_nodes
-        .split(',')
-        .map(|s| s.trim().parse::<u8>())
-        .collect();
-    let Some(nodes) = nodes.ok().filter(|v| !v.is_empty()) else {
-        eprintln!("invalid --nodes list: {raw_nodes}");
-        std::process::exit(2);
-    };
+
+    let skipped_note = layout_sel
+        .as_ref()
+        .and_then(|sel| format_skipped(&sel.skipped));
+
     let f32_flag = |name: &str| flag(name).and_then(|v| v.parse::<f32>().ok());
     let cfg = DiagConfig {
         nodes,
@@ -141,13 +179,38 @@ fn main() {
         },
         None => None,
     };
+
     if has("--dry-run") {
         print!("{}", plan(&iface, &cfg));
+        if cfg.nodes.is_empty() {
+            println!("no odrive joints selected; nothing would be queried");
+        }
+        if let Some(note) = &skipped_note {
+            println!("{note}");
+        }
         if has("--watch") {
             println!("watch: NDJSON control.odrive_diag/1 every {interval_ms} ms, count={count:?}");
         }
         return;
     }
+
+    if let Some(note) = &skipped_note {
+        eprintln!("note: {note}");
+    }
+    if cfg.nodes.is_empty() {
+        eprintln!("note: no odrive joints selected; skipping CAN snapshot");
+        if flag("--report").as_deref() == Some("json") {
+            let empty = DiagReport {
+                interface: iface,
+                window_ms: cfg.window.as_millis() as u64,
+                frames: 0,
+                nodes: Vec::new(),
+            };
+            println!("{}", render_json(&empty));
+        }
+        return;
+    }
+
     let mut bus = SocketBus::open(&iface, &[RxFilter { id: 0, mask: 0 }])
         .unwrap_or_else(|e| panic!("open {iface}: {e}"));
     if has("--watch") {

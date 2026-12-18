@@ -1,4 +1,4 @@
-//! The day-one bring-up script's dry run: it prints each step in order (including the odrive_diag snapshot plan), refuses unknown options, and sends nothing (it needs no CAN interface, and a dry run that touched one would fail here).
+//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, refuses unknown options, and sends nothing.
 
 use std::process::Command;
 
@@ -37,7 +37,7 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
         "odrive_address enumerate",
         "DRY RUN: would send id 0x7e6",
         "odrive_diag plan for can0 (dry run",
-        "odrive_diag --can can0 --nodes 1,2,3 --report json",
+        "odrive_diag --can can0 --layout layouts/odrive-3-bringup.layout --report json",
         "readiness plan for can0 (dry run",
         "dry run only: nothing was sent",
     ] {
@@ -46,6 +46,20 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
     assert!(
         out.contains("no --yes: nothing moves"),
         "the dry run offers motion\n{out}"
+    );
+}
+
+#[test]
+fn the_dry_run_handles_a_mixed_vendor_layout_cleanly() {
+    let (out, code) = day_one(&["--if", "can0", "--layout", "layouts/mixed-6.layout"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("node 1: query version") && out.contains("node 2: query version"),
+        "{out}"
+    );
+    assert!(
+        out.contains("skipped 4 non-odrive joint(s)") && out.contains("ak") && out.contains("rmd"),
+        "{out}"
     );
 }
 

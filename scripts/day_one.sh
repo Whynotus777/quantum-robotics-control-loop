@@ -16,7 +16,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -f "$LAYOUT" ] || { echo "layout $LAYOUT not found" >&2; exit 64; }
-NODES="$(awk '$1=="joint" && $3=="odrive" { for (i=4;i<=NF;i++) if ($i ~ /^id=/) { sub(/^id=/,"",$i); printf "%s%s", (n++?",":""), $i } }' "$LAYOUT")"
 step() { echo; echo "== $*"; }
 
 step "build"
@@ -31,11 +30,7 @@ if [ "$LIVE" = 1 ]; then "$ADDRESS" enumerate "$IF"; else echo "+ $ADDRESS enume
 for a in "${ASSIGN[@]}"; do "$ADDRESS" assign "$IF" "${a%%:*}" "${a##*:}" --dry-run; done
 
 step "3. power, thermal and error snapshot (read-only control.odrive_diag/1)"
-if [ -n "$NODES" ]; then
-  if [ "$LIVE" = 1 ]; then "$DIAG" --can "$IF" --nodes "$NODES" --report json; else "$DIAG" --can "$IF" --nodes "$NODES" --dry-run; echo "+ $DIAG --can $IF --nodes $NODES --report json"; fi
-else
-  echo "no odrive joints in $LAYOUT; skipping odrive_diag"
-fi
+if [ "$LIVE" = 1 ]; then "$DIAG" --can "$IF" --layout "$LAYOUT" --report json; else "$DIAG" --can "$IF" --layout "$LAYOUT" --dry-run; echo "+ $DIAG --can $IF --layout $LAYOUT --report json"; fi
 
 step "4. what readiness will look at (opens no socket)"
 "$READINESS" --can "$IF" --layout "$LAYOUT" --dry-run

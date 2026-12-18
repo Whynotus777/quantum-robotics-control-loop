@@ -117,6 +117,35 @@ fn the_cli_snapshots_health_flags_faults_and_sends_confirmed_save_config() {
         assert_eq!(v["healthy"], true);
     }
 
+    let mixed_path = std::env::temp_dir().join("qrcl_odrive_diag_mixed.layout");
+    std::fs::write(
+        &mixed_path,
+        "layout 2\nloop_hz 250\ndetection fast\nbus 0 classic 1000000\nbus 1 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=250 kp=40 kd=2 torque=3\njoint 1 cia402 id=2 mode=torque bus=1 hz=250 kp=40 kd=2 torque=3 rated=5\n",
+    )
+    .expect("write temp layout");
+    let (out, code) = cli(&[
+        "--can",
+        &i,
+        "--layout",
+        mixed_path.to_str().unwrap(),
+        "--window-ms",
+        "150",
+        "--report",
+        "json",
+    ]);
+    let _ = std::fs::remove_file(&mixed_path);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("skipped 1 non-odrive joint(s)") && out.contains("cia402"),
+        "{out}"
+    );
+    let json_line = out.lines().find(|l| l.starts_with('{')).expect("json line");
+    let v: serde_json::Value = serde_json::from_str(json_line).expect("valid json");
+    assert_eq!(v["schema"], "control.odrive_diag/1");
+    assert_eq!(v["healthy"], true);
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(v["nodes"][0]["node"], 1);
+
     error_bits.store(0x200, Ordering::SeqCst);
     let (out, code) = cli(&["--can", &i, "--nodes", "1", "--window-ms", "250"]);
     assert_eq!(code, 1, "{out}");

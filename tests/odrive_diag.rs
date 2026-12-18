@@ -4,13 +4,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use quantum_control_core::can::layout::Layout;
 use quantum_control_core::can::odrive::{
     encode_bus_voltage_current, encode_error, encode_estimates, encode_heartbeat, encode_iq,
     encode_temperature, encode_version, AxisState,
 };
 use quantum_control_core::can::odrive_diag::{
-    clear_errors, plan, render, render_json, save_config, snapshot, watch, DiagConfig, Thresholds,
-    WatchOptions, WatchSummary, SCHEMA,
+    clear_errors, default_interface, format_skipped, nodes_from_layout, plan, render, render_json,
+    save_config, snapshot, watch, DiagConfig, Thresholds, WatchOptions, WatchSummary, SCHEMA,
 };
 use quantum_control_core::can::{Frame, FrameBus};
 use quantum_control_core::traits::IoError;
@@ -258,4 +259,37 @@ fn watch_stops_early_when_stop_flag_is_set() {
     );
     let text = String::from_utf8(buf).unwrap();
     assert_eq!(text.lines().count(), 1);
+}
+
+#[test]
+fn nodes_from_layout_selects_odrive_and_reports_skipped_non_odrive_joints() {
+    let mixed = Layout::load(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/layouts/mixed-6.layout"
+    ))
+    .expect("mixed-6.layout");
+    let all = nodes_from_layout(&mixed, None);
+    assert_eq!(all.nodes, [1, 2]);
+    assert_eq!(all.skipped.len(), 4);
+    let note = format_skipped(&all.skipped).unwrap();
+    assert!(
+        note.contains("skipped 4 non-odrive joint(s)")
+            && note.contains("ak")
+            && note.contains("rmd"),
+        "{note}"
+    );
+
+    let bus0 = nodes_from_layout(&mixed, Some(0));
+    assert_eq!(bus0.nodes, [1, 2]);
+    assert!(bus0.skipped.is_empty());
+    assert_eq!(default_interface(Some(0)), "can0");
+    assert_eq!(default_interface(Some(2)), "can2");
+
+    let cia_only = Layout::parse(
+        "layout 2\nloop_hz 250\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=1 mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 rated=5\n",
+    )
+    .expect("cia402 layout");
+    let sel = nodes_from_layout(&cia_only, None);
+    assert!(sel.nodes.is_empty());
+    assert_eq!(sel.skipped, [(0, "cia402", 1)]);
 }
