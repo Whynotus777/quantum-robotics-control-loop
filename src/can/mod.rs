@@ -10,6 +10,7 @@ pub mod bus_diag;
 pub mod bus_load;
 pub mod cia402;
 pub mod cubemars;
+pub mod day_one_diff;
 pub mod day_one_receipt;
 pub mod detection;
 pub mod driver;
