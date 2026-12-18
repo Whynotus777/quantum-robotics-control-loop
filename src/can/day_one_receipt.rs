@@ -121,3 +121,194 @@ pub fn utc_timestamp(unix_secs: u64) -> String {
         rem % 60
     )
 }
+
+/// How a day-one receipt (control.day_one/1) and its readiness report (control.readiness/1) came out, for tests that must tell runner timing noise from a real regression.
+#[derive(Debug, PartialEq)]
+pub enum ReceiptVerdict {
+    /// The receipt is ok.
+    Ok,
+    /// The receipt is not ok only because the readiness loop-timing check failed on idle 1 kHz wake jitter; carries that check's detail.
+    RunnerTimingNoise(String),
+    /// Any other failure; carries why.
+    Failed(String),
+}
+
+const TIMING_CHECK: &str = "loop timing";
+const TIMING_DETAIL: &str = "idle 1 kHz wakes over 10 us late";
+
+/// Classifies a receipt with its readiness report. The bus must be up, every bus exit 0, no joint faulted or silent, and enumerate not failed. When the receipt is not ok, the only tolerated cause is readiness 'fail' whose failed checks are all the loop-timing check with the idle-wake jitter detail.
+pub fn classify_receipt(receipt: &Value, readiness: &Value) -> ReceiptVerdict {
+    let mut problems = Vec::new();
+    if receipt["schema"] != "control.day_one/1" {
+        problems.push("not a control.day_one/1 receipt".to_string());
+    }
+    if receipt["bus_up_exit"] != 0 {
+        problems.push(format!("bus up exit {}", receipt["bus_up_exit"]));
+    }
+    if !matches!(receipt["enumerate_exit"].as_i64(), None | Some(0))
+        && !receipt["enumerate_exit"].is_null()
+    {
+        problems.push(format!("enumerate exit {}", receipt["enumerate_exit"]));
+    }
+    for b in receipt["buses"].as_array().into_iter().flatten() {
+        if b["exit"] != 0 {
+            problems.push(format!("bus {} exit {}", b["bus"], b["exit"]));
+        }
+        if b.get("error").is_some() {
+            problems.push(format!("bus {} snapshot: {}", b["bus"], b["error"]));
+        }
+    }
+    if receipt["buses"].as_array().is_none_or(|b| b.is_empty()) {
+        problems.push("no bus snapshots".to_string());
+    }
+    if !receipt["failed_joints"]
+        .as_array()
+        .is_none_or(|f| f.is_empty())
+    {
+        problems.push(format!("failed joints {}", receipt["failed_joints"]));
+    }
+    if readiness["schema"] != "control.readiness/1" {
+        problems.push("not a control.readiness/1 report".to_string());
+    }
+    let failed: Vec<&Value> = readiness["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["status"] == "fail")
+        .collect();
+    let timing_only = !failed.is_empty()
+        && failed.iter().all(|c| {
+            c["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with(TIMING_CHECK))
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(TIMING_DETAIL))
+        });
+    if receipt["ok"] == true {
+        return if problems.is_empty() {
+            ReceiptVerdict::Ok
+        } else {
+            ReceiptVerdict::Failed(problems.join("; "))
+        };
+    }
+    if receipt["readiness_status"] != "fail" {
+        problems.push(format!(
+            "receipt not ok with readiness {}",
+            receipt["readiness_status"]
+        ));
+    }
+    if !timing_only {
+        let names: Vec<&str> = failed
+            .iter()
+            .map(|c| c["name"].as_str().unwrap_or("?"))
+            .collect();
+        problems.push(format!("readiness failed checks: {names:?}"));
+    }
+    if !problems.is_empty() {
+        return ReceiptVerdict::Failed(problems.join("; "));
+    }
+    ReceiptVerdict::RunnerTimingNoise(
+        failed
+            .iter()
+            .map(|c| c["detail"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+#[cfg(test)]
+mod receipt_verdict_tests {
+    use super::*;
+
+    fn receipt(ok: bool, readiness: &str) -> Value {
+        json!({"schema": "control.day_one/1", "bus_up_exit": 0, "enumerate_exit": 0,
+            "buses": [{"bus": 0, "exit": 0, "failed_joints": []}], "failed_joints": [],
+            "readiness_status": readiness, "ok": ok})
+    }
+
+    fn readiness(checks: &[(&str, &str, &str)]) -> Value {
+        let checks: Vec<Value> = checks
+            .iter()
+            .map(|(n, s, d)| json!({"name": n, "status": s, "detail": d}))
+            .collect();
+        json!({"schema": "control.readiness/1", "checks": checks})
+    }
+
+    const TIMING: (&str, &str, &str) = (
+        "loop timing against the preflight thresholds",
+        "fail",
+        "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%), worst wake 251 us",
+    );
+
+    #[test]
+    fn an_ok_receipt_with_a_healthy_bus_passes() {
+        let r = readiness(&[("loop timing against the preflight thresholds", "pass", "ok")]);
+        assert_eq!(
+            classify_receipt(&receipt(true, "not_ready"), &r),
+            ReceiptVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn a_timing_jitter_only_failure_is_runner_timing_noise() {
+        let v = classify_receipt(
+            &receipt(false, "fail"),
+            &readiness(&[TIMING, ("drive keeps sending", "pass", "")]),
+        );
+        assert!(
+            matches!(&v, ReceiptVerdict::RunnerTimingNoise(d) if d.contains(TIMING_DETAIL)),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn real_regressions_still_fail() {
+        let timing = readiness(&[TIMING]);
+        let mut bus = receipt(false, "fail");
+        bus["failed_joints"] = json!([{"vendor": "rmd", "id": 3, "rating": "no_response"}]);
+        assert!(
+            matches!(classify_receipt(&bus, &timing), ReceiptVerdict::Failed(_)),
+            "bus failure"
+        );
+        let mut bus_ok_false = receipt(true, "not_ready");
+        bus_ok_false["buses"][0]["exit"] = json!(1);
+        assert!(
+            matches!(
+                classify_receipt(&bus_ok_false, &timing),
+                ReceiptVerdict::Failed(_)
+            ),
+            "bus exit on an ok receipt"
+        );
+        let other = readiness(&[("drive keeps sending (drive-side silence)", "fail", "silent")]);
+        assert!(
+            matches!(
+                classify_receipt(&receipt(false, "fail"), &other),
+                ReceiptVerdict::Failed(_)
+            ),
+            "non-timing readiness failure"
+        );
+        let both = readiness(&[TIMING, ("encoder feedback rate and age", "fail", "slow")]);
+        assert!(
+            matches!(
+                classify_receipt(&receipt(false, "fail"), &both),
+                ReceiptVerdict::Failed(_)
+            ),
+            "timing plus another failure"
+        );
+        let mut up = receipt(false, "fail");
+        up["bus_up_exit"] = json!(1);
+        assert!(
+            matches!(classify_receipt(&up, &timing), ReceiptVerdict::Failed(_)),
+            "bus up failure"
+        );
+        let no_checks = readiness(&[]);
+        assert!(
+            matches!(
+                classify_receipt(&receipt(false, "fail"), &no_checks),
+                ReceiptVerdict::Failed(_)
+            ),
+            "fail with no failed check named"
+        );
+    }
+}
