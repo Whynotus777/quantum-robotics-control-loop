@@ -142,7 +142,7 @@ pub fn classify_receipt(receipt: &Value, readiness: &Value) -> ReceiptVerdict {
     if receipt["schema"] != "control.day_one/1" {
         problems.push("not a control.day_one/1 receipt".to_string());
     }
-    if receipt["bus_up_exit"] != 0 {
+    if !matches!(receipt["bus_up_exit"].as_i64(), None | Some(0)) {
         problems.push(format!("bus up exit {}", receipt["bus_up_exit"]));
     }
     if !matches!(receipt["enumerate_exit"].as_i64(), None | Some(0))
@@ -151,7 +151,7 @@ pub fn classify_receipt(receipt: &Value, readiness: &Value) -> ReceiptVerdict {
         problems.push(format!("enumerate exit {}", receipt["enumerate_exit"]));
     }
     for b in receipt["buses"].as_array().into_iter().flatten() {
-        if b["exit"] != 0 {
+        if !matches!(b["exit"].as_i64(), None | Some(0)) {
             problems.push(format!("bus {} exit {}", b["bus"], b["exit"]));
         }
         if b.get("error").is_some() {

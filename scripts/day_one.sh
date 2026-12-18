@@ -65,7 +65,7 @@ archive_and_trend() {
   local stamp run code=0
   stamp="$(sed -n 's/.*"timestamp": *"\([^"]*\)".*/\1/p' "$OUT/summary.json" | head -1 | tr -d ':-')"
   run="$HISTORY/${stamp:-$(date -u +%Y%m%dT%H%M%SZ)}-$(date -u +%N)-$$"
-  mkdir -p "$run" && cp "$OUT/summary.json" "$run/" && cp "$OUT"/bus_diag-bus*.json "$run/" 2>/dev/null
+  mkdir -p "$run" && cp "$OUT/summary.json" "$run/" && cp "$OUT/readiness.json" "$run/" 2>/dev/null; cp "$OUT"/bus_diag-bus*.json "$run/" 2>/dev/null
   echo "archived $OUT/summary.json as $run/summary.json"
   local win=()
   [ -z "$KEEP" ] || win=(--keep "$KEEP")

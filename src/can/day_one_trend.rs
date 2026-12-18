@@ -13,6 +13,8 @@ pub struct Run {
     pub joints: Vec<(u64, String, u64, String)>,
     /// Where the receipt was read from; orders runs whose timestamps (whole seconds) tie.
     pub path: std::path::PathBuf,
+    /// The run's readiness report (control.readiness/1), from the recorded path or beside the receipt; Null when missing.
+    pub readiness: Value,
 }
 
 fn read_json(path: &std::path::Path) -> Result<Value, String> {
@@ -62,10 +64,21 @@ pub fn load(path: &std::path::Path) -> Result<Run, String> {
             }
         }
     }
+    let readiness = {
+        let recorded = std::path::PathBuf::from(receipt["readiness_path"].as_str().unwrap_or(""));
+        let beside = path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("readiness.json");
+        read_json(&recorded)
+            .or_else(|_| read_json(&beside))
+            .unwrap_or(Value::Null)
+    };
     Ok(Run {
         receipt,
         joints,
         path: path.to_path_buf(),
+        readiness,
     })
 }
 
@@ -162,6 +175,16 @@ pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>, requested: Option<us
         })
         .collect();
     let unhealthy = joints.iter().any(|j| j["class"] != "healthy");
+    let failed_runs: Vec<&Run> = runs.iter().filter(|r| r.receipt["ok"] != true).collect();
+    let timing_only = failed_runs
+        .iter()
+        .filter(|r| {
+            matches!(
+                crate::can::day_one_receipt::classify_receipt(&r.receipt, &r.readiness),
+                crate::can::day_one_receipt::ReceiptVerdict::RunnerTimingNoise(_)
+            )
+        })
+        .count();
     json!({
         "schema": SCHEMA,
         "runs": runs.len(),
@@ -172,6 +195,9 @@ pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>, requested: Option<us
         "window_size": runs.len(),
         "total_archived_runs": total.unwrap_or(runs.len()),
         "requested_keep": requested,
+        "failed_runs": failed_runs.len(),
+        "timing_only_failures": timing_only,
+        "hardware_failures": failed_runs.len() - timing_only,
         "healthy": !unhealthy,
         "exit_code": u8::from(unhealthy),
         "first": runs.first().map(|r| r.receipt["timestamp"].clone()),
@@ -222,6 +248,7 @@ mod tests {
             receipt: json!({"timestamp": ts, "ok": rmd == "ok", "readiness_status": "ready"}),
             joints: vec![(0, "rmd".into(), 3, rmd.into())],
             path: ts.into(),
+            readiness: Value::Null,
         }
     }
 
@@ -245,6 +272,67 @@ mod tests {
         }
         let runs = vec![run("t1", "ok"), run("t2", "ok")];
         assert_eq!(window(runs, Some(5)).len(), 2);
+    }
+
+    #[test]
+    fn failed_runs_split_into_runner_timing_noise_and_hardware_failures() {
+        let with = |ts: &str, ok: bool, bus_exit: u64, checks: Value| Run {
+            receipt: json!({"schema": "control.day_one/1", "timestamp": ts, "ok": ok, "readiness_status": if ok { "not_ready" } else { "fail" },
+                "bus_up_exit": 0, "enumerate_exit": 0, "buses": [{"bus": 0, "exit": bus_exit}],
+                "failed_joints": if bus_exit == 0 { json!([]) } else { json!([{"vendor": "rmd", "id": 3, "rating": "no_response"}]) }}),
+            joints: vec![],
+            path: ts.into(),
+            readiness: json!({"schema": "control.readiness/1", "checks": checks}),
+        };
+        let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
+            "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
+        let pass = json!([{"name": "loop timing against the preflight thresholds", "status": "pass", "detail": ""}]);
+        let counts = |t: &Value| {
+            (
+                t["failed_runs"].clone(),
+                t["timing_only_failures"].clone(),
+                t["hardware_failures"].clone(),
+                t["exit_code"].clone(),
+            )
+        };
+        assert_eq!(
+            counts(&trend(vec![
+                with("t1", true, 0, pass.clone()),
+                with("t2", true, 0, pass.clone())
+            ])),
+            (json!(0), json!(0), json!(0), json!(0))
+        );
+        assert_eq!(
+            counts(&trend(vec![
+                with("t1", true, 0, pass.clone()),
+                with("t2", false, 0, timing.clone())
+            ])),
+            (json!(1), json!(1), json!(0), json!(0))
+        );
+        assert_eq!(
+            counts(&trend(vec![
+                with("t1", true, 0, pass.clone()),
+                with("t2", false, 1, pass.clone())
+            ])),
+            (json!(1), json!(0), json!(1), json!(0))
+        );
+        let mixed = trend(vec![
+            with("t1", false, 0, timing.clone()),
+            with("t2", false, 1, pass.clone()),
+            with("t3", true, 0, pass),
+        ]);
+        assert_eq!(counts(&mixed), (json!(2), json!(1), json!(1), json!(0)));
+        // The window applies to the breakdown too.
+        let mut runs = vec![
+            with("t1", false, 1, timing.clone()),
+            with("t2", false, 0, timing.clone()),
+            with("t3", true, 0, timing),
+        ];
+        chronological(&mut runs);
+        assert_eq!(
+            counts(&trend_windowed(window(runs, Some(2)), Some(3), Some(2))),
+            (json!(1), json!(1), json!(0), json!(0))
+        );
     }
 
     #[test]

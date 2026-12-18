@@ -232,3 +232,64 @@ fn keep_limits_the_trend_to_the_most_recent_runs_and_rejects_a_bad_count() {
         assert_eq!(code, 2, "{bad:?}: {out}");
     }
 }
+
+#[test]
+fn trend_json_splits_failed_runs_into_timing_only_and_hardware_failures() {
+    let r = root("failures");
+    let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
+        "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
+    let okc = json!([{"name": "loop timing against the preflight thresholds", "status": "pass", "detail": "fine"}]);
+    let healthy = [("odrive", 1, "ok"), ("rmd", 3, "ok")];
+    let faulted = [("odrive", 1, "ok"), ("rmd", 3, "no_response")];
+    let counts = |dir: &Path| {
+        let (out, code) = trend(&[dir.to_str().unwrap(), "--json"]);
+        let t: Value = serde_json::from_str(out.trim()).unwrap();
+        (
+            t["failed_runs"].clone(),
+            t["timing_only_failures"].clone(),
+            t["hardware_failures"].clone(),
+            code,
+        )
+    };
+    // All ok.
+    let a = r.join("all_ok");
+    for (n, ts) in [("a", "2026-12-18T01:00:00Z"), ("b", "2026-12-18T02:00:00Z")] {
+        let d = run_dir(&a, n, ts, true, "not_ready", &healthy);
+        std::fs::write(
+            d.join("readiness.json"),
+            json!({"schema": "control.readiness/1", "checks": okc}).to_string(),
+        )
+        .unwrap();
+    }
+    assert_eq!(counts(&a), (json!(0), json!(0), json!(0), 0));
+    // One run failed only on readiness loop timing.
+    let b = r.join("timing");
+    let d = run_dir(&b, "a", "2026-12-18T01:00:00Z", true, "not_ready", &healthy);
+    std::fs::write(
+        d.join("readiness.json"),
+        json!({"schema": "control.readiness/1", "checks": okc}).to_string(),
+    )
+    .unwrap();
+    let d = run_dir(&b, "b", "2026-12-18T02:00:00Z", false, "fail", &healthy);
+    std::fs::write(
+        d.join("readiness.json"),
+        json!({"schema": "control.readiness/1", "checks": timing}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(counts(&b), (json!(1), json!(1), json!(0), 0));
+    // One run failed on a silent joint.
+    let c = r.join("hardware");
+    run_dir(&c, "a", "2026-12-18T01:00:00Z", true, "not_ready", &healthy);
+    run_dir(&c, "b", "2026-12-18T02:00:00Z", false, "fail", &faulted);
+    assert_eq!(counts(&c), (json!(1), json!(0), json!(1), 1));
+    // Mixed: one timing-only, one hardware.
+    let m = r.join("mixed");
+    let d = run_dir(&m, "a", "2026-12-18T01:00:00Z", false, "fail", &healthy);
+    std::fs::write(
+        d.join("readiness.json"),
+        json!({"schema": "control.readiness/1", "checks": timing}).to_string(),
+    )
+    .unwrap();
+    run_dir(&m, "b", "2026-12-18T02:00:00Z", false, "fail", &faulted);
+    assert_eq!(counts(&m), (json!(2), json!(1), json!(1), 1));
+}
