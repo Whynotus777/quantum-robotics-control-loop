@@ -1,4 +1,4 @@
-//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false.
+//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::process::Command;
@@ -180,6 +180,38 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert!(
         matches!(ready["status"].as_str(), Some("not_ready" | "fail")),
         "{ready}"
+    );
+
+    let against = dir.join("against_baseline");
+    let base = healthy.join("summary.json");
+    let (out, code) = day_one(&[
+        "--live",
+        "--if",
+        &iface,
+        "--layout",
+        &layout_s,
+        "--out",
+        against.to_str().unwrap(),
+        "--baseline",
+        base.to_str().unwrap(),
+    ]);
+    let diff = json(&against.join("diff.json"));
+    eprintln!("DAY_ONE_VCAN baseline: exit {code}, diff {diff}");
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(diff["schema"], "control.day_one_diff/1", "{diff}");
+    assert_eq!(diff["regressed"], true, "{diff}");
+    let joints: Vec<&serde_json::Value> = diff["regressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "joint")
+        .collect();
+    assert_eq!(joints.len(), 2, "{diff}");
+    assert!(joints.contains(&&serde_json::json!({"kind": "joint", "bus": 0, "vendor": "rmd", "id": 3, "before": "ok", "after": "no_response"})), "{diff}");
+    assert!(joints.contains(&&serde_json::json!({"kind": "joint", "bus": 0, "vendor": "ak", "id": 7, "before": "ok", "after": "fault"})), "{diff}");
+    assert!(
+        out.contains("baseline ") && out.contains("REGRESSED"),
+        "{out}"
     );
 
     done.store(true, Ordering::SeqCst);

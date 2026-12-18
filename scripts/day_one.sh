@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Day-one bring-up of a real robot in one command: bus up, ODrive drives found by serial, a read-only health snapshot (odrive_diag for ODrive-only layouts, bus_diag for every vendor), readiness check, nothing moves. Default is a dry run (prints every command and frame, sends nothing); --live does the steps that only read and saves the snapshot JSON, readiness.json and a typed control.day_one/1 receipt (summary.json, written by day_one_receipt) under the artifact directory, also when a step fails.
-# Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--live]
+# Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--baseline PREV_SUMMARY_JSON] [--live]
 # --assign shows the node-id frame for a new drive (serial from the label or 'odrive_address enumerate'); this script never sends one, run odrive_address assign by hand.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=()
+IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
     --layout) LAYOUT="$2"; shift 2 ;;
     --assign) ASSIGN+=("$2"); shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
+    --baseline) BASELINE="$2"; shift 2 ;;
     --live) LIVE=1; shift ;;
     *) echo "unknown option $1" >&2; exit 64 ;;
   esac
 done
 [ -f "$LAYOUT" ] || { echo "layout $LAYOUT not found" >&2; exit 64; }
+[ -z "$BASELINE" ] || [ -f "$BASELINE" ] || { echo "baseline $BASELINE not found" >&2; exit 64; }
 VENDORS="$(awk '$1=="joint" { print $3 }' "$LAYOUT" | sort -u | tr '\n' ' ')"
 BUSES="$(awk '$1=="bus" { print $2 }' "$LAYOUT" | tr '\n' ' ')"
 step() { echo; echo "== $*"; }
@@ -29,12 +31,18 @@ receipt() {
   for i in "${IFACES[@]}"; do args+=(--interface "$i"); done
   "$RECEIPT" --out "$OUT/summary.json" --layout "$LAYOUT" --bus-up-exit "$BUS_UP" --enumerate-exit "$ENUMERATE" --readiness-exit "$READY" --readiness "$OUT/readiness.json" "${args[@]}" || OK=0
 }
-# Ends a live run: writes the receipt, then exits with the given status.
-finish() { receipt; [ "$OK" = 1 ] || echo "not ok: see $OUT/summary.json"; exit "$([ "$OK" = 1 ] && echo 0 || echo 1)"; }
+# With --baseline, compares this receipt with the earlier one: writes $OUT/diff.json, prints each regression, and fails the run on a regression (1) or an unreadable baseline (2).
+compare() {
+  local code=0
+  "$DIFF" "$BASELINE" "$OUT/summary.json" --json > "$OUT/diff.json" || code=$?
+  "$DIFF" "$BASELINE" "$OUT/summary.json" | grep -E '^(REGRESSED|NO REGRESSION)' | sed "s|^|baseline $BASELINE: |" || true
+  echo "saved $OUT/diff.json (exit $code)"
+  [ "$code" = 0 ] || exit "$code"
+}
 
 step "build"
-cargo build -q --release --features socketcan --example readiness --example odrive_address --example odrive_diag --example bus_diag --example day_one_receipt || exit 1
-READINESS=target/release/examples/readiness; ADDRESS=target/release/examples/odrive_address; DIAG=target/release/examples/odrive_diag; BUSDIAG=target/release/examples/bus_diag; RECEIPT=target/release/examples/day_one_receipt
+cargo build -q --release --features socketcan --example readiness --example odrive_address --example odrive_diag --example bus_diag --example day_one_receipt --example day_one_diff || exit 1
+READINESS=target/release/examples/readiness; ADDRESS=target/release/examples/odrive_address; DIAG=target/release/examples/odrive_diag; BUSDIAG=target/release/examples/bus_diag; RECEIPT=target/release/examples/day_one_receipt; DIFF=target/release/examples/day_one_diff
 
 step "1. bus up (ODrive CAN is classic; the link must come up ERROR-ACTIVE)"
 if [ "$LIVE" != 1 ]; then
@@ -97,8 +105,12 @@ echo
 if [ "$LIVE" = 1 ]; then
   [ "$BUS_UP" = 0 ] || OK=0
   echo "done: fix every FAIL above before docs/bring-up.md section 6"
-  finish
+  receipt
+  [ -z "$BASELINE" ] || compare
+  [ "$OK" = 1 ] || echo "not ok: see $OUT/summary.json"
+  exit "$([ "$OK" = 1 ] && echo 0 || echo 1)"
 else
   echo "would write $OUT/readiness.json (control.readiness/1) and $OUT/summary.json (control.day_one/1) on --live"
+  [ -z "$BASELINE" ] || echo "would write $OUT/diff.json (control.day_one_diff/1) against baseline $BASELINE on --live"
   echo "dry run only: nothing was sent. Re-run with --live to do steps 1, 2, 3 and 5."
 fi

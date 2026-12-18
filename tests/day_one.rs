@@ -1,4 +1,4 @@
-//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, prints the control.readiness/1 report and control.day_one/1 receipt paths it would write, refuses unknown options, and sends nothing.
+//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, prints the control.readiness/1 report and control.day_one/1 receipt paths it would write, refuses unknown options and a missing baseline, names the diff it would write against a baseline, and sends nothing.
 
 use std::process::Command;
 
@@ -113,5 +113,28 @@ fn the_dry_run_names_the_receipt_under_the_given_out_dir_and_writes_nothing() {
         !out_dir.exists(),
         "the dry run must not create {}",
         out_dir.display()
+    );
+}
+
+#[test]
+fn the_baseline_flag_names_the_diff_it_would_write_and_a_missing_baseline_is_refused() {
+    let (out, code) = day_one(&[
+        "--if",
+        "can0",
+        "--out",
+        "/tmp/qrcl_day_one_baseline_dry",
+        "--baseline",
+        "scripts/day_one.sh",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let want = "would write /tmp/qrcl_day_one_baseline_dry/diff.json (control.day_one_diff/1) against baseline scripts/day_one.sh on --live";
+    assert!(out.contains(want), "missing {want:?}\n{out}");
+    assert!(!std::path::Path::new("/tmp/qrcl_day_one_baseline_dry").exists());
+
+    let (out, code) = day_one(&["--baseline", "/nonexistent/summary.json"]);
+    assert_eq!(code, 64, "{out}");
+    assert!(
+        out.contains("baseline /nonexistent/summary.json not found"),
+        "{out}"
     );
 }
