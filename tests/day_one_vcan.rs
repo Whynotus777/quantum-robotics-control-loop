@@ -121,7 +121,7 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(code, 0, "{out}\n{summary}");
     assert_eq!(summary["ok"], true, "{out}\n{summary}");
     assert_eq!(summary["buses"][0]["exit"], 0);
-    assert_eq!(summary["readiness_exit"], 0, "{out}");
+    assert_ne!(summary["readiness_status"], "fail", "{out}");
 
     ak_error.store(2, Ordering::SeqCst);
     rmd_silent.store(true, Ordering::SeqCst);

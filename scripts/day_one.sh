@@ -23,12 +23,12 @@ step() { echo; echo "== $*"; }
 json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"; }
 
 # Receipt state, written to $OUT/summary.json at the end of a live run.
-BUS_UP=0; ENUMERATE=null; READY=null; BUSES_JSON=(); IFACES=("$IF"); OK=1
+BUS_UP=0; ENUMERATE=null; READY=null; READY_STATUS=not_run; BUSES_JSON=(); IFACES=("$IF"); OK=1
 receipt() {
   local buses; buses="$(IFS=,; echo "${BUSES_JSON[*]}")"
   local ifaces=""; for i in "${IFACES[@]}"; do ifaces+="${ifaces:+,}$(json_str "$i")"; done
-  printf '{"schema":"control.day_one/1","timestamp":"%s","layout":%s,"interfaces":[%s],"bus_up_exit":%s,"enumerate_exit":%s,"buses":[%s],"readiness_exit":%s,"ok":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(json_str "$LAYOUT")" "$ifaces" "$BUS_UP" "$ENUMERATE" "$buses" "$READY" "$([ "$OK" = 1 ] && echo true || echo false)" > "$OUT/summary.json"
+  printf '{"schema":"control.day_one/1","timestamp":"%s","layout":%s,"interfaces":[%s],"bus_up_exit":%s,"enumerate_exit":%s,"buses":[%s],"readiness_exit":%s,"readiness_status":"%s","ok":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(json_str "$LAYOUT")" "$ifaces" "$BUS_UP" "$ENUMERATE" "$buses" "$READY" "$READY_STATUS" "$([ "$OK" = 1 ] && echo true || echo false)" > "$OUT/summary.json"
   echo "saved $OUT/summary.json"
 }
 # Ends a live run: writes the receipt, then exits with the given status.
@@ -89,7 +89,11 @@ step "4. what readiness will look at (opens no socket)"
 
 step "5. readiness, nothing moves (no --yes)"
 if [ "$LIVE" = 1 ]; then
-  READY=0; "$READINESS" --can "$IF" --layout "$LAYOUT" || READY=$?
+  READY=0; "$READINESS" --can "$IF" --layout "$LAYOUT" | tee "$OUT/readiness.txt" || READY=$?
+  # Day one never passes --yes, so the safe-stop item stays UNKNOWN and readiness exits 1 on a healthy bus; only a FAIL item counts against the receipt.
+  if [ "$READY" = 0 ]; then READY_STATUS=ready
+  elif grep -q '^FAIL' "$OUT/readiness.txt"; then READY_STATUS=fail; OK=0
+  else READY_STATUS=not_ready; fi
 else
   echo "+ $READINESS --can $IF --layout $LAYOUT"
 fi
@@ -97,7 +101,6 @@ fi
 echo
 if [ "$LIVE" = 1 ]; then
   [ "$BUS_UP" = 0 ] || OK=0
-  [ "$READY" = 0 ] || OK=0
   [ "$OK" = 1 ] || echo "not ok: see $OUT/summary.json"
   echo "done: fix every FAIL above before docs/bring-up.md section 6"
   finish "$([ "$OK" = 1 ] && echo 0 || echo 1)"
