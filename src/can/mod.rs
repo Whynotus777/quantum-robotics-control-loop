@@ -12,6 +12,7 @@ pub mod cia402;
 pub mod cubemars;
 pub mod day_one_diff;
 pub mod day_one_receipt;
+pub mod day_one_trend;
 pub mod detection;
 pub mod driver;
 pub mod estop_check;
