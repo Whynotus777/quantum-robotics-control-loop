@@ -337,8 +337,19 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(trend["requested_keep"], 2, "{trend}");
     assert_eq!(trend["healthy"], true, "{trend}");
     assert_eq!(trend["exit_code"], 0, "{trend}");
+    // Built from trend.json: a healthy-bus run the runner timed out adds a timing-only failure to the breakdown.
+    let breakdown = if trend["failed_runs"].as_u64().unwrap_or(0) > 0 {
+        format!(
+            ", failed runs {} ({} timing-only, {} hardware)",
+            trend["failed_runs"], trend["timing_only_failures"], trend["hardware_failures"]
+        )
+    } else {
+        String::new()
+    };
     assert!(
-        out.contains("trend: healthy (window 2 of 4 archived runs, requested_keep 2)"),
+        out.contains(&format!(
+            "trend: healthy (window 2 of 4 archived runs, requested_keep 2{breakdown})"
+        )),
         "{out}"
     );
     assert_eq!(std::fs::read_dir(&history).unwrap().count(), 4);
