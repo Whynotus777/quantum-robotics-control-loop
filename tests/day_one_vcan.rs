@@ -1,4 +1,4 @@
-//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json; both runs archive into a shared --history directory, and the faulted run's trend.json classes rmd id 3 and ak id 7 as flaky; a later healthy run with --trend-fail against that history exits 1 although its own receipt is ok.
+//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json; both runs archive into a shared --history directory, and the faulted run's trend.json classes rmd id 3 and ak id 7 as flaky; a later healthy run with --trend-fail against that history exits 1 although its own receipt is ok; the DAY_ONE_VCAN markers echo the trend: summary line the script printed.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::process::Command;
@@ -31,6 +31,13 @@ fn day_one(args: &[&str]) -> (String, i32) {
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
         out.status.code().unwrap_or(-1),
     )
+}
+
+/// The "trend: ..." summary line scripts/day_one.sh printed after a --history run, for the DAY_ONE_VCAN markers.
+fn trend_line(out: &str) -> &str {
+    out.lines()
+        .find(|l| l.starts_with("trend: "))
+        .unwrap_or("(no trend line)")
 }
 
 fn json(path: &std::path::Path) -> serde_json::Value {
@@ -190,7 +197,10 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
 
     let trend = json(&faulted.join("trend.json"));
     let archived = std::fs::read_dir(&history).unwrap().count();
-    eprintln!("DAY_ONE_VCAN trend: {archived} archived runs, trend {trend}");
+    eprintln!(
+        "DAY_ONE_VCAN trend: {archived} archived runs, {}, trend {trend}",
+        trend_line(&out)
+    );
     assert_eq!(archived, 2, "{out}");
     assert_eq!(trend["schema"], "control.day_one_trend/1", "{trend}");
     assert_eq!(trend["runs"], 2, "{trend}");
@@ -257,8 +267,9 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     let summary = json(&recovered.join("summary.json"));
     let trend = json(&recovered.join("trend.json"));
     eprintln!(
-        "DAY_ONE_VCAN trend-fail: exit {code}, receipt ok {}, trend {trend}",
-        summary["ok"]
+        "DAY_ONE_VCAN trend-fail: exit {code}, receipt ok {}, {}, trend {trend}",
+        summary["ok"],
+        trend_line(&out)
     );
     assert_eq!(summary["ok"], true, "{out}\n{summary}");
     assert_eq!(trend["runs"], 3, "{trend}");
@@ -287,8 +298,9 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     let summary = json(&settled.join("summary.json"));
     let trend = json(&settled.join("trend.json"));
     eprintln!(
-        "DAY_ONE_VCAN history-keep: exit {code}, receipt ok {}, trend {trend}",
-        summary["ok"]
+        "DAY_ONE_VCAN history-keep: exit {code}, receipt ok {}, {}, trend {trend}",
+        summary["ok"],
+        trend_line(&out)
     );
     assert_eq!(summary["ok"], true, "{out}\n{summary}");
     assert_eq!(trend["runs"], 2, "{trend}");
@@ -320,8 +332,10 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     ]);
     let trend = json(&full.join("trend.json"));
     eprintln!(
-        "DAY_ONE_VCAN full-history trend-fail: exit {code}, trend runs {} unhealthy {}",
-        trend["runs"], trend["unhealthy"]
+        "DAY_ONE_VCAN full-history trend-fail: exit {code}, {}, trend runs {} unhealthy {}",
+        trend_line(&out),
+        trend["runs"],
+        trend["unhealthy"]
     );
     assert_eq!(trend["runs"], 5, "{trend}");
     assert_eq!(trend["unhealthy"], true, "{trend}");
