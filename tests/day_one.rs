@@ -314,3 +314,79 @@ fn trend_json_records_the_requested_window_and_the_gate_verdict() {
     assert_eq!(windowed["exit_code"], 0, "{windowed}");
     let _ = std::fs::remove_dir_all(&history);
 }
+
+/// Runs the trend_line function exactly as scripts/day_one.sh defines it, on a trend.json written by day_one_trend.
+fn trend_line(trend_json: &std::path::Path) -> String {
+    let script =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/day_one.sh"))
+            .unwrap();
+    let start = script
+        .find("trend_line() {")
+        .expect("trend_line in scripts/day_one.sh");
+    let end = start + script[start..].find("\n}\n").unwrap() + 3;
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(format!("{}\ntrend_line \"$1\"", &script[start..end]))
+        .arg("bash")
+        .arg(trend_json)
+        .output()
+        .expect("run trend_line");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn the_trend_summary_line_names_the_verdict_window_and_requested_keep() {
+    let history = std::env::temp_dir().join(format!("qrcl_day_one_line_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&history);
+    history_run(&history, "a", "2026-12-18T01:00:00Z", "no_response");
+    history_run(&history, "b", "2026-12-18T02:00:00Z", "ok");
+    history_run(&history, "c", "2026-12-18T03:00:00Z", "ok");
+    let write = |name: &str, extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_day_one_trend"))
+            .arg(&history)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .expect("run day_one_trend");
+        let path = history.join(name);
+        std::fs::write(&path, out.stdout).unwrap();
+        path
+    };
+    assert_eq!(
+        trend_line(&write("full.json", &[])),
+        "trend: unhealthy (window 3 of 3 archived runs, requested_keep all)"
+    );
+    assert_eq!(
+        trend_line(&write("window.json", &["--keep", "2"])),
+        "trend: healthy (window 2 of 3 archived runs, requested_keep 2)"
+    );
+    let _ = std::fs::remove_dir_all(&history);
+}
+
+#[test]
+fn the_dry_run_says_it_would_print_the_trend_summary_line_and_writes_nothing() {
+    let base = std::env::temp_dir().join(format!("qrcl_day_one_line_dry_{}", std::process::id()));
+    let (out_dir, history) = (base.join("out"), base.join("history"));
+    let _ = std::fs::remove_dir_all(&base);
+    let (out, code) = day_one(&[
+        "--if",
+        "can0",
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--history",
+        history.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let want = format!(
+        "would print a trend summary line from {}/trend.json: trend: healthy|unhealthy (window W of T archived runs, requested_keep all|N)",
+        out_dir.display()
+    );
+    assert!(out.contains(&want), "missing {want:?}\n{out}");
+    assert!(
+        !base.exists(),
+        "the dry run must not create {}",
+        base.display()
+    );
+    let (out, _) = day_one(&["--if", "can0"]);
+    assert!(!out.contains("trend summary line"), "{out}");
+}

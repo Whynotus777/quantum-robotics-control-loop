@@ -299,6 +299,10 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(trend["healthy"], true, "{trend}");
     assert_eq!(trend["exit_code"], 0, "{trend}");
     assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("trend: healthy (window 2 of 4 archived runs, requested_keep 2)"),
+        "{out}"
+    );
     assert_eq!(std::fs::read_dir(&history).unwrap().count(), 4);
 
     let full = dir.join("full_history");
@@ -325,6 +329,10 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(trend["healthy"], false, "{trend}");
     assert_eq!(trend["exit_code"], 1, "{trend}");
     assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("trend: unhealthy (window 5 of 5 archived runs, requested_keep all)"),
+        "{out}"
+    );
 
     done.store(true, Ordering::SeqCst);
     sim.join().unwrap();

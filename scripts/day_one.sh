@@ -50,6 +50,16 @@ compare() {
   [ "$code" = 0 ] || exit "$code"
 }
 
+# Prints the one-line trend verdict read straight from a trend.json (control.day_one_trend/1): healthy or unhealthy, the window of archived runs evaluated, and the requested --keep (all when none).
+trend_line() {
+  local f="$1" healthy window total keep verdict
+  field() { grep -o "\"$1\":[^,}]*" "$f" | head -1 | sed 's/^[^:]*://'; }
+  healthy="$(field healthy)"; window="$(field window_size)"; total="$(field total_archived_runs)"; keep="$(field requested_keep)"
+  verdict=unhealthy; [ "$healthy" = true ] && verdict=healthy
+  [ -n "$keep" ] && [ "$keep" != null ] || keep=all
+  echo "trend: $verdict (window $window of $total archived runs, requested_keep $keep)"
+}
+
 # With --history, archives this receipt and its bus_diag snapshots under $HISTORY as one run directory named by the receipt's UTC timestamp (sortable) and the pid, then writes $OUT/trend.json over the whole history and prints the trend. A flaky or persistent joint is reported, and fails the run only with --trend-fail; a trend that cannot be computed exits 2.
 archive_and_trend() {
   local stamp run code=0
@@ -62,6 +72,7 @@ archive_and_trend() {
   "$TREND" "$HISTORY" "${win[@]}" --json > "$OUT/trend.json" || code=$?
   "$TREND" "$HISTORY" "${win[@]}" || true
   echo "saved $OUT/trend.json (trend exit $code)"
+  trend_line "$OUT/trend.json"
   if [ "$TREND_FAIL" = 1 ] && [ "$code" = 1 ]; then
     echo "--trend-fail: the history has a flaky or persistently failed joint"
     OK=0
@@ -143,6 +154,7 @@ else
   echo "would write $OUT/readiness.json (control.readiness/1) and $OUT/summary.json (control.day_one/1) on --live"
   [ -z "$BASELINE" ] || echo "would write $OUT/diff.json (control.day_one_diff/1) against baseline $BASELINE on --live"
   [ -z "$HISTORY" ] || echo "would archive $OUT/summary.json into $HISTORY and write $OUT/trend.json (control.day_one_trend/1) over it on --live"
+  [ -z "$HISTORY" ] || echo "would print a trend summary line from $OUT/trend.json: trend: healthy|unhealthy (window W of T archived runs, requested_keep all|N)"
   [ -z "$KEEP" ] || echo "the trend would cover only the $KEEP most recent archived runs in $HISTORY (--history-keep $KEEP)"
   [ "$TREND_FAIL" = 0 ] || echo "--trend-fail is armed: a live run would exit 1 if the history in $HISTORY has a flaky or persistently failed joint"
   echo "dry run only: nothing was sent. Re-run with --live to do steps 1, 2, 3 and 5."
