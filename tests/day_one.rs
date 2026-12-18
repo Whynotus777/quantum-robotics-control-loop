@@ -1,4 +1,4 @@
-//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, prints the control.day_one/1 receipt path it would write, refuses unknown options, and sends nothing.
+//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, prints the control.readiness/1 report and control.day_one/1 receipt paths it would write, refuses unknown options, and sends nothing.
 
 use std::process::Command;
 
@@ -40,7 +40,7 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
         "odrive_diag --can can0 --layout layouts/odrive-3-bringup.layout --report json",
         "bus_diag --can can0 --layout layouts/odrive-3-bringup.layout --bus 0 --report json > day-one-artifacts/bus_diag-bus0.json",
         "readiness plan for can0 (dry run",
-        "would write day-one-artifacts/summary.json (control.day_one/1) on --live",
+        "would write day-one-artifacts/readiness.json (control.readiness/1) and day-one-artifacts/summary.json (control.day_one/1) on --live",
         "dry run only: nothing was sent",
     ] {
         assert!(out.contains(want), "missing {want:?}\n{out}");
@@ -104,7 +104,8 @@ fn the_dry_run_names_the_receipt_under_the_given_out_dir_and_writes_nothing() {
     ]);
     assert_eq!(code, 0, "{out}");
     let want = format!(
-        "would write {}/summary.json (control.day_one/1) on --live",
+        "would write {}/readiness.json (control.readiness/1) and {}/summary.json (control.day_one/1) on --live",
+        out_dir.display(),
         out_dir.display()
     );
     assert!(out.contains(&want), "missing {want:?}\n{out}");

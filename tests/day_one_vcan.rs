@@ -121,7 +121,17 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(code, 0, "{out}\n{summary}");
     assert_eq!(summary["ok"], true, "{out}\n{summary}");
     assert_eq!(summary["buses"][0]["exit"], 0);
-    assert_ne!(summary["readiness_status"], "fail", "{out}");
+    let ready = json(&healthy.join("readiness.json"));
+    assert_eq!(ready["schema"], "control.readiness/1", "{ready}");
+    assert_eq!(
+        ready["status"], "not_ready",
+        "no --yes leaves the safe-stop item UNKNOWN: {ready}"
+    );
+    assert_eq!(summary["readiness_status"], ready["status"], "{summary}");
+    assert_eq!(
+        summary["readiness_path"],
+        healthy.join("readiness.json").to_str().unwrap()
+    );
 
     ak_error.store(2, Ordering::SeqCst);
     rmd_silent.store(true, Ordering::SeqCst);
@@ -144,6 +154,16 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(summary["buses"][0]["exit"], 1, "{summary}");
     assert_eq!(snap["joints"][3]["status"], "fault", "{snap}");
     assert_eq!(snap["joints"][2]["status"], "no_response", "{snap}");
+    let ready = json(&faulted.join("readiness.json"));
+    assert_eq!(ready["schema"], "control.readiness/1", "{ready}");
+    assert_eq!(
+        summary["readiness_status"], ready["status"],
+        "{summary}\n{ready}"
+    );
+    assert!(
+        matches!(ready["status"].as_str(), Some("not_ready" | "fail")),
+        "{ready}"
+    );
 
     done.store(true, Ordering::SeqCst);
     sim.join().unwrap();

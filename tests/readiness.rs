@@ -6,7 +6,7 @@ use quantum_control_core::can::sim_odrive::{sim_flat_endpoints_json, SimOdrive, 
 use quantum_control_core::clock::SystemClock;
 use quantum_control_core::commission::{Options, Site};
 use quantum_control_core::readiness::{
-    check, plan, render, render_json, safe_to_run, timing_verdict, Config, Row, Verdict,
+    check, plan, render, render_json, safe_to_run, status, timing_verdict, Config, Row, Verdict,
 };
 use quantum_control_core::sim::shared_plant;
 use quantum_control_core::stats::StatsSummary;
@@ -363,4 +363,53 @@ fn the_dry_run_plan_names_each_nodes_ids_and_what_would_move_without_a_bus() {
         moving.contains("MOVE") && moving.contains("(data frame)"),
         "{moving}"
     );
+}
+
+#[test]
+fn the_json_report_derives_ready_not_ready_and_fail_from_the_proved_items() {
+    let row = |item, verdict| Row {
+        item,
+        verdict,
+        detail: "d\"q".into(),
+    };
+    let parse = |rows: &[Row]| -> serde_json::Value {
+        serde_json::from_str(&render_json(rows)).expect("valid json")
+    };
+    let proved = |safe_stop, feedback| {
+        let mut rows: Vec<Row> = [
+            "heartbeat and axis state",
+            "drive error fields (Get_Error)",
+            "encoder feedback rate and age",
+            "drive keeps sending (drive-side silence)",
+            "safe stop within its decel limit",
+            "watchdog trips when feedback stops",
+            "loop timing against the preflight thresholds",
+        ]
+        .into_iter()
+        .map(|i| row(i, Verdict::Pass))
+        .collect();
+        rows[4].verdict = safe_stop;
+        rows[2].verdict = feedback;
+        rows.push(row("ODrive model", Verdict::Unknown));
+        rows
+    };
+    let v = parse(&proved(Verdict::Pass, Verdict::Pass));
+    assert_eq!(v["status"], "ready");
+    assert_eq!(
+        v["summary"],
+        serde_json::json!({"pass": 7, "fail": 0, "unknown": 1})
+    );
+    assert_eq!(v["checks"][7]["name"], "ODrive model");
+    assert_eq!(v["checks"][7]["status"], "unknown");
+    assert_eq!(v["checks"][0]["detail"], "d\"q");
+
+    let not_ready = proved(Verdict::Unknown, Verdict::Pass);
+    assert_eq!(status(&not_ready), "not_ready");
+    assert_eq!(parse(&not_ready)["status"], "not_ready");
+
+    let failed = proved(Verdict::Unknown, Verdict::Fail);
+    let v = parse(&failed);
+    assert_eq!(v["status"], "fail");
+    assert_eq!(v["summary"]["fail"], 1);
+    assert_eq!(v["safe_to_run"], false);
 }

@@ -1,4 +1,4 @@
-//! The one-command readiness check for plugging in an ODrive: it listens to the bus for heartbeat and encoder feedback, runs commissioning's safe-stop drill, proves the watchdog trips when feedback freezes, measures this host's wake timing against the runner preflight thresholds, and prints PASS/FAIL per item plus the hardware facts nobody has told it yet as UNKNOWN.
+//! The one-command readiness check for plugging in an ODrive: it listens to the bus for heartbeat and encoder feedback, runs commissioning's safe-stop drill, proves the watchdog trips when feedback freezes, measures this host's wake timing against the runner preflight thresholds, and prints PASS/FAIL per item plus the hardware facts nobody has told it yet as UNKNOWN, or the same checklist as control.readiness/1 JSON with a ready/not_ready/fail status.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -573,25 +573,55 @@ pub fn render(rows: &[Row]) -> String {
 }
 
 /// The checklist as one machine-readable JSON object (schema control.readiness/1): whether it is safe to run and every item's verdict and detail.
+/// 'ready' when every proved item passed, 'fail' when a proved item failed, else 'not_ready' (a proved item is UNKNOWN, as the safe-stop drill is without --yes).
+pub fn status(rows: &[Row]) -> &'static str {
+    if safe_to_run(rows) {
+        "ready"
+    } else if rows.iter().take(PROVED).any(|r| r.verdict == Verdict::Fail) {
+        "fail"
+    } else {
+        "not_ready"
+    }
+}
+
+/// The checklist as one machine-readable JSON object (schema control.readiness/1): status ('ready', 'not_ready' or 'fail'), verdict counts, every check as name/status/detail, and the older safe_to_run and items fields.
 pub fn render_json(rows: &[Row]) -> String {
     use crate::report::json_str;
+    let verdict = |v: Verdict| match v {
+        Verdict::Pass => "pass",
+        Verdict::Fail => "fail",
+        Verdict::Unknown => "unknown",
+    };
+    let count = |v: Verdict| rows.iter().filter(|r| r.verdict == v).count();
+    let checks: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                r#"{{"name":{},"status":"{}","detail":{}}}"#,
+                json_str(r.item),
+                verdict(r.verdict),
+                json_str(&r.detail)
+            )
+        })
+        .collect();
     let items: Vec<String> = rows
         .iter()
         .map(|r| {
-            let verdict = match r.verdict {
-                Verdict::Pass => "pass",
-                Verdict::Fail => "fail",
-                Verdict::Unknown => "unknown",
-            };
             format!(
-                r#"{{"item":{},"verdict":"{verdict}","detail":{}}}"#,
+                r#"{{"item":{},"verdict":"{}","detail":{}}}"#,
                 json_str(r.item),
+                verdict(r.verdict),
                 json_str(&r.detail)
             )
         })
         .collect();
     format!(
-        r#"{{"schema":"control.readiness/1","safe_to_run":{},"items":[{}]}}"#,
+        r#"{{"schema":"control.readiness/1","status":"{}","summary":{{"pass":{},"fail":{},"unknown":{}}},"checks":[{}],"safe_to_run":{},"items":[{}]}}"#,
+        status(rows),
+        count(Verdict::Pass),
+        count(Verdict::Fail),
+        count(Verdict::Unknown),
+        checks.join(","),
         safe_to_run(rows),
         items.join(",")
     )

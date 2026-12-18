@@ -27,8 +27,8 @@ BUS_UP=0; ENUMERATE=null; READY=null; READY_STATUS=not_run; BUSES_JSON=(); IFACE
 receipt() {
   local buses; buses="$(IFS=,; echo "${BUSES_JSON[*]}")"
   local ifaces=""; for i in "${IFACES[@]}"; do ifaces+="${ifaces:+,}$(json_str "$i")"; done
-  printf '{"schema":"control.day_one/1","timestamp":"%s","layout":%s,"interfaces":[%s],"bus_up_exit":%s,"enumerate_exit":%s,"buses":[%s],"readiness_exit":%s,"readiness_status":"%s","ok":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(json_str "$LAYOUT")" "$ifaces" "$BUS_UP" "$ENUMERATE" "$buses" "$READY" "$READY_STATUS" "$([ "$OK" = 1 ] && echo true || echo false)" > "$OUT/summary.json"
+  printf '{"schema":"control.day_one/1","timestamp":"%s","layout":%s,"interfaces":[%s],"bus_up_exit":%s,"enumerate_exit":%s,"buses":[%s],"readiness_exit":%s,"readiness_status":"%s","readiness_path":%s,"ok":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(json_str "$LAYOUT")" "$ifaces" "$BUS_UP" "$ENUMERATE" "$buses" "$READY" "$READY_STATUS" "$(json_str "$OUT/readiness.json")" "$([ "$OK" = 1 ] && echo true || echo false)" > "$OUT/summary.json"
   echo "saved $OUT/summary.json"
 }
 # Ends a live run: writes the receipt, then exits with the given status.
@@ -89,13 +89,14 @@ step "4. what readiness will look at (opens no socket)"
 
 step "5. readiness, nothing moves (no --yes)"
 if [ "$LIVE" = 1 ]; then
-  READY=0; "$READINESS" --can "$IF" --layout "$LAYOUT" | tee "$OUT/readiness.txt" || READY=$?
-  # Day one never passes --yes, so the safe-stop item stays UNKNOWN and readiness exits 1 on a healthy bus; only a FAIL item counts against the receipt.
-  if [ "$READY" = 0 ]; then READY_STATUS=ready
-  elif grep -q '^FAIL' "$OUT/readiness.txt"; then READY_STATUS=fail; OK=0
-  else READY_STATUS=not_ready; fi
+  READY=0; "$READINESS" --can "$IF" --layout "$LAYOUT" --report json > "$OUT/readiness.json" || READY=$?
+  cat "$OUT/readiness.json"
+  # The status comes from the control.readiness/1 report: ready, not_ready (a proved item UNKNOWN, as the safe-stop drill is without --yes) or fail; an unreadable report counts as fail.
+  READY_STATUS=$(grep -o '"status":"[a-z_]*"' "$OUT/readiness.json" | head -1 | cut -d'"' -f4)
+  READY_STATUS="${READY_STATUS:-fail}"
+  [ "$READY_STATUS" = fail ] && OK=0
 else
-  echo "+ $READINESS --can $IF --layout $LAYOUT"
+  echo "+ $READINESS --can $IF --layout $LAYOUT --report json > $OUT/readiness.json"
 fi
 
 echo
@@ -105,6 +106,6 @@ if [ "$LIVE" = 1 ]; then
   echo "done: fix every FAIL above before docs/bring-up.md section 6"
   finish "$([ "$OK" = 1 ] && echo 0 || echo 1)"
 else
-  echo "would write $OUT/summary.json (control.day_one/1) on --live"
+  echo "would write $OUT/readiness.json (control.readiness/1) and $OUT/summary.json (control.day_one/1) on --live"
   echo "dry run only: nothing was sent. Re-run with --live to do steps 1, 2, 3 and 5."
 fi
