@@ -1,4 +1,4 @@
-//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json.
+//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json; both runs archive into a shared --history directory, and the faulted run's trend.json classes rmd id 3 and ak id 7 as flaky.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::process::Command;
@@ -104,6 +104,8 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     eprintln!("DAY_ONE_VCAN start: scripts/day_one.sh --live on {iface}, mixed ODrive + CiA 402 + RMD + AK");
 
     let healthy = dir.join("healthy");
+    let history = dir.join("history");
+    let history_s = history.to_str().unwrap().to_string();
     let (out, code) = day_one(&[
         "--live",
         "--if",
@@ -112,6 +114,8 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
         &layout_s,
         "--out",
         healthy.to_str().unwrap(),
+        "--history",
+        &history_s,
     ]);
     let summary = json(&healthy.join("summary.json"));
     let snap = json(&healthy.join("bus_diag-bus0.json"));
@@ -149,6 +153,8 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
         &layout_s,
         "--out",
         faulted.to_str().unwrap(),
+        "--history",
+        &history_s,
     ]);
     let summary = json(&faulted.join("summary.json"));
     let snap = json(&faulted.join("bus_diag-bus0.json"));
@@ -181,6 +187,25 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
         matches!(ready["status"].as_str(), Some("not_ready" | "fail")),
         "{ready}"
     );
+
+    let trend = json(&faulted.join("trend.json"));
+    let archived = std::fs::read_dir(&history).unwrap().count();
+    eprintln!("DAY_ONE_VCAN trend: {archived} archived runs, trend {trend}");
+    assert_eq!(archived, 2, "{out}");
+    assert_eq!(trend["schema"], "control.day_one_trend/1", "{trend}");
+    assert_eq!(trend["runs"], 2, "{trend}");
+    let class = |vendor: &str, id: u64| {
+        trend["joints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["vendor"] == vendor && j["id"] == id)
+            .unwrap_or_else(|| panic!("no {vendor} id {id} in {trend}"))["class"]
+            .clone()
+    };
+    assert_eq!(class("rmd", 3), "flaky", "{trend}");
+    assert_eq!(class("ak", 7), "flaky", "{trend}");
+    assert!(out.contains("runs 2"), "{out}");
 
     let against = dir.join("against_baseline");
     let base = healthy.join("summary.json");

@@ -138,3 +138,45 @@ fn the_baseline_flag_names_the_diff_it_would_write_and_a_missing_baseline_is_ref
         "{out}"
     );
 }
+
+#[test]
+fn the_history_flag_names_the_trend_it_would_write_and_writes_nothing() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_day_one_history_dry_{}", std::process::id()));
+    let (out_dir, history) = (base.join("out"), base.join("history"));
+    let _ = std::fs::remove_dir_all(&base);
+    let (out, code) = day_one(&[
+        "--if",
+        "can0",
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--history",
+        history.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let want = format!(
+        "would archive {}/summary.json into {} and write {}/trend.json (control.day_one_trend/1) over it on --live",
+        out_dir.display(),
+        history.display(),
+        out_dir.display()
+    );
+    assert!(out.contains(&want), "missing {want:?}\n{out}");
+    assert!(
+        !base.exists(),
+        "the dry run must not create {}",
+        base.display()
+    );
+}
+
+#[test]
+fn a_history_that_is_a_file_or_missing_its_argument_is_refused() {
+    let (out, code) = day_one(&["--history", "scripts/day_one.sh"]);
+    assert_eq!(code, 64, "{out}");
+    assert!(
+        out.contains("history scripts/day_one.sh is not a directory"),
+        "{out}"
+    );
+    let (out, code) = day_one(&["--history"]);
+    assert_eq!(code, 64, "{out}");
+    assert!(out.contains("--history needs a directory"), "{out}");
+}
