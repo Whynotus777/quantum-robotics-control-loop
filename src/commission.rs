@@ -57,6 +57,16 @@ const SENSOR_STALL: &str = "stall ended: feedback resumed after the stop";
 /// How long after a stale-sensor stop the jog listens for the joint's feedback before calling the silence a fault.
 const RESUME_WITHIN: Duration = Duration::from_millis(100);
 
+/// For a jog stopped by missed deadlines: names the slowest cycle's wait and whether it ended with a frame arriving or with a timed-out wait waking late, so a long wait the host metrics do not explain can be told apart from a late wake.
+fn wait_note(worst_wait_us: u64, wait_late_max_us: f64) -> String {
+    let ended = if worst_wait_us as f64 > wait_late_max_us + 1000.0 {
+        "that wait ended with a frame arriving, not a timed-out wait waking late"
+    } else {
+        "a timed-out wait woke late"
+    };
+    format!("slowest cycle waited {worst_wait_us} us in ppoll, timed-out waits woke at most {wait_late_max_us:.0} us late: {ended}")
+}
+
 /// Whether a failed jog attempt is run again: a stop by missed deadlines always where SCHED_FIFO is not granted, and where it is only when the attempt showed a runner stall; a stale-sensor stop only when the feedback came back after it ([SENSOR_STALL]); a controller-side miss (compute ran long, no late wake), a silent drive and every other stop is a fault and is not retried.
 fn retry_jog(result: &Result<String, String>, fifo: bool) -> bool {
     matches!(result, Err(e) if (e.contains("DeadlineMisses") && (!fifo || e.contains(RUNNER_STALL)))
@@ -925,6 +935,13 @@ impl<S: Site> Jog<'_, S> {
             && crate::hostload::runner_stalled(&out.timing)
         {
             host += &format!("; {RUNNER_STALL}");
+        }
+        if out.estop_reason == Some(crate::safety::EstopReason::DeadlineMisses) {
+            let phases = crate::phase::summary();
+            host += &format!(
+                "; {}",
+                wait_note(phases.worst_wait_us(), phases.wait_late_max_us())
+            );
         }
         if out.estop_reason == Some(crate::safety::EstopReason::StaleSensor) {
             let seen = *seen.lock().expect("seen");
@@ -2114,5 +2131,21 @@ mod judge_tests {
         let o = Options::default();
         let (v, t, e) = stop(8.0, None);
         assert!(judge_stop(&v, &t, e, &o).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wait_note_tests {
+    use super::wait_note;
+
+    #[test]
+    fn a_long_wait_that_ended_with_a_frame_is_told_apart_from_a_late_timed_out_wait() {
+        let frame = wait_note(6997, 370.0);
+        assert!(frame.contains("waited 6997 us in ppoll"), "{frame}");
+        assert!(frame.contains("ended with a frame arriving"), "{frame}");
+        let late = wait_note(6800, 6400.0);
+        assert!(late.contains("a timed-out wait woke late"), "{late}");
+        let short = wait_note(556, 96.0);
+        assert!(short.contains("a timed-out wait woke late"), "{short}");
     }
 }

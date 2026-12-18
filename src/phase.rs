@@ -106,6 +106,11 @@ pub fn summary() -> Summary {
 }
 
 impl Summary {
+    /// The longest wait (us) of the slowest cycle, and how far past its timeout any timed-out wait woke (us). A slowest-cycle wait far above that lateness ended because a frame arrived, not because a timed-out wait woke late.
+    pub fn worst_wait_us(&self) -> u64 {
+        self.worst[3]
+    }
+
     /// The latest a timed-out wait woke past its timeout (us).
     pub fn wait_late_max_us(&self) -> f64 {
         self.wait_late_max_ns as f64 / 1000.0
