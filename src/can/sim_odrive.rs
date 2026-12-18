@@ -169,6 +169,8 @@ struct Shared {
     watchdog_trips: AtomicU64,
     /// Bit i set once axis i has sent an estimate (first word) and a heartbeat (second).
     reported: [AtomicU64; 2],
+    /// Per axis, the longest gap between consecutive frames it sent.
+    send_gaps: Mutex<Vec<SendGap>>,
 }
 
 fn set_bit(mask: &AtomicU64, axis: usize, on: bool) {
@@ -234,6 +236,7 @@ impl SimOdrive {
             followed: AtomicU64::new(0),
             watchdog_trips: AtomicU64::new(0),
             reported: [AtomicU64::new(0), AtomicU64::new(0)],
+            send_gaps: Mutex::new((0..N).map(|_| SendGap::default()).collect()),
         });
         let thread = thread::spawn({
             let shared = shared.clone();
@@ -243,6 +246,17 @@ impl SimOdrive {
             shared,
             thread: Some(thread),
         }
+    }
+
+    /// Per axis, the longest gap in microseconds between consecutive frames it sent (estimates and heartbeats), not counting stretches where either was muted.
+    pub fn max_send_gap_us(&self) -> Vec<u64> {
+        self.shared
+            .send_gaps
+            .lock()
+            .expect("send_gaps")
+            .iter()
+            .map(SendGap::max_us)
+            .collect()
     }
 
     /// Whether every axis has sent at least one encoder estimate and one heartbeat, so a host that starts judging now sees all of them.
@@ -805,9 +819,23 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                     (sample.velocities[i] / TAU) as f32,
                 );
                 let _ = self.buses[usize::from(self.bus_of[i])].send(&frame);
+                self.note_send(i);
                 self.shared.estimates.fetch_add(1, Relaxed);
                 self.shared.reported[0].fetch_or(1 << i, Relaxed);
             }
+        }
+    }
+
+    fn note_send(&self, axis: usize) {
+        let (estimates, heartbeats) = (
+            self.shared.mute_estimates.load(Relaxed),
+            self.shared.mute_heartbeats.load(Relaxed),
+        );
+        let mut gaps = self.shared.send_gaps.lock().expect("send_gaps");
+        if (estimates >> axis) & 1 == 1 || (heartbeats >> axis) & 1 == 1 {
+            gaps[axis].restart();
+        } else {
+            gaps[axis].sent(Instant::now());
         }
     }
 
@@ -832,9 +860,58 @@ impl<B: FrameBus, const N: usize> Node<B, N> {
                 let axis = &self.axes[i];
                 let _ = self.buses[usize::from(self.bus_of[i])]
                     .send(&encode_heartbeat(axis.node, axis.error, axis.state));
+                self.note_send(i);
                 self.shared.heartbeats.fetch_add(1, Relaxed);
                 self.shared.reported[1].fetch_or(1 << i, Relaxed);
             }
         }
+    }
+}
+
+/// The longest gap between consecutive sends of one simulated drive, in microseconds: a gap far above the drive's frame period means the simulator thread itself was late, which tells a simulator stall apart from the kernel delivering a frame late.
+#[derive(Debug, Default)]
+pub struct SendGap {
+    last: Option<Instant>,
+    max: Duration,
+}
+
+impl SendGap {
+    /// Records a send at 'now'.
+    pub fn sent(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            self.max = self.max.max(now.saturating_duration_since(last));
+        }
+        self.last = Some(now);
+    }
+
+    /// Starts the gap again from the next send, so a deliberate mute is not counted as a stall.
+    pub fn restart(&mut self) {
+        self.last = None;
+    }
+
+    pub fn max_us(&self) -> u64 {
+        self.max.as_micros() as u64
+    }
+}
+
+#[cfg(test)]
+mod send_gap_tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_gap_between_sends_is_kept_in_microseconds_and_a_restart_skips_a_mute() {
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let mut g = SendGap::default();
+        assert_eq!(g.max_us(), 0);
+        g.sent(at(0));
+        g.sent(at(5_000));
+        g.sent(at(12_000));
+        g.sent(at(17_000));
+        assert_eq!(g.max_us(), 7_000);
+        g.restart();
+        g.sent(at(100_000));
+        g.sent(at(106_000));
+        assert_eq!(g.max_us(), 7_000);
     }
 }

@@ -171,3 +171,25 @@ impl Summary {
         )
     }
 }
+
+#[cfg(test)]
+mod worst_wait_tests {
+    use super::*;
+
+    #[test]
+    fn worst_wait_us_converts_the_slowest_cycles_nanosecond_wait_to_microseconds() {
+        reset();
+        // Slowest cycle: 7,018,000 ns total, of which 6,997,000 ns in the wait.
+        start_cycle();
+        CYCLE.with(|c| c[Phase::Wait as usize].set(6_997_000));
+        end_cycle(Duration::from_nanos(7_018_000), Duration::from_millis(1));
+        assert_eq!(summary().worst_wait_us(), 6997);
+        // A later, faster cycle does not replace the slowest one.
+        start_cycle();
+        CYCLE.with(|c| c[Phase::Wait as usize].set(558_000));
+        end_cycle(Duration::from_nanos(563_000), Duration::from_millis(1));
+        assert_eq!(summary().worst_wait_us(), 6997);
+        reset();
+        assert_eq!(summary().worst_wait_us(), 0);
+    }
+}
