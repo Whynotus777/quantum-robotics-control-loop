@@ -230,6 +230,27 @@ pub fn check_healthy_exit(code: i32, verdict: &ReceiptVerdict) -> Result<Option<
     }
 }
 
+/// Checks a healthy-bus run's readiness.json status against its receipt verdict: Ok needs "not_ready" (no --yes leaves the safe-stop item UNKNOWN), runner timing noise needs "fail" (the loop-timing check failed), and a real failure is always an error.
+pub fn check_healthy_readiness_status(
+    status: Option<&str>,
+    verdict: &ReceiptVerdict,
+) -> Result<(), String> {
+    let (expected, why) = match verdict {
+        ReceiptVerdict::Ok => ("not_ready", "receipt ok"),
+        ReceiptVerdict::RunnerTimingNoise(_) => {
+            ("fail", "receipt ok false only from readiness loop timing")
+        }
+        ReceiptVerdict::Failed(why) => return Err(format!("receipt failed: {why}")),
+    };
+    match status {
+        Some(s) if s == expected => Ok(()),
+        other => Err(format!(
+            "{why}, so readiness status should be {expected:?}, got {}",
+            other.map_or("none".to_string(), |s| format!("{s:?}"))
+        )),
+    }
+}
+
 #[cfg(test)]
 mod receipt_verdict_tests {
     use super::*;
@@ -350,5 +371,40 @@ mod healthy_exit_tests {
                 "{e}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod healthy_readiness_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_healthy_bus_readiness_status_must_match_the_receipt_verdict() {
+        let noise =
+            ReceiptVerdict::RunnerTimingNoise("11 of 1000 idle 1 kHz wakes over 10 us late".into());
+        let failed = ReceiptVerdict::Failed("bus 0 exit 1".into());
+        let statuses = [
+            Some("not_ready"),
+            Some("fail"),
+            Some("ready"),
+            Some("bogus"),
+            None,
+        ];
+        for s in statuses {
+            assert_eq!(
+                check_healthy_readiness_status(s, &ReceiptVerdict::Ok).is_ok(),
+                s == Some("not_ready"),
+                "{s:?} ok"
+            );
+            assert_eq!(
+                check_healthy_readiness_status(s, &noise).is_ok(),
+                s == Some("fail"),
+                "{s:?} noise"
+            );
+            let e = check_healthy_readiness_status(s, &failed).unwrap_err();
+            assert!(e.contains("bus 0 exit 1"), "{e}");
+        }
+        let e = check_healthy_readiness_status(None, &noise).unwrap_err();
+        assert!(e.contains("got none"), "{e}");
     }
 }

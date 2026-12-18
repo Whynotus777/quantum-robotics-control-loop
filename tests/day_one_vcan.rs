@@ -166,10 +166,18 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(summary["buses"][0]["failed_joints"], serde_json::json!([]));
     let ready = json(&healthy.join("readiness.json"));
     assert_eq!(ready["schema"], "control.readiness/1", "{ready}");
-    assert_eq!(
-        ready["status"], "not_ready",
-        "no --yes leaves the safe-stop item UNKNOWN: {ready}"
-    );
+    // Checked against the receipt verdict: not_ready when ok, fail when only runner loop timing failed.
+    {
+        use quantum_control_core::can::day_one_receipt::{
+            check_healthy_readiness_status, classify_receipt,
+        };
+        if let Err(why) = check_healthy_readiness_status(
+            ready["status"].as_str(),
+            &classify_receipt(&summary, &ready),
+        ) {
+            panic!("DAY_ONE_VCAN healthy: {why}: {ready}");
+        }
+    }
     assert_eq!(summary["readiness_status"], ready["status"], "{summary}");
     assert_eq!(
         summary["readiness_path"],
