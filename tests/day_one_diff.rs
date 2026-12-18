@@ -1,4 +1,4 @@
-//! The day-one receipt diff (CLI built for the test's own profile, debug or release): identical receipts exit 0, a newly faulted or silent joint, a readiness regression or ok true to false exit 1, a recovery alone exits 0, and a missing, unreadable or wrong-schema receipt exits 2.
+//! The day-one receipt diff (CLI built as a bin alongside the tests, in debug or release): identical receipts exit 0, a newly faulted or silent joint, a readiness regression or ok true to false exit 1, a recovery alone exits 0, and a missing, unreadable or wrong-schema receipt exits 2.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,34 +39,12 @@ fn run(baseline: Option<&str>, current: Option<&str>, extra: &[&str]) -> (String
         p
     };
     let (b, c) = (put("baseline.json", baseline), put("current.json", current));
-    // cargo test --all-targets compiles examples but leaves only hashed files, so build the example for this profile, then run it from beside this test binary's deps dir.
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let mut build = Command::new(env!("CARGO"));
-    build.args(["build", "-q", "--example", "day_one_diff"]);
-    if profile == "release" {
-        build.arg("--release");
-    }
-    assert!(build
-        .status()
-        .expect("cargo build --example day_one_diff")
-        .success());
-    let exe = std::env::current_exe().unwrap();
-    let out = Command::new(
-        exe.parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("examples/day_one_diff"),
-    )
-    .arg(&b)
-    .arg(&c)
-    .args(extra)
-    .output()
-    .expect("run day_one_diff");
+    let out = Command::new(env!("CARGO_BIN_EXE_day_one_diff"))
+        .arg(&b)
+        .arg(&c)
+        .args(extra)
+        .output()
+        .expect("run day_one_diff");
     (
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
         out.status.code().unwrap_or(-1),
