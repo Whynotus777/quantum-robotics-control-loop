@@ -357,10 +357,16 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(trend["healthy"], false, "{trend}");
     assert_eq!(trend["exit_code"], 1, "{trend}");
     assert_eq!(code, 1, "{out}");
+    // The breakdown comes from trend.json: the faulted run is hardware, and a healthy-bus run the runner timed out can add a timing-only failure.
     assert!(
-        out.contains("trend: unhealthy (window 5 of 5 archived runs, requested_keep all)"),
-        "{out}"
+        trend["hardware_failures"].as_u64().unwrap_or(0) >= 1,
+        "{trend}"
     );
+    let expected = format!(
+        "trend: unhealthy (window 5 of 5 archived runs, requested_keep all, failed runs {} ({} timing-only, {} hardware))",
+        trend["failed_runs"], trend["timing_only_failures"], trend["hardware_failures"]
+    );
+    assert!(out.contains(&expected), "{out}");
 
     done.store(true, Ordering::SeqCst);
     sim.join().unwrap();

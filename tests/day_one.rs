@@ -265,6 +265,109 @@ fn history_keep_without_history_or_with_an_invalid_count_is_refused() {
     assert_eq!(code, 64, "{out}");
 }
 
+/// Writes one archived run whose receipt is not ok only because readiness failed on idle-loop timing.
+fn history_timing_run(history: &std::path::Path, name: &str, ts: &str) {
+    history_run(history, name, ts, "ok");
+    let dir = history.join(name);
+    let summary = dir.join("summary.json");
+    let mut r: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&summary).unwrap()).unwrap();
+    r["ok"] = serde_json::json!(false);
+    r["readiness_status"] = serde_json::json!("fail");
+    std::fs::write(&summary, r.to_string()).unwrap();
+    std::fs::write(
+        dir.join("readiness.json"),
+        serde_json::json!({"schema": "control.readiness/1", "checks": [{"name": "loop timing against the preflight thresholds", "status": "fail",
+            "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn trend_text(history: &std::path::Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_day_one_trend"))
+        .arg(history)
+        .output()
+        .expect("run day_one_trend");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn trend_json_file(history: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let out = Command::new(env!("CARGO_BIN_EXE_day_one_trend"))
+        .arg(history)
+        .arg("--json")
+        .output()
+        .expect("run day_one_trend");
+    let path = history.join(name);
+    std::fs::write(&path, out.stdout).unwrap();
+    path
+}
+
+#[test]
+fn the_failure_breakdown_shows_in_human_trend_output_and_the_trend_line() {
+    let base = std::env::temp_dir().join(format!("qrcl_day_one_breakdown_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let case = |name: &str| {
+        let d = base.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    // 0 failures.
+    let clean = case("clean");
+    history_run(&clean, "a", "2026-12-18T01:00:00Z", "ok");
+    history_run(&clean, "b", "2026-12-18T02:00:00Z", "ok");
+    assert!(
+        !trend_text(&clean).contains("failed runs"),
+        "{}",
+        trend_text(&clean)
+    );
+    assert_eq!(
+        trend_line(&trend_json_file(&clean, "t.json")),
+        "trend: healthy (window 2 of 2 archived runs, requested_keep all)"
+    );
+    // Timing-only failure: the receipt failed, no joint did.
+    let timing = case("timing");
+    history_run(&timing, "a", "2026-12-18T01:00:00Z", "ok");
+    history_timing_run(&timing, "b", "2026-12-18T02:00:00Z");
+    assert!(
+        trend_text(&timing).contains("\nfailed runs 1: 1 timing-only, 0 hardware\n"),
+        "{}",
+        trend_text(&timing)
+    );
+    assert_eq!(
+        trend_line(&trend_json_file(&timing, "t.json")),
+        "trend: healthy (window 2 of 2 archived runs, requested_keep all, failed runs 1 (1 timing-only, 0 hardware))"
+    );
+    // Hardware failure.
+    let hardware = case("hardware");
+    history_run(&hardware, "a", "2026-12-18T01:00:00Z", "ok");
+    history_run(&hardware, "b", "2026-12-18T02:00:00Z", "no_response");
+    assert!(
+        trend_text(&hardware).contains("\nfailed runs 1: 0 timing-only, 1 hardware\n"),
+        "{}",
+        trend_text(&hardware)
+    );
+    assert_eq!(
+        trend_line(&trend_json_file(&hardware, "t.json")),
+        "trend: unhealthy (window 2 of 2 archived runs, requested_keep all, failed runs 1 (0 timing-only, 1 hardware))"
+    );
+    // Mixed.
+    let mixed = case("mixed");
+    history_timing_run(&mixed, "a", "2026-12-18T01:00:00Z");
+    history_run(&mixed, "b", "2026-12-18T02:00:00Z", "no_response");
+    history_run(&mixed, "c", "2026-12-18T03:00:00Z", "ok");
+    assert!(
+        trend_text(&mixed).contains("\nfailed runs 2: 1 timing-only, 1 hardware\n"),
+        "{}",
+        trend_text(&mixed)
+    );
+    assert_eq!(
+        trend_line(&trend_json_file(&mixed, "t.json")),
+        "trend: unhealthy (window 3 of 3 archived runs, requested_keep all, failed runs 2 (1 timing-only, 1 hardware))"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Writes a minimal day-one receipt (and its snapshot) for one run directory of a history.
 fn history_run(history: &std::path::Path, name: &str, ts: &str, rmd: &str) {
     let dir = history.join(name);
@@ -354,7 +457,7 @@ fn the_trend_summary_line_names_the_verdict_window_and_requested_keep() {
     };
     assert_eq!(
         trend_line(&write("full.json", &[])),
-        "trend: unhealthy (window 3 of 3 archived runs, requested_keep all)"
+        "trend: unhealthy (window 3 of 3 archived runs, requested_keep all, failed runs 1 (0 timing-only, 1 hardware))"
     );
     assert_eq!(
         trend_line(&write("window.json", &["--keep", "2"])),

@@ -217,6 +217,12 @@ pub fn render(t: &Value) -> String {
         t["readiness"]["not_ready"],
         t["readiness"]["fail"]
     );
+    if t["failed_runs"].as_u64().unwrap_or(0) > 0 {
+        out += &format!(
+            "failed runs {}: {} timing-only, {} hardware\n",
+            t["failed_runs"], t["timing_only_failures"], t["hardware_failures"]
+        );
+    }
     for j in t["joints"].as_array().into_iter().flatten() {
         out += &format!(
             "{:<10} bus {} {} id {}: ok {} warn {} fault {} no_response {} (seen {})\n",

@@ -50,14 +50,16 @@ compare() {
   [ "$code" = 0 ] || exit "$code"
 }
 
-# Prints the one-line trend verdict read straight from a trend.json (control.day_one_trend/1): healthy or unhealthy, the window of archived runs evaluated, and the requested --keep (all when none).
+# Prints the one-line trend verdict read straight from a trend.json (control.day_one_trend/1): healthy or unhealthy, the window of archived runs evaluated, and the requested --keep (all when none). When any run failed it appends the failed-run count split into timing-only and hardware.
 trend_line() {
-  local f="$1" healthy window total keep verdict
+  local f="$1" healthy window total keep verdict failed timing hardware breakdown=""
   field() { grep -o "\"$1\":[^,}]*" "$f" | head -1 | sed 's/^[^:]*://'; }
   healthy="$(field healthy)"; window="$(field window_size)"; total="$(field total_archived_runs)"; keep="$(field requested_keep)"
+  failed="$(field failed_runs)"; timing="$(field timing_only_failures)"; hardware="$(field hardware_failures)"
   verdict=unhealthy; [ "$healthy" = true ] && verdict=healthy
   [ -n "$keep" ] && [ "$keep" != null ] || keep=all
-  echo "trend: $verdict (window $window of $total archived runs, requested_keep $keep)"
+  [ -z "$failed" ] || [ "$failed" = 0 ] || breakdown=", failed runs $failed ($timing timing-only, $hardware hardware)"
+  echo "trend: $verdict (window $window of $total archived runs, requested_keep $keep$breakdown)"
 }
 
 # With --history, archives this receipt and its bus_diag snapshots under $HISTORY as one run directory named by the receipt's UTC timestamp (sortable) and the pid, then writes $OUT/trend.json over the whole history and prints the trend. A flaky or persistent joint is reported, and fails the run only with --trend-fail; a trend that cannot be computed exits 2.

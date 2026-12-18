@@ -292,4 +292,22 @@ fn trend_json_splits_failed_runs_into_timing_only_and_hardware_failures() {
     .unwrap();
     run_dir(&m, "b", "2026-12-18T02:00:00Z", false, "fail", &faulted);
     assert_eq!(counts(&m), (json!(2), json!(1), json!(1), 1));
+    // Human output names the breakdown only when a run failed.
+    let human = |dir: &Path| trend(&[dir.to_str().unwrap()]).0;
+    assert!(!human(&a).contains("failed runs"), "{}", human(&a));
+    assert!(
+        human(&b).contains("\nfailed runs 1: 1 timing-only, 0 hardware\n"),
+        "{}",
+        human(&b)
+    );
+    assert!(
+        human(&c).contains("\nfailed runs 1: 0 timing-only, 1 hardware\n"),
+        "{}",
+        human(&c)
+    );
+    assert!(
+        human(&m).contains("\nfailed runs 2: 1 timing-only, 1 hardware\n"),
+        "{}",
+        human(&m)
+    );
 }
