@@ -573,8 +573,10 @@ impl Seen {
         };
         // A runner stall counts only if its worst wake was as long as the quiet it must explain.
         let wake = Duration::from_secs_f64(timing.wake_max_all_us * 1e-6);
-        self.backlog_max >= quiet.max(Duration::from_millis(1))
-            || (crate::hostload::runner_stalled(timing) && wake >= quiet)
+        // A socket wait explains the stop only if feedback was quiet (1 ms or more) at the last read; a fresh frame there means the gap had already ended.
+        let socket_wait = quiet >= Duration::from_millis(1)
+            && self.backlog_max >= quiet.max(Duration::from_millis(1));
+        socket_wait || (crate::hostload::runner_stalled(timing) && wake >= quiet)
     }
 }
 
@@ -589,6 +591,74 @@ fn stale_verdict(loop_side: bool, resumed: bool) -> String {
         format!("{side}; {SENSOR_STALL}")
     } else {
         format!("{side}; feedback did not resume within {RESUME_WITHIN:?} of the stop: a fault, not a stall")
+    }
+}
+
+/// What the passive listen after a stale-sensor stop saw: when feedback came back (None if not within the window), how long it listened, how many reads it made and how many returned a sample, and the last read's outcome.
+struct ResumeProbe {
+    resumed_after: Option<Duration>,
+    waited: Duration,
+    reads: u32,
+    samples: u32,
+    last: String,
+}
+
+impl ResumeProbe {
+    fn brief(&self) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let outcome = match self.resumed_after {
+            Some(after) => format!("resumed_after_ms {:.1}", ms(after)),
+            None => "not resumed".to_string(),
+        };
+        format!(
+            "resume probe: {outcome}, waited_ms {:.1}, {} read(s), {} with a sample, last read: {}",
+            ms(self.waited),
+            self.reads,
+            self.samples,
+            self.last
+        )
+    }
+}
+
+/// Listens on 'sensor' for up to 'within' for the joint's feedback, timing the first sample; the same outcome as wait_for_feedback, with the measurements kept for the report.
+fn resume_probe<S: SensorInput<1>>(sensor: &mut S, within: Duration) -> ResumeProbe {
+    let start = Instant::now();
+    let (mut reads, samples) = (0, 0);
+    loop {
+        reads += 1;
+        let last = match sensor.read() {
+            Ok(_) => {
+                let now = Instant::now();
+                return ResumeProbe {
+                    resumed_after: Some(now.duration_since(start)),
+                    waited: now.duration_since(start),
+                    reads,
+                    samples: samples + 1,
+                    last: "feedback".into(),
+                };
+            }
+            Err(e) if e.kind == "no CAN feedback yet" => "no CAN feedback yet".to_string(),
+            Err(e) => {
+                let now = Instant::now();
+                return ResumeProbe {
+                    resumed_after: None,
+                    waited: now.duration_since(start),
+                    reads,
+                    samples,
+                    last: format!("read error: {}", e.kind),
+                };
+            }
+        };
+        if start.elapsed() >= within {
+            return ResumeProbe {
+                resumed_after: None,
+                waited: start.elapsed(),
+                reads,
+                samples,
+                last,
+            };
+        }
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -859,22 +929,31 @@ impl<S: Site> Jog<'_, S> {
         if out.estop_reason == Some(crate::safety::EstopReason::StaleSensor) {
             let seen = *seen.lock().expect("seen");
             // The drive is already stopped, so listening for its feedback again is passive: it tells a stall that ended from a drive that went silent.
-            let resumed = self
+            let probe = self
                 .site
                 .pair_for(&codec.feedback_filters())
-                .is_ok_and(|(rx, _)| {
-                    CanSensor::<_, _, 1>::new(
-                        rx,
-                        codec.clone(),
-                        Duration::from_secs_f64(0.25 / o.hz),
+                .map(|(rx, _)| {
+                    resume_probe(
+                        &mut CanSensor::<_, _, 1>::new(
+                            rx,
+                            codec.clone(),
+                            Duration::from_secs_f64(0.25 / o.hz),
+                        ),
+                        RESUME_WITHIN,
                     )
-                    .wait_for_feedback(RESUME_WITHIN)
-                    .is_ok()
+                })
+                .unwrap_or(ResumeProbe {
+                    resumed_after: None,
+                    waited: Duration::ZERO,
+                    reads: 0,
+                    samples: 0,
+                    last: "could not open the bus".into(),
                 });
             host += &format!(
-                "; {}; {}",
+                "; {}; {}; {}",
                 seen.brief(feedback.period()),
-                stale_verdict(seen.loop_side(&out.timing), resumed)
+                stale_verdict(seen.loop_side(&out.timing), probe.resumed_after.is_some()),
+                probe.brief()
             );
         }
         match (out.safety, out.estop_reason) {
@@ -1781,8 +1860,102 @@ mod retry_tests {
             !seen(0).loop_side(&idle),
             "read promptly, nothing late: the sim side"
         );
-        assert!(seen(2).loop_side(&idle), "a frame waited 2 ms to be read");
+        assert!(
+            !seen(2).loop_side(&idle),
+            "a frame waited 2 ms to be read, but no read was recorded as quiet"
+        );
         assert!(seen(0).loop_side(&stalled), "the runner stalled");
+    }
+
+    #[test]
+    fn a_socket_wait_blames_the_loop_only_when_feedback_was_quiet_at_the_last_read() {
+        let now = std::time::Instant::now();
+        let seen = |quiet_us: u64, wait_us: u64| Seen {
+            read_at: Some(now),
+            feedback_at: now.checked_sub(Duration::from_micros(quiet_us)),
+            backlog_max: Duration::from_micros(wait_us),
+            ..Seen::default()
+        };
+        let idle = crate::stats::StatsSummary {
+            wake_max_all_us: 22.0,
+            ..Default::default()
+        };
+        // Job 155273169760 run 3: a 1.4 ms socket wait, feedback 0.0 ms old at the last read, worst wake 22 us.
+        assert!(!seen(0, 1400).loop_side(&idle));
+        assert!(stale_verdict(seen(0, 1400).loop_side(&idle), false).contains("drive sim/bus side"));
+        // A true loop-side stall: the wait is at least 1 ms and feedback was stale at the last read.
+        assert!(seen(3000, 3200).loop_side(&idle));
+        assert!(
+            stale_verdict(seen(3000, 3200).loop_side(&idle), false).contains("loop/runner side")
+        );
+    }
+
+    struct Scripted(std::vec::IntoIter<Result<(), &'static str>>);
+
+    impl SensorInput<1> for Scripted {
+        fn read(&mut self) -> Result<Sample<1>, IoError> {
+            match self.0.next() {
+                Some(Ok(())) => Ok(Sample {
+                    values: [0.0],
+                    velocities: [0.0],
+                    captured_at: Instant::now(),
+                    sequence: 1,
+                    torques: [0.0],
+                }),
+                Some(Err(kind)) => Err(IoError { kind }),
+                None => Err(IoError {
+                    kind: "no CAN feedback yet",
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn the_resume_probe_reports_when_feedback_came_back_or_that_it_never_did() {
+        let scripted = |reads: Vec<Result<(), &'static str>>| Scripted(reads.into_iter());
+        let back = resume_probe(
+            &mut scripted(vec![
+                Err("no CAN feedback yet"),
+                Err("no CAN feedback yet"),
+                Ok(()),
+            ]),
+            Duration::from_millis(100),
+        );
+        assert!(back.resumed_after.is_some());
+        assert_eq!((back.reads, back.samples), (3, 1));
+        let text = back.brief();
+        assert!(
+            text.starts_with("resume probe: resumed_after_ms "),
+            "{text}"
+        );
+        assert!(
+            text.contains("3 read(s), 1 with a sample, last read: feedback"),
+            "{text}"
+        );
+
+        let silent = resume_probe(&mut scripted(vec![]), Duration::from_millis(5));
+        assert!(silent.resumed_after.is_none());
+        assert!(silent.waited >= Duration::from_millis(5));
+        assert_eq!(silent.samples, 0);
+        let text = silent.brief();
+        assert!(
+            text.starts_with("resume probe: not resumed, waited_ms "),
+            "{text}"
+        );
+        assert!(text.ends_with("last read: no CAN feedback yet"), "{text}");
+        // The probe text never carries the retry tag, so the retry decision stays with stale_verdict.
+        assert!(!text.contains(SENSOR_STALL));
+
+        let broken = resume_probe(
+            &mut scripted(vec![Err("bus down")]),
+            Duration::from_millis(100),
+        );
+        assert!(broken.resumed_after.is_none());
+        assert!(
+            broken.brief().ends_with("last read: read error: bus down"),
+            "{}",
+            broken.brief()
+        );
     }
 
     #[test]
@@ -1816,8 +1989,8 @@ mod retry_tests {
             "a frame waited 8 ms in the socket, long enough to explain 7 ms of quiet"
         );
         assert!(
-            seen(0, 2).loop_side(&idle),
-            "fresh feedback read after a 2 ms wait is still the loop's lag"
+            !seen(0, 2).loop_side(&idle),
+            "fresh feedback at the last read: an earlier 2 ms wait does not explain the stop"
         );
     }
 
