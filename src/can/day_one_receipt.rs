@@ -217,6 +217,19 @@ pub fn classify_receipt(receipt: &Value, readiness: &Value) -> ReceiptVerdict {
     )
 }
 
+/// Checks a healthy-bus run's exit code against its receipt verdict: Ok needs exit 0, runner timing noise needs exit 1 (returns its detail so the caller can log it), and any real failure is an error naming why and the exit code.
+pub fn check_healthy_exit(code: i32, verdict: &ReceiptVerdict) -> Result<Option<String>, String> {
+    match verdict {
+        ReceiptVerdict::Ok if code == 0 => Ok(None),
+        ReceiptVerdict::Ok => Err(format!("receipt ok but exit {code}, expected 0")),
+        ReceiptVerdict::RunnerTimingNoise(detail) if code == 1 => Ok(Some(detail.clone())),
+        ReceiptVerdict::RunnerTimingNoise(detail) => Err(format!(
+            "receipt ok false only from readiness loop timing ({detail}) but exit {code}, expected 1"
+        )),
+        ReceiptVerdict::Failed(why) => Err(format!("receipt failed: {why}; exit {code}")),
+    }
+}
+
 #[cfg(test)]
 mod receipt_verdict_tests {
     use super::*;
@@ -310,5 +323,32 @@ mod receipt_verdict_tests {
             ),
             "fail with no failed check named"
         );
+    }
+}
+
+#[cfg(test)]
+mod healthy_exit_tests {
+    use super::*;
+
+    #[test]
+    fn a_healthy_bus_exit_code_must_match_the_receipt_verdict() {
+        let noise =
+            ReceiptVerdict::RunnerTimingNoise("25 of 1000 idle 1 kHz wakes over 10 us late".into());
+        let failed = ReceiptVerdict::Failed("bus 0 exit 1".into());
+        assert_eq!(check_healthy_exit(0, &ReceiptVerdict::Ok), Ok(None));
+        assert!(check_healthy_exit(1, &ReceiptVerdict::Ok).is_err());
+        assert_eq!(
+            check_healthy_exit(1, &noise),
+            Ok(Some("25 of 1000 idle 1 kHz wakes over 10 us late".into()))
+        );
+        assert!(check_healthy_exit(2, &noise).is_err());
+        assert!(check_healthy_exit(0, &noise).is_err());
+        for code in [0, 1] {
+            let e = check_healthy_exit(code, &failed).unwrap_err();
+            assert!(
+                e.contains("bus 0 exit 1") && e.contains(&format!("exit {code}")),
+                "{e}"
+            );
+        }
     }
 }
