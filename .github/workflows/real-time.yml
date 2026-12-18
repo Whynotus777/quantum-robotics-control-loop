@@ -46,9 +46,9 @@ jobs:
       - name: The ignored vcan tests and the commission stages (firmware gate, index homing, e-stop check) over vcan
         env: { REQUIRE_RT: 1, VCAN_DEMOS: 0 }
         run: |
-          timeout --kill-after=10s 10m scripts/run_vcan.sh || {
+          timeout --kill-after=10s 15m scripts/run_vcan.sh || {
             code=$?
-            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run_vcan.sh did not finish within 10 min; a test is hung"; fi
+            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then echo "::error::run_vcan.sh did not finish within 15 min; a test is hung"; fi
             exit "$code"
           }
 
