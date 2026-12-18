@@ -1,13 +1,30 @@
-//! Queries ODrive hardware health (firmware, decoded errors, bus voltage/current, FET/motor temperatures) as text or control.odrive_diag/1 JSON, and sends guarded SaveConfiguration or ClearErrors frames.
+//! Queries ODrive hardware health (firmware, decoded errors, bus voltage/current, FET/motor temperatures) as text, control.odrive_diag/1 JSON, or --watch NDJSON streams, and sends guarded SaveConfiguration or ClearErrors frames.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use quantum_control_core::can::odrive_diag::{
     clear_errors, plan, plan_clear_errors, plan_save_config, render, render_json, save_config,
-    snapshot, DiagConfig, Thresholds,
+    snapshot, watch, DiagConfig, Thresholds, WatchOptions,
 };
 use quantum_control_core::can::socket::{RxFilter, SocketBus};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn sleep_interruptible(mut left: Duration) {
+    let step = Duration::from_millis(50);
+    while !left.is_zero() && !STOP.load(Ordering::Relaxed) {
+        let chunk = left.min(step);
+        std::thread::sleep(chunk);
+        left = left.saturating_sub(chunk);
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,7 +36,7 @@ fn main() {
     };
     let has = |name: &str| args.iter().any(|a| a == name);
     let Some(iface) = flag("--can") else {
-        eprintln!("usage: odrive_diag --can IFACE --nodes 1,2,3 [--window-ms 500] [--min-vbus V] [--max-vbus V] [--max-fet-c C] [--max-motor-c C] [--report json] [--dry-run]");
+        eprintln!("usage: odrive_diag --can IFACE --nodes 1,2,3 [--window-ms 500] [--min-vbus V] [--max-vbus V] [--max-fet-c C] [--max-motor-c C] [--report json] [--watch [--interval-ms 1000] [--count N]] [--dry-run]");
         eprintln!("       odrive_diag --can IFACE --save-config NODE [--dry-run | --confirm]");
         eprintln!("       odrive_diag --can IFACE --clear-errors NODE [--dry-run | --confirm]");
         std::process::exit(2);
@@ -111,12 +128,52 @@ fn main() {
             max_motor_c: f32_flag("--max-motor-c"),
         },
     };
+    let interval_ms: u64 = flag("--interval-ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let count: Option<u64> = match flag("--count") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("invalid --count (must be >= 1): {raw}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     if has("--dry-run") {
         print!("{}", plan(&iface, &cfg));
+        if has("--watch") {
+            println!("watch: NDJSON control.odrive_diag/1 every {interval_ms} ms, count={count:?}");
+        }
         return;
     }
     let mut bus = SocketBus::open(&iface, &[RxFilter { id: 0, mask: 0 }])
         .unwrap_or_else(|e| panic!("open {iface}: {e}"));
+    if has("--watch") {
+        // SAFETY: on_sigint only performs an atomic store to a static AtomicBool.
+        unsafe {
+            libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
+        }
+        let stdout = io::stdout();
+        let summary = watch(
+            &mut bus,
+            &iface,
+            &cfg,
+            WatchOptions {
+                interval: Duration::from_millis(interval_ms),
+                count,
+            },
+            &STOP,
+            stdout.lock(),
+            sleep_interruptible,
+        )
+        .expect("watch");
+        if summary.unhealthy > 0 {
+            std::process::exit(1);
+        }
+        return;
+    }
     let report = snapshot(&mut bus, &iface, &cfg).expect("bus");
     if flag("--report").as_deref() == Some("json") {
         println!("{}", render_json(&report));

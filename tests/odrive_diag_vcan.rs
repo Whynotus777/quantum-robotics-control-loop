@@ -95,6 +95,28 @@ fn the_cli_snapshots_health_flags_faults_and_sends_confirmed_save_config() {
     assert_eq!(v["healthy"], true);
     assert_eq!(v["nodes"][0]["bus_voltage_v"], 48.0);
 
+    let (out, code) = cli(&[
+        "--can",
+        &i,
+        "--nodes",
+        "1",
+        "--window-ms",
+        "100",
+        "--watch",
+        "--interval-ms",
+        "120",
+        "--count",
+        "3",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    for line in lines {
+        let v: serde_json::Value = serde_json::from_str(line).expect("valid ndjson");
+        assert_eq!(v["schema"], "control.odrive_diag/1");
+        assert_eq!(v["healthy"], true);
+    }
+
     error_bits.store(0x200, Ordering::SeqCst);
     let (out, code) = cli(&["--can", &i, "--nodes", "1", "--window-ms", "250"]);
     assert_eq!(code, 1, "{out}");

@@ -1,6 +1,8 @@
 //! Captures a schema-versioned (control.odrive_diag/1) hardware health snapshot of ODrives on a CAN bus—firmware, errors, bus voltage/current, FET/motor temperature, Iq and encoder estimates—and guards SaveConfiguration/ClearErrors frames for bring-up.
 
 use std::fmt::Write as _;
+use std::io::Write as IoWrite;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::odrive::{
@@ -392,4 +394,66 @@ pub fn clear_errors<B: FrameBus>(
         }
         Err(why) => Ok(Err(why)),
     }
+}
+
+/// Cadence and optional sample limit for `watch`.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchOptions {
+    pub interval: Duration,
+    pub count: Option<u64>,
+}
+
+/// Outcome of a `--watch` NDJSON telemetry stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchSummary {
+    pub samples: u64,
+    pub unhealthy: u64,
+}
+
+/// Streams `control.odrive_diag/1` NDJSON lines every `opts.interval` until `opts.count` samples are emitted or `stop` is set.
+pub fn watch<B, W, F>(
+    bus: &mut B,
+    interface: &str,
+    cfg: &DiagConfig,
+    opts: WatchOptions,
+    stop: &AtomicBool,
+    mut out: W,
+    mut sleep: F,
+) -> Result<WatchSummary, IoError>
+where
+    B: FrameBus,
+    W: IoWrite,
+    F: FnMut(Duration),
+{
+    let mut summary = WatchSummary {
+        samples: 0,
+        unhealthy: 0,
+    };
+    while !stop.load(Ordering::Relaxed) {
+        if opts.count.is_some_and(|n| summary.samples >= n) {
+            break;
+        }
+        let started = bus.now();
+        let report = snapshot(bus, interface, cfg)?;
+        if !report.healthy() {
+            summary.unhealthy += 1;
+        }
+        summary.samples += 1;
+        if writeln!(out, "{}", render_json(&report))
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            return Err(IoError {
+                kind: "odrive_diag output write failed",
+            });
+        }
+        if stop.load(Ordering::Relaxed) || opts.count.is_some_and(|n| summary.samples >= n) {
+            break;
+        }
+        let elapsed = bus.now().saturating_duration_since(started);
+        if let Some(wait) = opts.interval.checked_sub(elapsed).filter(|d| !d.is_zero()) {
+            sleep(wait);
+        }
+    }
+    Ok(summary)
 }

@@ -1,4 +1,4 @@
-//! The day-one bring-up script's dry run: it prints each step in order, refuses unknown options, and sends nothing (it needs no CAN interface, and a dry run that touched one would fail here).
+//! The day-one bring-up script's dry run: it prints each step in order (including the odrive_diag snapshot plan), refuses unknown options, and sends nothing (it needs no CAN interface, and a dry run that touched one would fail here).
 
 use std::process::Command;
 
@@ -22,35 +22,30 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
         "== build",
         "== 1. bus up",
         "== 2. drives on the bus",
-        "== 3. what readiness",
-        "== 4. readiness",
+        "== 3. power, thermal and error snapshot",
+        "== 4. what readiness",
+        "== 5. readiness",
     ];
     let mut at = 0;
     for s in steps {
-        at += out[at..].find(s).unwrap_or_else(|| {
-            panic!(
-                "missing or out of order: {s}
-{out}"
-            )
-        });
+        at += out[at..]
+            .find(s)
+            .unwrap_or_else(|| panic!("missing or out of order: {s}\n{out}"));
     }
     for want in [
         "ip link set can0 type can bitrate 1000000",
         "odrive_address enumerate",
         "DRY RUN: would send id 0x7e6",
+        "odrive_diag plan for can0 (dry run",
+        "odrive_diag --can can0 --nodes 1,2,3 --report json",
         "readiness plan for can0 (dry run",
         "dry run only: nothing was sent",
     ] {
-        assert!(
-            out.contains(want),
-            "missing {want:?}
-{out}"
-        );
+        assert!(out.contains(want), "missing {want:?}\n{out}");
     }
     assert!(
         out.contains("no --yes: nothing moves"),
-        "the dry run offers motion
-{out}"
+        "the dry run offers motion\n{out}"
     );
 }
 

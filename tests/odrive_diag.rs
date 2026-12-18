@@ -1,6 +1,7 @@
 //! Unit tests for odrive_diag against a simulated bus: healthy snapshot, faulted drive (undervoltage, overtemp, decoded error bits), missing node, control.odrive_diag/1 JSON schema, and guarded SaveConfiguration/ClearErrors.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use quantum_control_core::can::odrive::{
@@ -8,7 +9,8 @@ use quantum_control_core::can::odrive::{
     encode_temperature, encode_version, AxisState,
 };
 use quantum_control_core::can::odrive_diag::{
-    clear_errors, plan, render, render_json, save_config, snapshot, DiagConfig, Thresholds, SCHEMA,
+    clear_errors, plan, render, render_json, save_config, snapshot, watch, DiagConfig, Thresholds,
+    WatchOptions, WatchSummary, SCHEMA,
 };
 use quantum_control_core::can::{Frame, FrameBus};
 use quantum_control_core::traits::IoError;
@@ -54,9 +56,12 @@ impl FrameBus for Bus {
         let cmd = f.id & 0x1F;
         if let Some(d) = self.drives.iter().find(|d| d.node == node) {
             match cmd {
-                0x00 => self
-                    .out
-                    .push_back(encode_version(d.node, [4, 4, 58], d.fw, 0)),
+                0x00 => {
+                    self.out
+                        .push_back(encode_heartbeat(d.node, d.error, AxisState::Idle));
+                    self.out
+                        .push_back(encode_version(d.node, [4, 4, 58], d.fw, 0));
+                }
                 0x03 => self.out.push_back(encode_error(d.node, d.error, 0)),
                 0x15 => self
                     .out
@@ -169,4 +174,88 @@ fn dry_run_plan_and_guarded_actions_behave_safely() {
     assert_eq!(bus.sent.len(), 2);
     assert_eq!((bus.sent[0].id, bus.sent[0].data[0]), ((2 << 5) | 0x16, 1));
     assert_eq!((bus.sent[1].id, bus.sent[1].len), ((2 << 5) | 0x18, 0));
+}
+
+#[test]
+fn watch_streams_count_ndjson_lines_and_tracks_unhealthy_samples() {
+    let mut bus = Bus::new(vec![FakeDrive {
+        node: 1,
+        fw: [0, 6, 12],
+        error: 0,
+        vbus: 48.0,
+        ibus: 0.4,
+        fet_c: 35.0,
+        motor_c: 39.0,
+    }]);
+    let cfg = DiagConfig::new(vec![1]);
+    let stop = AtomicBool::new(false);
+    let mut buf = Vec::new();
+    let mut sleeps = 0u32;
+    let summary = watch(
+        &mut bus,
+        "can0",
+        &cfg,
+        WatchOptions {
+            interval: Duration::from_millis(200),
+            count: Some(3),
+        },
+        &stop,
+        &mut buf,
+        |_| sleeps += 1,
+    )
+    .unwrap();
+    assert_eq!(
+        summary,
+        WatchSummary {
+            samples: 3,
+            unhealthy: 0
+        }
+    );
+    let text = String::from_utf8(buf).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for line in lines {
+        let v: serde_json::Value = serde_json::from_str(line).expect("ndjson line");
+        assert_eq!(v["schema"], SCHEMA);
+        assert_eq!(v["healthy"], true);
+    }
+    let _ = sleeps;
+}
+
+#[test]
+fn watch_stops_early_when_stop_flag_is_set() {
+    let mut bus = Bus::new(vec![FakeDrive {
+        node: 1,
+        fw: [0, 6, 12],
+        error: 0x200,
+        vbus: 48.0,
+        ibus: 0.4,
+        fet_c: 35.0,
+        motor_c: 39.0,
+    }]);
+    let cfg = DiagConfig::new(vec![1]);
+    let stop = AtomicBool::new(false);
+    let mut buf = Vec::new();
+    let summary = watch(
+        &mut bus,
+        "can0",
+        &cfg,
+        WatchOptions {
+            interval: Duration::from_millis(1000),
+            count: Some(10),
+        },
+        &stop,
+        &mut buf,
+        |_| stop.store(true, Ordering::Relaxed),
+    )
+    .unwrap();
+    assert_eq!(
+        summary,
+        WatchSummary {
+            samples: 1,
+            unhealthy: 1
+        }
+    );
+    let text = String::from_utf8(buf).unwrap();
+    assert_eq!(text.lines().count(), 1);
 }
