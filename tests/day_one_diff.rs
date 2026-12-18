@@ -196,7 +196,7 @@ fn run_verdicts_classify_each_side_in_json_and_human_output() {
     let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
         "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
     let ok = archived(&root, "ok", true, "not_ready", &[], Some(pass));
-    let timing_only = archived(&root, "timing", false, "fail", &[], Some(timing));
+    let timing_only = archived(&root, "timing", false, "fail", &[], Some(timing.clone()));
     let hardware = archived(
         &root,
         "hardware",
@@ -250,5 +250,82 @@ fn run_verdicts_classify_each_side_in_json_and_human_output() {
     assert_eq!(code, 1);
     let (_, code) = diff_cli(&hardware, &ok, &[]);
     assert_eq!(code, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fail_on_hardware_ignores_a_timing_only_after_run_and_fails_joint_or_hardware_failures() {
+    let root =
+        std::env::temp_dir().join(format!("qrcl_day_one_diff_fail_on_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let pass = json!([{"name": "loop timing against the preflight thresholds", "status": "pass", "detail": "fine"}]);
+    let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
+        "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
+    let other =
+        json!([{"name": "encoder feedback rate and age", "status": "fail", "detail": "slow"}]);
+    let ok = archived(&root, "ok", true, "not_ready", &[], Some(pass));
+    let timing_only = archived(&root, "timing", false, "fail", &[], Some(timing.clone()));
+    let hw_receipt = archived(&root, "hw_receipt", false, "fail", &[], Some(other));
+    let joint = archived(
+        &root,
+        "joint",
+        false,
+        "not_ready",
+        &[("rmd", 3, "no_response")],
+        None,
+    );
+
+    // (after, any exit, hardware exit, after_verdict)
+    let cases = [
+        (&ok, 0, 0, "ok"),
+        (&timing_only, 1, 0, "timing_only"),
+        (&hw_receipt, 1, 1, "hardware_failure"),
+        (&joint, 1, 1, "hardware_failure"),
+    ];
+    for (after, any_code, hw_code, verdict) in cases {
+        for (extra, mode, code) in [
+            (vec!["--json"], "any", any_code),
+            (vec!["--json", "--fail-on", "any"], "any", any_code),
+            (vec!["--json", "--fail-on", "hardware"], "hardware", hw_code),
+        ] {
+            let (out, got) = diff_cli(&ok, after, &extra);
+            let d: Value =
+                serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+            assert_eq!(got, code, "{extra:?}: {d}");
+            assert_eq!(d["fail_on"], mode, "{d}");
+            assert_eq!(d["after_verdict"], verdict, "{d}");
+            assert_eq!(d["regressed"], any_code == 1, "{d}");
+            assert_eq!(d.get("exit_code").is_some(), mode == "hardware", "{d}");
+            if mode == "hardware" {
+                assert_eq!(d["exit_code"], code, "{d}");
+            }
+        }
+        let (human, got) = diff_cli(&ok, after, &["--fail-on", "hardware"]);
+        assert_eq!(got, hw_code, "{human}");
+        assert_eq!(
+            human.contains("fail-on hardware: the current run failed only on runner loop timing"),
+            verdict == "timing_only" && hw_code == 0,
+            "{human}"
+        );
+        let (human, got) = diff_cli(&ok, after, &[]);
+        assert_eq!(got, any_code, "{human}");
+        assert!(!human.contains("fail-on hardware"), "{human}");
+    }
+    // A timing-only after run that also has a joint regression still fails under hardware.
+    let timing_joint = archived(
+        &root,
+        "timing_joint",
+        false,
+        "fail",
+        &[("rmd", 3, "no_response")],
+        Some(timing),
+    );
+    let (_, code) = diff_cli(&ok, &timing_joint, &["--fail-on", "hardware"]);
+    assert_eq!(code, 1);
+    for bad in [&["--fail-on", "sometimes"][..], &["--fail-on"][..]] {
+        let (out, code) = diff_cli(&ok, &ok, bad);
+        assert_eq!(code, 2, "{bad:?}: {out}");
+        assert!(out.contains("--fail-on needs any or hardware"), "{out}");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

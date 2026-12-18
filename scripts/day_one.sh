@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; FAIL_ON=any; KEEP=""
+IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; FAIL_ON=any; DIFF_FAIL_ON=any; KEEP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
@@ -18,6 +18,7 @@ while [ $# -gt 0 ]; do
     --baseline) BASELINE="$2"; shift 2 ;;
     --history) [ $# -ge 2 ] || { echo "--history needs a directory" >&2; exit 64; }; HISTORY="$2"; shift 2 ;;
     --trend-fail) TREND_FAIL=1; shift ;;
+    --diff-fail-on) [ $# -ge 2 ] || { echo "--diff-fail-on needs any or hardware" >&2; exit 64; }; DIFF_FAIL_ON="$2"; shift 2 ;;
     --trend-fail-on) [ $# -ge 2 ] || { echo "--trend-fail-on needs any or hardware" >&2; exit 64; }; FAIL_ON="$2"; shift 2 ;;
     --history-keep) [ $# -ge 2 ] || { echo "--history-keep needs a positive integer" >&2; exit 64; }; KEEP="$2"; shift 2 ;;
     --live) LIVE=1; shift ;;
@@ -32,6 +33,8 @@ done
 [ -z "$HISTORY" ] || [ ! -e "$HISTORY" ] || [ -d "$HISTORY" ] || { echo "history $HISTORY is not a directory" >&2; exit 64; }
 case "$FAIL_ON" in any|hardware) ;; *) echo "--trend-fail-on needs any or hardware, got $FAIL_ON" >&2; exit 64 ;; esac
 [ "$FAIL_ON" = any ] || [ "$TREND_FAIL" = 1 ] || { echo "--trend-fail-on needs --trend-fail" >&2; exit 64; }
+case "$DIFF_FAIL_ON" in any|hardware) ;; *) echo "--diff-fail-on needs any or hardware, got $DIFF_FAIL_ON" >&2; exit 64 ;; esac
+[ "$DIFF_FAIL_ON" = any ] || [ -n "$BASELINE" ] || { echo "--diff-fail-on needs --baseline PREV_SUMMARY_JSON" >&2; exit 64; }
 VENDORS="$(awk '$1=="joint" { print $3 }' "$LAYOUT" | sort -u | tr '\n' ' ')"
 BUSES="$(awk '$1=="bus" { print $2 }' "$LAYOUT" | tr '\n' ' ')"
 step() { echo; echo "== $*"; }
@@ -47,8 +50,8 @@ receipt() {
 # With --baseline, compares this receipt with the earlier one: writes $OUT/diff.json, prints each regression, and fails the run on a regression (1) or an unreadable baseline (2).
 compare() {
   local code=0
-  "$DIFF" "$BASELINE" "$OUT/summary.json" --json > "$OUT/diff.json" || code=$?
-  "$DIFF" "$BASELINE" "$OUT/summary.json" | grep -E '^(REGRESSED|NO REGRESSION)' | sed "s|^|baseline $BASELINE: |" || true
+  "$DIFF" "$BASELINE" "$OUT/summary.json" --fail-on "$DIFF_FAIL_ON" --json > "$OUT/diff.json" || code=$?
+  "$DIFF" "$BASELINE" "$OUT/summary.json" --fail-on "$DIFF_FAIL_ON" | grep -E '^(REGRESSED|NO REGRESSION)' | sed "s|^|baseline $BASELINE: |" || true
   echo "saved $OUT/diff.json (exit $code)"
   [ "$code" = 0 ] || exit "$code"
 }

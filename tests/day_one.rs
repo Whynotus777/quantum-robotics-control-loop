@@ -536,3 +536,30 @@ fn trend_fail_on_accepts_any_or_hardware_only_together_with_trend_fail() {
         assert_eq!(code, 0, "{ok}: {out}");
     }
 }
+
+#[test]
+fn diff_fail_on_accepts_any_or_hardware_only_together_with_baseline() {
+    let base_path = std::env::temp_dir().join(format!(
+        "qrcl_diff_fail_on_base_{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&base_path, "{}").unwrap();
+    let base = base_path.to_str().unwrap().to_string();
+    for bad in ["sometimes", ""] {
+        let (out, code) = day_one(&["--baseline", base.as_str(), "--diff-fail-on", bad]);
+        assert_eq!(code, 64, "{bad}: {out}");
+        assert!(
+            out.contains("--diff-fail-on needs any or hardware"),
+            "{out}"
+        );
+    }
+    let (out, code) = day_one(&["--baseline", base.as_str(), "--diff-fail-on"]);
+    assert_eq!(code, 64, "{out}");
+    let (out, code) = day_one(&["--diff-fail-on", "hardware"]);
+    assert_eq!(code, 64, "{out}");
+    assert!(out.contains("--diff-fail-on needs --baseline"), "{out}");
+    for ok in ["any", "hardware"] {
+        let (out, code) = day_one(&["--baseline", base.as_str(), "--diff-fail-on", ok]);
+        assert_eq!(code, 0, "{ok}: {out}");
+    }
+}

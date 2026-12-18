@@ -171,6 +171,50 @@ pub fn diff(before: &Value, after: &Value) -> Value {
     })
 }
 
+/// Which failures make the diff exit 1: Any keeps the regression verdict; Hardware exits 1 on a joint regression or an after run whose verdict is hardware_failure, while an after run that failed only on runner loop timing (and has no joint regression) is non-fatal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FailOn {
+    Any,
+    Hardware,
+}
+
+/// Parses --fail-on: any or hardware.
+pub fn parse_fail_on(v: &str) -> Result<FailOn, String> {
+    match v {
+        "any" => Ok(FailOn::Any),
+        "hardware" => Ok(FailOn::Hardware),
+        _ => Err(format!("--fail-on needs any or hardware, got {v:?}")),
+    }
+}
+
+/// Records fail_on, and for hardware the exit_code it implies; regressed and the exit code under any are unchanged.
+pub fn apply_fail_on(mut d: Value, fail_on: FailOn) -> Value {
+    let joint_regression = d["regressions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["kind"] == "joint");
+    let fail = match fail_on {
+        FailOn::Any => d["regressed"] == true,
+        FailOn::Hardware => joint_regression || d["after_verdict"] == "hardware_failure",
+    };
+    d["fail_on"] = json!(match fail_on {
+        FailOn::Any => "any",
+        FailOn::Hardware => "hardware",
+    });
+    if fail_on == FailOn::Hardware {
+        d["exit_code"] = json!(u8::from(fail));
+    }
+    d
+}
+
+/// The exit code for a diff that went through apply_fail_on.
+pub fn exit_code(d: &Value) -> i32 {
+    d["exit_code"]
+        .as_i64()
+        .unwrap_or(i64::from(d["regressed"] == true)) as i32
+}
+
 /// The diff as an operator summary: one line per regression and recovery, then the verdict.
 pub fn render(d: &Value) -> String {
     let line = |tag: &str, e: &Value| match e["kind"].as_str() {
@@ -216,6 +260,9 @@ pub fn render(d: &Value) -> String {
     );
     if vb != "ok" || va != "ok" {
         out += &format!("run verdict: {vb} -> {va}\n");
+    }
+    if d["fail_on"] == "hardware" && d["after_verdict"] == "timing_only" && exit_code(d) == 0 {
+        out += "fail-on hardware: the current run failed only on runner loop timing, not counted as a failure\n";
     }
     out += if d["regressed"] == true {
         "REGRESSED: the current bring-up is worse than the baseline\n"
