@@ -1,5 +1,6 @@
 //! One-command commissioning of a new bus: scan, firmware check, configure with read-back, operator confirm, a low-torque jog of each joint, a host-silence test that the drive quick-stops and a coordinated safe-stop drill, written as a schema-versioned JSON report whose verdict maps to exit status 0 (pass), 1 (fail) or 2 (refused).
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -148,6 +149,8 @@ pub struct JointResult {
     pub id: u8,
     pub status: Status,
     pub detail: String,
+    /// Longest wait (us) of the slowest cycle over this joint's jog attempts; None for a joint that was not jogged or whose jog never started its loop.
+    pub worst_wait_us: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +159,8 @@ pub struct Stage {
     pub status: Status,
     pub detail: String,
     pub joints: Vec<JointResult>,
+    /// The longest joint [JointResult::worst_wait_us] of this stage; None when no joint recorded one.
+    pub worst_wait_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,21 +312,37 @@ fn stage_json(s: &Stage) -> String {
         .iter()
         .map(|j| {
             format!(
-                r#"{{"joint":{},"id":{},"status":"{}","detail":{}}}"#,
+                r#"{{"joint":{},"id":{},"status":"{}","detail":{}{}}}"#,
                 j.joint,
                 j.id,
                 j.status.name(),
-                quote(&j.detail)
+                quote(&j.detail),
+                wait_json(j.worst_wait_us)
             )
         })
         .collect();
     format!(
-        r#"{{"stage":"{}","status":"{}","detail":{},"joints":[{}]}}"#,
+        r#"{{"stage":"{}","status":"{}","detail":{},"joints":[{}]{}}}"#,
         s.name,
         s.status.name(),
         quote(&s.detail),
-        joints.join(",")
+        joints.join(","),
+        wait_json(s.worst_wait_us)
     )
+}
+
+/// The optional 'worst_wait_us' member, left out when nothing was recorded so a stage that never jogged keeps its old shape.
+fn wait_json(worst_wait_us: Option<u64>) -> String {
+    worst_wait_us.map_or(String::new(), |w| format!(r#","worst_wait_us":{w}"#))
+}
+
+/// The 'worst_wait_us' of the named stage in a commission report (control.commission/1), or None when the report is older and has no such field or the stage recorded none.
+pub fn stage_worst_wait_us(report: &serde_json::Value, stage: &str) -> Option<u64> {
+    report["stages"]
+        .as_array()?
+        .iter()
+        .find(|s| s["stage"] == stage)?["worst_wait_us"]
+        .as_u64()
 }
 
 fn stage(name: &'static str, status: Status, detail: impl Into<String>) -> Stage {
@@ -330,6 +351,7 @@ fn stage(name: &'static str, status: Status, detail: impl Into<String>) -> Stage
         status,
         detail: detail.into(),
         joints: Vec::new(),
+        worst_wait_us: None,
     }
 }
 
@@ -349,6 +371,7 @@ fn per_joint(name: &'static str, joints: Vec<JointResult>) -> Stage {
         name,
         status,
         detail: format!("{} of {} joints pass", joints.len() - bad, joints.len()),
+        worst_wait_us: joints.iter().filter_map(|j| j.worst_wait_us).max(),
         joints,
     }
 }
@@ -363,6 +386,7 @@ fn result(j: usize, joint: &Joint, outcome: Result<String, String>) -> JointResu
         id: joint.id,
         status,
         detail,
+        worst_wait_us: None,
     }
 }
 
@@ -784,6 +808,16 @@ impl<S: SensorInput<1>> SensorInput<1> for DecelGuard<S> {
     }
 }
 
+thread_local! {
+    /// The longest worst-cycle wait (us) over the attempts of the jog running on this thread.
+    static JOG_WAIT_US: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Keeps the longest worst-cycle wait this thread's jog has seen.
+fn note_jog_wait(wait_us: u64) {
+    JOG_WAIT_US.with(|w| w.set(Some(w.get().map_or(wait_us, |m| m.max(wait_us)))));
+}
+
 struct Jog<'a, S: Site> {
     site: &'a S,
     opts: &'a Options,
@@ -793,6 +827,7 @@ impl<S: Site> Visit<1> for Jog<'_, S> {
     /// A jog the host's own scheduling stopped (a missed deadline, not a drive fault) is run again after a pause, up to [JOG_ATTEMPTS] times, so one burst of host load does not fail a healthy drive, and the report says which attempt passed. Where SCHED_FIFO is not granted every missed-deadline stop is retried; where it is, only one whose timing shows a runner stall ([retry_jog]), so a controller-side miss still fails the jog.
     fn visit<C: JointCodec + Clone>(&self, codec: C, pre: Vec<Frame>) -> Result<String, String> {
         let clock = self.site.clock();
+        JOG_WAIT_US.with(|w| w.set(None));
         let mut result = self.attempt(codec.clone(), &pre);
         // Every failed attempt is printed, retried or not, so a CI log explains a stop the retry then hid.
         let report = |n: usize, r: &Result<String, String>| {
@@ -926,6 +961,7 @@ impl<S: Site> Jog<'_, S> {
                 )
             );
         }
+        note_jog_wait(crate::phase::summary().worst_wait_us());
         let decel = f64::from_bits(worst.load(Relaxed));
         let moved = format!(
             "moved {:.3} rad at most inside a {} rad window, decel {decel:.2} against {} rad/s^2",
@@ -1727,7 +1763,11 @@ pub fn run<S: Site>(
     let jogs = joints
         .iter()
         .enumerate()
-        .map(|(i, j)| result(i, j, dispatch::<_, 1>(&[*j], &jog)))
+        .map(|(i, j)| {
+            let mut r = result(i, j, dispatch::<_, 1>(&[*j], &jog));
+            r.worst_wait_us = JOG_WAIT_US.with(Cell::get);
+            r
+        })
         .collect();
     report.stages.push(per_joint("jog", jogs));
 
@@ -1746,6 +1786,7 @@ pub fn run<S: Site>(
                     joint: i,
                     id: j.id,
                     status: Status::Unsupported,
+                    worst_wait_us: None,
                     detail:
                         "no host-silence reaction this crate can configure or observe on this drive (give the build's flat_endpoints.json to set the ODrive watchdog)"
                             .into(),
@@ -2147,5 +2188,30 @@ mod wait_note_tests {
         assert!(late.contains("a timed-out wait woke late"), "{late}");
         let short = wait_note(556, 96.0);
         assert!(short.contains("a timed-out wait woke late"), "{short}");
+    }
+}
+
+#[cfg(test)]
+mod worst_wait_json_tests {
+    use super::{note_jog_wait, stage_worst_wait_us, JOG_WAIT_US};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_new_report_gives_the_jog_stages_worst_wait_and_a_legacy_report_without_the_field_gives_none(
+    ) {
+        let new: serde_json::Value = serde_json::from_str(r#"{"schema":"control.commission/1","stages":[{"stage":"scan","status":"pass"},{"stage":"jog","status":"pass","worst_wait_us":6997,"joints":[{"joint":0,"worst_wait_us":6997}]}]}"#).unwrap();
+        assert_eq!(stage_worst_wait_us(&new, "jog"), Some(6997));
+        assert_eq!(stage_worst_wait_us(&new, "scan"), None);
+        let legacy: serde_json::Value = serde_json::from_str(r#"{"schema":"control.commission/1","stages":[{"stage":"jog","status":"fail","detail":"stopped (DeadlineMisses)","joints":[{"joint":0,"id":1,"status":"fail","detail":"stopped"}]}]}"#).unwrap();
+        assert_eq!(stage_worst_wait_us(&legacy, "jog"), None);
+        assert_eq!(stage_worst_wait_us(&legacy, "missing"), None);
+    }
+
+    #[test]
+    fn the_jog_keeps_the_longest_worst_wait_of_its_attempts() {
+        JOG_WAIT_US.with(|w| w.set(None));
+        note_jog_wait(6997);
+        note_jog_wait(558);
+        assert_eq!(JOG_WAIT_US.with(Cell::get), Some(6997));
     }
 }

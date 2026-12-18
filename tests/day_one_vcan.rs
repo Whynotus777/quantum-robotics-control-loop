@@ -403,3 +403,13 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     sim.join().unwrap();
     eprintln!("DAY_ONE_VCAN passed: healthy receipt ok true, faulted receipt ok false");
 }
+
+/// A commission report archived beside day-one receipts: the jog stage's worst_wait_us reads back from a new report, and a report written before the field existed reads as None instead of failing to parse.
+#[test]
+fn a_commission_reports_jog_worst_wait_reads_back_and_a_legacy_report_without_it_reads_as_none() {
+    use quantum_control_core::commission::stage_worst_wait_us;
+    let new: serde_json::Value = serde_json::from_str(r#"{"schema":"control.commission/1","verdict":"fail","stages":[{"stage":"jog","status":"fail","worst_wait_us":6997,"joints":[]}]}"#).unwrap();
+    assert_eq!(stage_worst_wait_us(&new, "jog"), Some(6997));
+    let legacy: serde_json::Value = serde_json::from_str(r#"{"schema":"control.commission/1","verdict":"fail","stages":[{"stage":"jog","status":"fail","detail":"stopped (DeadlineMisses)","joints":[]}]}"#).unwrap();
+    assert_eq!(stage_worst_wait_us(&legacy, "jog"), None);
+}

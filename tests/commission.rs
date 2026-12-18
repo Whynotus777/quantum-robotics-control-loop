@@ -280,3 +280,45 @@ fn the_override_lifts_the_cap_but_not_an_invalid_cap_and_a_dry_run_is_unaffected
         "a dry run moves nothing"
     );
 }
+
+#[test]
+fn the_jog_stage_and_each_jogged_joint_record_their_worst_wait_and_other_stages_do_not() {
+    let sim = SimCia402::new([1, 2, 3], [Units::new(5.0); 3]);
+    let r = commission(
+        Box::new(sim.clone()),
+        &layout("cia402", "rated=5"),
+        true,
+        false,
+    );
+    let json: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+    let jog = json["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "jog")
+        .unwrap();
+    let joints: Vec<u64> = jog["joints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| {
+            j["worst_wait_us"]
+                .as_u64()
+                .expect("jogged joint records its worst wait")
+        })
+        .collect();
+    assert_eq!(joints.len(), 3);
+    assert_eq!(
+        quantum_control_core::commission::stage_worst_wait_us(&json, "jog"),
+        joints.iter().copied().max(),
+        "{json}"
+    );
+    for s in json["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["stage"] != "jog")
+    {
+        assert!(s.get("worst_wait_us").is_none(), "{s}");
+    }
+}
