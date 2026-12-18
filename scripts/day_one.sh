@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Day-one bring-up of a real robot in one command: bus up, ODrive drives found by serial, a read-only health snapshot (odrive_diag for ODrive-only layouts, bus_diag for every vendor), readiness check, nothing moves. Default is a dry run (prints every command and frame, sends nothing); --live does the steps that only read and saves the snapshot JSON, readiness.json and a typed control.day_one/1 receipt (summary.json, written by day_one_receipt) under the artifact directory, also when a step fails.
-# Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--baseline PREV_SUMMARY_JSON] [--history DIR] [--trend-fail] [--live]
+# Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--baseline PREV_SUMMARY_JSON] [--history DIR] [--history-keep N] [--trend-fail] [--live]
 # --history DIR archives each live receipt as DIR/<UTC timestamp>-<pid>/summary.json with its bus_diag snapshots, then writes OUT/trend.json (control.day_one_trend/1) over DIR with day_one_trend and prints the trend.
 # --trend-fail (needs --history) makes a live run exit 1 when day_one_trend finds a flaky or persistently failed joint in the history, even if this run itself passed.
+# --history-keep N (needs --history) evaluates the trend over only the N most recent archived runs; older runs stay archived on disk.
 # --assign shows the node-id frame for a new drive (serial from the label or 'odrive_address enumerate'); this script never sends one, run odrive_address assign by hand.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0
+IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; KEEP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
@@ -17,12 +18,15 @@ while [ $# -gt 0 ]; do
     --baseline) BASELINE="$2"; shift 2 ;;
     --history) [ $# -ge 2 ] || { echo "--history needs a directory" >&2; exit 64; }; HISTORY="$2"; shift 2 ;;
     --trend-fail) TREND_FAIL=1; shift ;;
+    --history-keep) [ $# -ge 2 ] || { echo "--history-keep needs a positive integer" >&2; exit 64; }; KEEP="$2"; shift 2 ;;
     --live) LIVE=1; shift ;;
     *) echo "unknown option $1" >&2; exit 64 ;;
   esac
 done
 [ -f "$LAYOUT" ] || { echo "layout $LAYOUT not found" >&2; exit 64; }
 [ -z "$BASELINE" ] || [ -f "$BASELINE" ] || { echo "baseline $BASELINE not found" >&2; exit 64; }
+[ -z "$KEEP" ] || [ -n "$HISTORY" ] || { echo "--history-keep needs --history DIR" >&2; exit 64; }
+[ -z "$KEEP" ] || [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || { echo "--history-keep needs a positive integer, got $KEEP" >&2; exit 64; }
 [ "$TREND_FAIL" = 0 ] || [ -n "$HISTORY" ] || { echo "--trend-fail needs --history DIR" >&2; exit 64; }
 [ -z "$HISTORY" ] || [ ! -e "$HISTORY" ] || [ -d "$HISTORY" ] || { echo "history $HISTORY is not a directory" >&2; exit 64; }
 VENDORS="$(awk '$1=="joint" { print $3 }' "$LAYOUT" | sort -u | tr '\n' ' ')"
@@ -50,11 +54,13 @@ compare() {
 archive_and_trend() {
   local stamp run code=0
   stamp="$(sed -n 's/.*"timestamp": *"\([^"]*\)".*/\1/p' "$OUT/summary.json" | head -1 | tr -d ':-')"
-  run="$HISTORY/${stamp:-$(date -u +%Y%m%dT%H%M%SZ)}-$$"
+  run="$HISTORY/${stamp:-$(date -u +%Y%m%dT%H%M%SZ)}-$(date -u +%N)-$$"
   mkdir -p "$run" && cp "$OUT/summary.json" "$run/" && cp "$OUT"/bus_diag-bus*.json "$run/" 2>/dev/null
   echo "archived $OUT/summary.json as $run/summary.json"
-  "$TREND" "$HISTORY" --json > "$OUT/trend.json" || code=$?
-  "$TREND" "$HISTORY" || true
+  local win=()
+  [ -z "$KEEP" ] || win=(--keep "$KEEP")
+  "$TREND" "$HISTORY" "${win[@]}" --json > "$OUT/trend.json" || code=$?
+  "$TREND" "$HISTORY" "${win[@]}" || true
   echo "saved $OUT/trend.json (trend exit $code)"
   if [ "$TREND_FAIL" = 1 ] && [ "$code" = 1 ]; then
     echo "--trend-fail: the history has a flaky or persistently failed joint"
@@ -137,6 +143,7 @@ else
   echo "would write $OUT/readiness.json (control.readiness/1) and $OUT/summary.json (control.day_one/1) on --live"
   [ -z "$BASELINE" ] || echo "would write $OUT/diff.json (control.day_one_diff/1) against baseline $BASELINE on --live"
   [ -z "$HISTORY" ] || echo "would archive $OUT/summary.json into $HISTORY and write $OUT/trend.json (control.day_one_trend/1) over it on --live"
+  [ -z "$KEEP" ] || echo "the trend would cover only the $KEEP most recent archived runs in $HISTORY (--history-keep $KEEP)"
   [ "$TREND_FAIL" = 0 ] || echo "--trend-fail is armed: a live run would exit 1 if the history in $HISTORY has a flaky or persistently failed joint"
   echo "dry run only: nothing was sent. Re-run with --live to do steps 1, 2, 3 and 5."
 fi

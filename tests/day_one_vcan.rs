@@ -266,6 +266,57 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("--trend-fail: the history has"), "{out}");
 
+    let settled = dir.join("settled");
+    let (out, code) = day_one(&[
+        "--live",
+        "--if",
+        &iface,
+        "--layout",
+        &layout_s,
+        "--out",
+        settled.to_str().unwrap(),
+        "--history",
+        &history_s,
+        "--history-keep",
+        "2",
+        "--trend-fail",
+    ]);
+    let summary = json(&settled.join("summary.json"));
+    let trend = json(&settled.join("trend.json"));
+    eprintln!(
+        "DAY_ONE_VCAN history-keep: exit {code}, receipt ok {}, trend {trend}",
+        summary["ok"]
+    );
+    assert_eq!(summary["ok"], true, "{out}\n{summary}");
+    assert_eq!(trend["runs"], 2, "{trend}");
+    assert_eq!(trend["window_size"], 2, "{trend}");
+    assert_eq!(trend["total_archived_runs"], 4, "{trend}");
+    assert_eq!(trend["unhealthy"], false, "{trend}");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read_dir(&history).unwrap().count(), 4);
+
+    let full = dir.join("full_history");
+    let (out, code) = day_one(&[
+        "--live",
+        "--if",
+        &iface,
+        "--layout",
+        &layout_s,
+        "--out",
+        full.to_str().unwrap(),
+        "--history",
+        &history_s,
+        "--trend-fail",
+    ]);
+    let trend = json(&full.join("trend.json"));
+    eprintln!(
+        "DAY_ONE_VCAN full-history trend-fail: exit {code}, trend runs {} unhealthy {}",
+        trend["runs"], trend["unhealthy"]
+    );
+    assert_eq!(trend["runs"], 5, "{trend}");
+    assert_eq!(trend["unhealthy"], true, "{trend}");
+    assert_eq!(code, 1, "{out}");
+
     done.store(true, Ordering::SeqCst);
     sim.join().unwrap();
     eprintln!("DAY_ONE_VCAN passed: healthy receipt ok true, faulted receipt ok false");

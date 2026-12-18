@@ -172,3 +172,51 @@ fn receipts_are_ordered_by_timestamp_whatever_the_argument_order() {
     assert_eq!(t["first"], "2026-12-18T01:00:00Z");
     assert_eq!(t["last"], "2026-12-18T05:00:00Z");
 }
+
+#[test]
+fn keep_limits_the_trend_to_the_most_recent_runs_and_rejects_a_bad_count() {
+    let r = root("keep");
+    run_dir(
+        &r,
+        "a",
+        "2026-12-18T01:00:00Z",
+        false,
+        "fail",
+        &[("rmd", 3, "no_response")],
+    );
+    run_dir(
+        &r,
+        "b",
+        "2026-12-18T02:00:00Z",
+        true,
+        "ready",
+        &[("rmd", 3, "ok")],
+    );
+    run_dir(
+        &r,
+        "c",
+        "2026-12-18T03:00:00Z",
+        true,
+        "ready",
+        &[("rmd", 3, "ok")],
+    );
+    let dir = r.to_str().unwrap();
+    let (out, code) = trend(&[dir, "--json"]);
+    let all: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(all["window_size"], 3);
+    assert_eq!(all["total_archived_runs"], 3);
+    let (out, code) = trend(&[dir, "--json", "--keep", "2"]);
+    let w: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(w["runs"], 2);
+    assert_eq!(w["window_size"], 2);
+    assert_eq!(w["total_archived_runs"], 3);
+    assert_eq!(w["first"], "2026-12-18T02:00:00Z");
+    for bad in [&["--keep", "0"][..], &["--keep", "x"][..], &["--keep"][..]] {
+        let mut args = vec![dir];
+        args.extend_from_slice(bad);
+        let (out, code) = trend(&args);
+        assert_eq!(code, 2, "{bad:?}: {out}");
+    }
+}

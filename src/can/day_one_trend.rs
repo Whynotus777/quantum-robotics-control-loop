@@ -11,6 +11,8 @@ pub struct Run {
     pub receipt: Value,
     /// (bus, vendor, id, status) for every joint the snapshots rated.
     pub joints: Vec<(u64, String, u64, String)>,
+    /// Where the receipt was read from; orders runs whose timestamps (whole seconds) tie.
+    pub path: std::path::PathBuf,
 }
 
 fn read_json(path: &std::path::Path) -> Result<Value, String> {
@@ -60,7 +62,11 @@ pub fn load(path: &std::path::Path) -> Result<Run, String> {
             }
         }
     }
-    Ok(Run { receipt, joints })
+    Ok(Run {
+        receipt,
+        joints,
+        path: path.to_path_buf(),
+    })
 }
 
 /// Receipts in a directory: every file named summary.json directly inside it or one level down (one artifact dir per run).
@@ -82,14 +88,39 @@ pub fn receipts_in(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Str
     Ok(out)
 }
 
-/// The trend over runs, ordered by receipt timestamp (ties keep input order).
-pub fn trend(mut runs: Vec<Run>) -> Value {
+/// Orders runs by receipt timestamp; runs in the same second are ordered by receipt path, which for archived runs carries the archive time to the nanosecond.
+pub fn chronological(runs: &mut [Run]) {
     runs.sort_by(|a, b| {
         a.receipt["timestamp"]
             .as_str()
             .unwrap_or("")
             .cmp(b.receipt["timestamp"].as_str().unwrap_or(""))
+            .then_with(|| a.path.cmp(&b.path))
     });
+}
+
+/// Parses a rolling-window size: a positive integer.
+pub fn parse_keep(n: &str) -> Result<usize, String> {
+    match n.parse::<usize>() {
+        Ok(k) if k >= 1 => Ok(k),
+        _ => Err(format!("--keep needs a positive integer, got {n:?}")),
+    }
+}
+
+/// The most recent 'keep' runs of a chronological series (all of them when keep is None or larger).
+pub fn window(runs: Vec<Run>, keep: Option<usize>) -> Vec<Run> {
+    let skip = keep.map_or(0, |k| runs.len().saturating_sub(k));
+    runs.into_iter().skip(skip).collect()
+}
+
+/// The trend over runs, ordered by receipt timestamp (ties keep input order); 'total' is the archived run count before any window was applied.
+pub fn trend(mut runs: Vec<Run>) -> Value {
+    chronological(&mut runs);
+    trend_windowed(runs, None)
+}
+
+/// The trend over an already chronological series, recording the window size and the total archived runs.
+pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>) -> Value {
     let passed = runs.iter().filter(|r| r.receipt["ok"] == true).count();
     let mut readiness = BTreeMap::from([("ready", 0), ("not_ready", 0), ("fail", 0)]);
     for r in &runs {
@@ -138,6 +169,8 @@ pub fn trend(mut runs: Vec<Run>) -> Value {
         "pass_rate": if runs.is_empty() { 0.0 } else { (passed as f64 / runs.len() as f64 * 1000.0).round() / 1000.0 },
         "readiness": readiness,
         "joints": joints,
+        "window_size": runs.len(),
+        "total_archived_runs": total.unwrap_or(runs.len()),
         "first": runs.first().map(|r| r.receipt["timestamp"].clone()),
         "last": runs.last().map(|r| r.receipt["timestamp"].clone()),
         "unhealthy": unhealthy,
@@ -175,4 +208,55 @@ pub fn render(t: &Value) -> String {
         "HEALTHY: no joint was faulted or silent in any run\n"
     };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(ts: &str, rmd: &str) -> Run {
+        Run {
+            receipt: json!({"timestamp": ts, "ok": rmd == "ok", "readiness_status": "ready"}),
+            joints: vec![(0, "rmd".into(), 3, rmd.into())],
+            path: ts.into(),
+        }
+    }
+
+    #[test]
+    fn the_window_keeps_the_most_recent_runs_after_sorting() {
+        let mut runs = vec![run("t3", "ok"), run("t1", "fault"), run("t2", "ok")];
+        chronological(&mut runs);
+        let w = window(runs, Some(2));
+        let ts: Vec<&str> = w
+            .iter()
+            .map(|r| r.receipt["timestamp"].as_str().unwrap())
+            .collect();
+        assert_eq!(ts, ["t2", "t3"]);
+    }
+
+    #[test]
+    fn keep_must_be_a_positive_integer_and_a_large_window_keeps_everything() {
+        assert_eq!(parse_keep("2"), Ok(2));
+        for bad in ["0", "x", "-1", ""] {
+            assert!(parse_keep(bad).is_err(), "{bad}");
+        }
+        let runs = vec![run("t1", "ok"), run("t2", "ok")];
+        assert_eq!(window(runs, Some(5)).len(), 2);
+    }
+
+    #[test]
+    fn a_fault_ages_out_of_the_window_and_metadata_records_both_counts() {
+        let mut runs = vec![run("t1", "fault"), run("t2", "ok"), run("t3", "ok")];
+        chronological(&mut runs);
+        let all = trend_windowed(window(runs, None), Some(3));
+        assert_eq!(all["unhealthy"], true, "{all}");
+        let mut runs = vec![run("t1", "fault"), run("t2", "ok"), run("t3", "ok")];
+        chronological(&mut runs);
+        let w = trend_windowed(window(runs, Some(2)), Some(3));
+        assert_eq!(w["unhealthy"], false, "{w}");
+        assert_eq!(w["runs"], 2);
+        assert_eq!(w["window_size"], 2);
+        assert_eq!(w["total_archived_runs"], 3);
+        assert_eq!(w["joints"][0]["class"], "healthy");
+    }
 }

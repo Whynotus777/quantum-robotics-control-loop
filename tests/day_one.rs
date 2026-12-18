@@ -219,3 +219,48 @@ fn trend_fail_without_history_is_refused() {
     assert_eq!(code, 64, "{out}");
     assert!(out.contains("--trend-fail needs --history DIR"), "{out}");
 }
+
+#[test]
+fn the_dry_run_names_the_history_window_and_writes_nothing() {
+    let base = std::env::temp_dir().join(format!("qrcl_day_one_keep_dry_{}", std::process::id()));
+    let (out_dir, history) = (base.join("out"), base.join("history"));
+    let _ = std::fs::remove_dir_all(&base);
+    let (out, code) = day_one(&[
+        "--if",
+        "can0",
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--history",
+        history.to_str().unwrap(),
+        "--history-keep",
+        "2",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let want = format!(
+        "the trend would cover only the 2 most recent archived runs in {} (--history-keep 2)",
+        history.display()
+    );
+    assert!(out.contains(&want), "missing {want:?}\n{out}");
+    assert!(
+        !base.exists(),
+        "the dry run must not create {}",
+        base.display()
+    );
+}
+
+#[test]
+fn history_keep_without_history_or_with_an_invalid_count_is_refused() {
+    let (out, code) = day_one(&["--history-keep", "2"]);
+    assert_eq!(code, 64, "{out}");
+    assert!(out.contains("--history-keep needs --history DIR"), "{out}");
+    for bad in ["0", "two", "-1"] {
+        let (out, code) = day_one(&["--history", "/tmp/qrcl_keep_unused", "--history-keep", bad]);
+        assert_eq!(code, 64, "{bad}: {out}");
+        assert!(
+            out.contains("--history-keep needs a positive integer"),
+            "{out}"
+        );
+    }
+    let (out, code) = day_one(&["--history", "/tmp/qrcl_keep_unused", "--history-keep"]);
+    assert_eq!(code, 64, "{out}");
+}
