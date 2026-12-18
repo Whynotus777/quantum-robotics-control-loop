@@ -263,6 +263,9 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(summary["ok"], true, "{out}\n{summary}");
     assert_eq!(trend["runs"], 3, "{trend}");
     assert_eq!(trend["unhealthy"], true, "{trend}");
+    assert_eq!(trend["requested_keep"], serde_json::Value::Null, "{trend}");
+    assert_eq!(trend["healthy"], false, "{trend}");
+    assert_eq!(trend["exit_code"], 1, "{trend}");
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("--trend-fail: the history has"), "{out}");
 
@@ -292,6 +295,9 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     assert_eq!(trend["window_size"], 2, "{trend}");
     assert_eq!(trend["total_archived_runs"], 4, "{trend}");
     assert_eq!(trend["unhealthy"], false, "{trend}");
+    assert_eq!(trend["requested_keep"], 2, "{trend}");
+    assert_eq!(trend["healthy"], true, "{trend}");
+    assert_eq!(trend["exit_code"], 0, "{trend}");
     assert_eq!(code, 0, "{out}");
     assert_eq!(std::fs::read_dir(&history).unwrap().count(), 4);
 
@@ -315,6 +321,9 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
     );
     assert_eq!(trend["runs"], 5, "{trend}");
     assert_eq!(trend["unhealthy"], true, "{trend}");
+    assert_eq!(trend["requested_keep"], serde_json::Value::Null, "{trend}");
+    assert_eq!(trend["healthy"], false, "{trend}");
+    assert_eq!(trend["exit_code"], 1, "{trend}");
     assert_eq!(code, 1, "{out}");
 
     done.store(true, Ordering::SeqCst);

@@ -206,6 +206,9 @@ fn keep_limits_the_trend_to_the_most_recent_runs_and_rejects_a_bad_count() {
     assert_eq!(code, 1, "{out}");
     assert_eq!(all["window_size"], 3);
     assert_eq!(all["total_archived_runs"], 3);
+    assert_eq!(all["requested_keep"], Value::Null, "{all}");
+    assert_eq!(all["healthy"], false, "{all}");
+    assert_eq!(all["exit_code"], 1, "{all}");
     let (out, code) = trend(&[dir, "--json", "--keep", "2"]);
     let w: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(code, 0, "{out}");
@@ -213,6 +216,15 @@ fn keep_limits_the_trend_to_the_most_recent_runs_and_rejects_a_bad_count() {
     assert_eq!(w["window_size"], 2);
     assert_eq!(w["total_archived_runs"], 3);
     assert_eq!(w["first"], "2026-12-18T02:00:00Z");
+    assert_eq!(w["requested_keep"], 2, "{w}");
+    assert_eq!(w["healthy"], true, "{w}");
+    assert_eq!(w["exit_code"], code, "{w}");
+    let (out, code) = trend(&[dir, "--json", "--keep", "9"]);
+    let wide: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(wide["requested_keep"], 9, "{wide}");
+    assert_eq!(wide["window_size"], 3, "{wide}");
+    assert_eq!(wide["exit_code"], 1, "{wide}");
     for bad in [&["--keep", "0"][..], &["--keep", "x"][..], &["--keep"][..]] {
         let mut args = vec![dir];
         args.extend_from_slice(bad);

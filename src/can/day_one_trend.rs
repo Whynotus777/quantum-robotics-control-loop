@@ -116,11 +116,11 @@ pub fn window(runs: Vec<Run>, keep: Option<usize>) -> Vec<Run> {
 /// The trend over runs, ordered by receipt timestamp (ties keep input order); 'total' is the archived run count before any window was applied.
 pub fn trend(mut runs: Vec<Run>) -> Value {
     chronological(&mut runs);
-    trend_windowed(runs, None)
+    trend_windowed(runs, None, None)
 }
 
-/// The trend over an already chronological series, recording the window size and the total archived runs.
-pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>) -> Value {
+/// The trend over an already chronological series, recording the window size, the total archived runs, the requested --keep ('requested'), and the verdict as 'healthy' and the 'exit_code' the CLI returns (0 healthy, 1 unhealthy).
+pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>, requested: Option<usize>) -> Value {
     let passed = runs.iter().filter(|r| r.receipt["ok"] == true).count();
     let mut readiness = BTreeMap::from([("ready", 0), ("not_ready", 0), ("fail", 0)]);
     for r in &runs {
@@ -171,6 +171,9 @@ pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>) -> Value {
         "joints": joints,
         "window_size": runs.len(),
         "total_archived_runs": total.unwrap_or(runs.len()),
+        "requested_keep": requested,
+        "healthy": !unhealthy,
+        "exit_code": u8::from(unhealthy),
         "first": runs.first().map(|r| r.receipt["timestamp"].clone()),
         "last": runs.last().map(|r| r.receipt["timestamp"].clone()),
         "unhealthy": unhealthy,
@@ -248,15 +251,37 @@ mod tests {
     fn a_fault_ages_out_of_the_window_and_metadata_records_both_counts() {
         let mut runs = vec![run("t1", "fault"), run("t2", "ok"), run("t3", "ok")];
         chronological(&mut runs);
-        let all = trend_windowed(window(runs, None), Some(3));
+        let all = trend_windowed(window(runs, None), Some(3), None);
         assert_eq!(all["unhealthy"], true, "{all}");
         let mut runs = vec![run("t1", "fault"), run("t2", "ok"), run("t3", "ok")];
         chronological(&mut runs);
-        let w = trend_windowed(window(runs, Some(2)), Some(3));
+        let w = trend_windowed(window(runs, Some(2)), Some(3), Some(2));
         assert_eq!(w["unhealthy"], false, "{w}");
         assert_eq!(w["runs"], 2);
         assert_eq!(w["window_size"], 2);
         assert_eq!(w["total_archived_runs"], 3);
         assert_eq!(w["joints"][0]["class"], "healthy");
+    }
+
+    #[test]
+    fn requested_keep_and_the_verdict_fields_tell_a_windowed_trend_from_a_full_one() {
+        let series = || vec![run("t1", "fault"), run("t2", "ok"), run("t3", "ok")];
+        let full = trend(series());
+        assert_eq!(full["requested_keep"], serde_json::Value::Null, "{full}");
+        assert_eq!(
+            (full["healthy"].clone(), full["exit_code"].clone()),
+            (json!(false), json!(1))
+        );
+        // A window larger than the history still records that a window was requested.
+        let wide = trend_windowed(window(series(), Some(5)), Some(3), Some(5));
+        assert_eq!(wide["requested_keep"], 5, "{wide}");
+        assert_eq!(wide["total_archived_runs"], wide["window_size"]);
+        let w = trend_windowed(window(series(), Some(2)), Some(3), Some(2));
+        assert_eq!(w["requested_keep"], 2, "{w}");
+        assert_eq!(
+            (w["healthy"].clone(), w["exit_code"].clone()),
+            (json!(true), json!(0))
+        );
+        assert_eq!(w["healthy"], !w["unhealthy"].as_bool().unwrap());
     }
 }

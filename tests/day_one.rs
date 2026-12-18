@@ -264,3 +264,53 @@ fn history_keep_without_history_or_with_an_invalid_count_is_refused() {
     let (out, code) = day_one(&["--history", "/tmp/qrcl_keep_unused", "--history-keep"]);
     assert_eq!(code, 64, "{out}");
 }
+
+/// Writes a minimal day-one receipt (and its snapshot) for one run directory of a history.
+fn history_run(history: &std::path::Path, name: &str, ts: &str, rmd: &str) {
+    let dir = history.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("bus_diag-bus0.json");
+    std::fs::write(
+        &snap,
+        serde_json::json!({"schema": "control.bus_diag/1", "joints": [{"vendor": "rmd", "id": 3, "status": rmd}]})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("summary.json"),
+        serde_json::json!({"schema": "control.day_one/1", "timestamp": ts, "ok": rmd == "ok", "readiness_status": "ready",
+            "buses": [{"bus": 0, "path": snap, "failed_joints": []}]})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn trend_json_records_the_requested_window_and_the_gate_verdict() {
+    let history = std::env::temp_dir().join(format!("qrcl_day_one_verdict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&history);
+    history_run(&history, "a", "2026-12-18T01:00:00Z", "no_response");
+    history_run(&history, "b", "2026-12-18T02:00:00Z", "ok");
+    history_run(&history, "c", "2026-12-18T03:00:00Z", "ok");
+    let trend = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_day_one_trend"))
+            .arg(&history)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .expect("run day_one_trend");
+        let t: serde_json::Value = serde_json::from_slice(&out.stdout).expect("trend json");
+        (t, out.status.code().unwrap())
+    };
+    let (full, code) = trend(&[]);
+    assert_eq!(code, 1, "{full}");
+    assert_eq!(full["requested_keep"], serde_json::Value::Null, "{full}");
+    assert_eq!(full["healthy"], false, "{full}");
+    assert_eq!(full["exit_code"], 1, "{full}");
+    let (windowed, code) = trend(&["--keep", "2"]);
+    assert_eq!(code, 0, "{windowed}");
+    assert_eq!(windowed["requested_keep"], 2, "{windowed}");
+    assert_eq!(windowed["healthy"], true, "{windowed}");
+    assert_eq!(windowed["exit_code"], 0, "{windowed}");
+    let _ = std::fs::remove_dir_all(&history);
+}

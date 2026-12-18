@@ -51,11 +51,11 @@ fn main() {
     }
     chronological(&mut runs);
     let total = runs.len();
-    let t = trend_windowed(window(runs, keep), Some(total));
+    let t = trend_windowed(window(runs, keep), Some(total), keep);
     if json {
         println!("{t}");
     } else {
         print!("{}", render(&t));
     }
-    std::process::exit(i32::from(t["unhealthy"] == true));
+    std::process::exit(t["exit_code"].as_i64().unwrap_or(1) as i32);
 }
