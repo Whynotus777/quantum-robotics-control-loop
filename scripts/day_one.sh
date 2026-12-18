@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Day-one bring-up of a real robot in one command: bus up, ODrive drives found by serial, a read-only health snapshot (odrive_diag for ODrive-only layouts, bus_diag for every vendor), readiness check, nothing moves. Default is a dry run (prints every command and frame, sends nothing); --live does the steps that only read and saves the snapshot JSON, readiness.json and a typed control.day_one/1 receipt (summary.json, written by day_one_receipt) under the artifact directory, also when a step fails.
-# Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--baseline PREV_SUMMARY_JSON] [--history DIR] [--live]
+# Usage: scripts/day_one.sh --if can0 --layout FILE [--assign SERIAL:NODE ...] [--out DIR] [--baseline PREV_SUMMARY_JSON] [--history DIR] [--trend-fail] [--live]
 # --history DIR archives each live receipt as DIR/<UTC timestamp>-<pid>/summary.json with its bus_diag snapshots, then writes OUT/trend.json (control.day_one_trend/1) over DIR with day_one_trend and prints the trend.
+# --trend-fail (needs --history) makes a live run exit 1 when day_one_trend finds a flaky or persistently failed joint in the history, even if this run itself passed.
 # --assign shows the node-id frame for a new drive (serial from the label or 'odrive_address enumerate'); this script never sends one, run odrive_address assign by hand.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""
+IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
@@ -15,12 +16,14 @@ while [ $# -gt 0 ]; do
     --out) OUT="$2"; shift 2 ;;
     --baseline) BASELINE="$2"; shift 2 ;;
     --history) [ $# -ge 2 ] || { echo "--history needs a directory" >&2; exit 64; }; HISTORY="$2"; shift 2 ;;
+    --trend-fail) TREND_FAIL=1; shift ;;
     --live) LIVE=1; shift ;;
     *) echo "unknown option $1" >&2; exit 64 ;;
   esac
 done
 [ -f "$LAYOUT" ] || { echo "layout $LAYOUT not found" >&2; exit 64; }
 [ -z "$BASELINE" ] || [ -f "$BASELINE" ] || { echo "baseline $BASELINE not found" >&2; exit 64; }
+[ "$TREND_FAIL" = 0 ] || [ -n "$HISTORY" ] || { echo "--trend-fail needs --history DIR" >&2; exit 64; }
 [ -z "$HISTORY" ] || [ ! -e "$HISTORY" ] || [ -d "$HISTORY" ] || { echo "history $HISTORY is not a directory" >&2; exit 64; }
 VENDORS="$(awk '$1=="joint" { print $3 }' "$LAYOUT" | sort -u | tr '\n' ' ')"
 BUSES="$(awk '$1=="bus" { print $2 }' "$LAYOUT" | tr '\n' ' ')"
@@ -43,7 +46,7 @@ compare() {
   [ "$code" = 0 ] || exit "$code"
 }
 
-# With --history, archives this receipt and its bus_diag snapshots under $HISTORY as one run directory named by the receipt's UTC timestamp (sortable) and the pid, then writes $OUT/trend.json over the whole history and prints the trend. A flaky or persistent joint is reported, not a failure of this run; a trend that cannot be computed exits 2.
+# With --history, archives this receipt and its bus_diag snapshots under $HISTORY as one run directory named by the receipt's UTC timestamp (sortable) and the pid, then writes $OUT/trend.json over the whole history and prints the trend. A flaky or persistent joint is reported, and fails the run only with --trend-fail; a trend that cannot be computed exits 2.
 archive_and_trend() {
   local stamp run code=0
   stamp="$(sed -n 's/.*"timestamp": *"\([^"]*\)".*/\1/p' "$OUT/summary.json" | head -1 | tr -d ':-')"
@@ -53,12 +56,16 @@ archive_and_trend() {
   "$TREND" "$HISTORY" --json > "$OUT/trend.json" || code=$?
   "$TREND" "$HISTORY" || true
   echo "saved $OUT/trend.json (trend exit $code)"
+  if [ "$TREND_FAIL" = 1 ] && [ "$code" = 1 ]; then
+    echo "--trend-fail: the history has a flaky or persistently failed joint"
+    OK=0
+  fi
   [ "$code" != 2 ] || exit 2
 }
 
 step "build"
-cargo build -q --release --features socketcan --example readiness --example odrive_address --example odrive_diag --example bus_diag --example day_one_receipt --example day_one_diff --bin day_one_trend || exit 1
-READINESS=target/release/examples/readiness; ADDRESS=target/release/examples/odrive_address; DIAG=target/release/examples/odrive_diag; BUSDIAG=target/release/examples/bus_diag; RECEIPT=target/release/examples/day_one_receipt; DIFF=target/release/examples/day_one_diff; TREND=target/release/day_one_trend
+cargo build -q --release --features socketcan --example readiness --example odrive_address --example odrive_diag --example bus_diag --example day_one_receipt --bin day_one_diff --bin day_one_trend || exit 1
+READINESS=target/release/examples/readiness; ADDRESS=target/release/examples/odrive_address; DIAG=target/release/examples/odrive_diag; BUSDIAG=target/release/examples/bus_diag; RECEIPT=target/release/examples/day_one_receipt; DIFF=target/release/day_one_diff; TREND=target/release/day_one_trend
 
 step "1. bus up (ODrive CAN is classic; the link must come up ERROR-ACTIVE)"
 if [ "$LIVE" != 1 ]; then
@@ -130,5 +137,6 @@ else
   echo "would write $OUT/readiness.json (control.readiness/1) and $OUT/summary.json (control.day_one/1) on --live"
   [ -z "$BASELINE" ] || echo "would write $OUT/diff.json (control.day_one_diff/1) against baseline $BASELINE on --live"
   [ -z "$HISTORY" ] || echo "would archive $OUT/summary.json into $HISTORY and write $OUT/trend.json (control.day_one_trend/1) over it on --live"
+  [ "$TREND_FAIL" = 0 ] || echo "--trend-fail is armed: a live run would exit 1 if the history in $HISTORY has a flaky or persistently failed joint"
   echo "dry run only: nothing was sent. Re-run with --live to do steps 1, 2, 3 and 5."
 fi

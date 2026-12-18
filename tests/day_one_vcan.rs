@@ -1,4 +1,4 @@
-//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json; both runs archive into a shared --history directory, and the faulted run's trend.json classes rmd id 3 and ak id 7 as flaky.
+//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false, and rerun against the healthy receipt as --baseline reports both joints regressed in diff.json; both runs archive into a shared --history directory, and the faulted run's trend.json classes rmd id 3 and ak id 7 as flaky; a later healthy run with --trend-fail against that history exits 1 although its own receipt is ok.
 #![cfg(all(feature = "socketcan", target_os = "linux"))]
 
 use std::process::Command;
@@ -238,6 +238,33 @@ fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_sil
         out.contains("baseline ") && out.contains("REGRESSED"),
         "{out}"
     );
+
+    ak_error.store(0, Ordering::SeqCst);
+    rmd_silent.store(false, Ordering::SeqCst);
+    let recovered = dir.join("recovered");
+    let (out, code) = day_one(&[
+        "--live",
+        "--if",
+        &iface,
+        "--layout",
+        &layout_s,
+        "--out",
+        recovered.to_str().unwrap(),
+        "--history",
+        &history_s,
+        "--trend-fail",
+    ]);
+    let summary = json(&recovered.join("summary.json"));
+    let trend = json(&recovered.join("trend.json"));
+    eprintln!(
+        "DAY_ONE_VCAN trend-fail: exit {code}, receipt ok {}, trend {trend}",
+        summary["ok"]
+    );
+    assert_eq!(summary["ok"], true, "{out}\n{summary}");
+    assert_eq!(trend["runs"], 3, "{trend}");
+    assert_eq!(trend["unhealthy"], true, "{trend}");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("--trend-fail: the history has"), "{out}");
 
     done.store(true, Ordering::SeqCst);
     sim.join().unwrap();

@@ -49,10 +49,10 @@ required-features = ["socketcan"]
 name = "hot_path"
 harness = false
 
-# The day_one_diff example is also a bin so integration tests get it built in their own profile (CARGO_BIN_EXE_day_one_diff).
+# day_one_diff is a bin so integration tests get it built in their own profile (CARGO_BIN_EXE_day_one_diff).
 [[bin]]
 name = "day_one_diff"
-path = "examples/day_one_diff.rs"
+path = "src/bin/day_one_diff.rs"
 
 [[bin]]
 name = "bus_scan"

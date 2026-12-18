@@ -180,3 +180,42 @@ fn a_history_that_is_a_file_or_missing_its_argument_is_refused() {
     assert_eq!(code, 64, "{out}");
     assert!(out.contains("--history needs a directory"), "{out}");
 }
+
+#[test]
+fn the_dry_run_says_trend_fail_is_armed_and_writes_nothing() {
+    let base = std::env::temp_dir().join(format!(
+        "qrcl_day_one_trend_fail_dry_{}",
+        std::process::id()
+    ));
+    let (out_dir, history) = (base.join("out"), base.join("history"));
+    let _ = std::fs::remove_dir_all(&base);
+    let (out, code) = day_one(&[
+        "--if",
+        "can0",
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--history",
+        history.to_str().unwrap(),
+        "--trend-fail",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let want = format!(
+        "--trend-fail is armed: a live run would exit 1 if the history in {} has a flaky or persistently failed joint",
+        history.display()
+    );
+    assert!(out.contains(&want), "missing {want:?}\n{out}");
+    assert!(
+        !base.exists(),
+        "the dry run must not create {}",
+        base.display()
+    );
+    let (out, _) = day_one(&["--if", "can0", "--history", history.to_str().unwrap()]);
+    assert!(!out.contains("--trend-fail is armed"), "{out}");
+}
+
+#[test]
+fn trend_fail_without_history_is_refused() {
+    let (out, code) = day_one(&["--trend-fail"]);
+    assert_eq!(code, 64, "{out}");
+    assert!(out.contains("--trend-fail needs --history DIR"), "{out}");
+}
