@@ -66,3 +66,7 @@ required-features = ["socketcan"]
 [[example]]
 name = "odrive_address"
 required-features = ["socketcan"]
+
+[[example]]
+name = "odrive_diag"
+required-features = ["socketcan"]

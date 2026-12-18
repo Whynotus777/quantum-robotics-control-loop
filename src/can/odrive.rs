@@ -39,6 +39,9 @@ const CMD_ADDRESS: u32 = 0x06;
 const CMD_ENCODER_ESTIMATES: u32 = 0x09;
 /// Get_Iq: Iq_Setpoint f32 | Iq_Measured f32, in A. ODrive sends it periodically once its cyclic rate is set (Set_Axis_State is not needed).
 const CMD_GET_IQ: u32 = 0x14;
+const CMD_GET_TEMPERATURE: u32 = 0x15;
+const CMD_REBOOT: u32 = 0x16;
+const CMD_GET_BUS_VOLTAGE_CURRENT: u32 = 0x17;
 const CMD_SET_CONTROLLER_MODE: u32 = 0x0b;
 const CMD_SET_INPUT_POS: u32 = 0x0c;
 const CMD_SET_INPUT_VEL: u32 = 0x0d;
@@ -590,6 +593,102 @@ pub fn axis_error_names(error: u32) -> (Vec<&'static str>, u32) {
     (names, error & !known)
 }
 
+/// Host side: Get_Temperature request (0x15) for a node, as a remote frame ('rtr') or empty data frame.
+pub fn encode_get_temperature_request(node: u8, rtr: bool) -> Frame {
+    frame(
+        id(node, CMD_GET_TEMPERATURE) | if rtr { RTR } else { 0 },
+        &[],
+    )
+}
+
+/// Drive side: a node's Get_Temperature reply (FET °C, motor °C).
+pub fn encode_temperature(node: u8, fet_c: f32, motor_c: f32) -> Frame {
+    let mut data = [0; 8];
+    data[..4].copy_from_slice(&fet_c.to_le_bytes());
+    data[4..].copy_from_slice(&motor_c.to_le_bytes());
+    frame(id(node, CMD_GET_TEMPERATURE), &data)
+}
+
+/// (node, FET °C, motor °C) of a Get_Temperature reply.
+pub fn decode_temperature(f: &Frame) -> Option<(u8, f32, f32)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_GET_TEMPERATURE && f.len == 8).then(|| {
+        let f32_at = |at: usize| {
+            f32::from_le_bytes([f.data[at], f.data[at + 1], f.data[at + 2], f.data[at + 3]])
+        };
+        ((f.id >> 5) as u8, f32_at(0), f32_at(4))
+    })
+}
+
+/// Host side: Get_Bus_Voltage_Current request (0x17) for a node, as a remote frame ('rtr') or empty data frame.
+pub fn encode_get_bus_voltage_current_request(node: u8, rtr: bool) -> Frame {
+    frame(
+        id(node, CMD_GET_BUS_VOLTAGE_CURRENT) | if rtr { RTR } else { 0 },
+        &[],
+    )
+}
+
+/// Drive side: a node's Get_Bus_Voltage_Current reply (V, A).
+pub fn encode_bus_voltage_current(node: u8, voltage_v: f32, current_a: f32) -> Frame {
+    let mut data = [0; 8];
+    data[..4].copy_from_slice(&voltage_v.to_le_bytes());
+    data[4..].copy_from_slice(&current_a.to_le_bytes());
+    frame(id(node, CMD_GET_BUS_VOLTAGE_CURRENT), &data)
+}
+
+/// (node, bus voltage V, bus current A) of a Get_Bus_Voltage_Current reply.
+pub fn decode_bus_voltage_current(f: &Frame) -> Option<(u8, f32, f32)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_GET_BUS_VOLTAGE_CURRENT && f.len == 8).then(|| {
+        let f32_at = |at: usize| {
+            f32::from_le_bytes([f.data[at], f.data[at + 1], f.data[at + 2], f.data[at + 3]])
+        };
+        ((f.id >> 5) as u8, f32_at(0), f32_at(4))
+    })
+}
+
+/// Safe subset of ODrive CANSimple Reboot (0x16) actions; erase and DFU are intentionally omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RebootAction {
+    Reboot = 0,
+    SaveConfiguration = 1,
+}
+
+/// Host side: Reboot (0x16) with action byte; refuses the broadcast/unaddressed node id 0x3f.
+pub fn encode_reboot(node: u8, action: RebootAction) -> Result<Frame, &'static str> {
+    if node >= UNADDRESSED {
+        return Err("node ids must be below 0x3f");
+    }
+    Ok(frame(id(node, CMD_REBOOT), &[action as u8]))
+}
+
+/// Host side: Clear_Errors (0x18) for a node; refuses the broadcast/unaddressed node id 0x3f.
+pub fn encode_clear_errors(node: u8) -> Result<Frame, &'static str> {
+    if node >= UNADDRESSED {
+        return Err("node ids must be below 0x3f");
+    }
+    Ok(frame(id(node, CMD_CLEAR_ERRORS), &[]))
+}
+
+/// (node, setpoint A, measured A) of a Get_Iq frame.
+pub fn decode_iq(f: &Frame) -> Option<(u8, f32, f32)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_GET_IQ && f.len == 8).then(|| {
+        let f32_at = |at: usize| {
+            f32::from_le_bytes([f.data[at], f.data[at + 1], f.data[at + 2], f.data[at + 3]])
+        };
+        ((f.id >> 5) as u8, f32_at(0), f32_at(4))
+    })
+}
+
+/// (node, position turns, velocity turns/s) of a Get_Encoder_Estimates frame.
+pub fn decode_estimates(f: &Frame) -> Option<(u8, f32, f32)> {
+    (f.id <= 0x7FF && f.id & 0x1F == CMD_ENCODER_ESTIMATES && f.len == 8).then(|| {
+        let f32_at = |at: usize| {
+            f32::from_le_bytes([f.data[at], f.data[at + 1], f.data[at + 2], f.data[at + 3]])
+        };
+        ((f.id >> 5) as u8, f32_at(0), f32_at(4))
+    })
+}
+
 /// (node, error word, axis state) of a heartbeat frame.
 pub fn decode_heartbeat(f: &Frame) -> Option<(u8, u32, u8)> {
     (f.id <= 0x7FF && f.id & 0x1F == CMD_HEARTBEAT && f.len >= 5).then(|| {
@@ -608,6 +707,43 @@ mod tests {
 
     fn rx(id: u32, data: &[u8]) -> Frame {
         frame(id, data)
+    }
+
+    #[test]
+    fn health_power_thermal_and_reboot_frames_round_trip() {
+        let req_t = encode_get_temperature_request(3, true);
+        assert_eq!(
+            (req_t.id & 0x7FF, req_t.id & RTR != 0, req_t.len),
+            ((3 << 5) | 0x15, true, 0)
+        );
+        assert_eq!(
+            decode_temperature(&encode_temperature(3, 42.5, 51.0)),
+            Some((3, 42.5, 51.0))
+        );
+
+        let req_v = encode_get_bus_voltage_current_request(4, false);
+        assert_eq!(
+            (req_v.id & 0x7FF, req_v.id & RTR != 0, req_v.len),
+            ((4 << 5) | 0x17, false, 0)
+        );
+        assert_eq!(
+            decode_bus_voltage_current(&encode_bus_voltage_current(4, 48.2, 1.75)),
+            Some((4, 48.2, 1.75))
+        );
+
+        let save = encode_reboot(2, RebootAction::SaveConfiguration).unwrap();
+        assert_eq!((save.id, save.len, save.data[0]), ((2 << 5) | 0x16, 1, 1));
+        assert!(encode_reboot(UNADDRESSED, RebootAction::Reboot).is_err());
+
+        let clr = encode_clear_errors(2).unwrap();
+        assert_eq!((clr.id, clr.len), ((2 << 5) | 0x18, 0));
+        assert!(encode_clear_errors(UNADDRESSED).is_err());
+
+        assert_eq!(decode_iq(&encode_iq(1, 2.5, 2.4)), Some((1, 2.5, 2.4)));
+        assert_eq!(
+            decode_estimates(&encode_estimates(1, -0.25, 1.5)),
+            Some((1, -0.25, 1.5))
+        );
     }
 
     #[test]
