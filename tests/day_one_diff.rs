@@ -144,3 +144,111 @@ fn a_missing_unreadable_or_wrong_schema_receipt_exits_two() {
         2
     );
 }
+
+/// Writes one archived run (summary.json plus, when given, readiness.json) in its own directory and returns the summary path.
+fn archived(
+    root: &std::path::Path,
+    name: &str,
+    ok: bool,
+    readiness_status: &str,
+    failed: &[(&str, u8, &str)],
+    checks: Option<Value>,
+) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut r: Value = serde_json::from_str(&receipt(ok, readiness_status, failed, false)).unwrap();
+    r["readiness_path"] = json!(dir.join("readiness.json"));
+    let summary = dir.join("summary.json");
+    std::fs::write(&summary, r.to_string()).unwrap();
+    if let Some(checks) = checks {
+        std::fs::write(
+            dir.join("readiness.json"),
+            json!({"schema": "control.readiness/1", "checks": checks}).to_string(),
+        )
+        .unwrap();
+    }
+    summary
+}
+
+fn diff_cli(
+    baseline: &std::path::Path,
+    current: &std::path::Path,
+    extra: &[&str],
+) -> (String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_day_one_diff"))
+        .arg(baseline)
+        .arg(current)
+        .args(extra)
+        .output()
+        .expect("run day_one_diff");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+#[test]
+fn run_verdicts_classify_each_side_in_json_and_human_output() {
+    let root =
+        std::env::temp_dir().join(format!("qrcl_day_one_diff_verdicts_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let pass = json!([{"name": "loop timing against the preflight thresholds", "status": "pass", "detail": "fine"}]);
+    let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
+        "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
+    let ok = archived(&root, "ok", true, "not_ready", &[], Some(pass));
+    let timing_only = archived(&root, "timing", false, "fail", &[], Some(timing));
+    let hardware = archived(
+        &root,
+        "hardware",
+        false,
+        "not_ready",
+        &[("rmd", 3, "no_response")],
+        None,
+    );
+    let cases = [
+        (&ok, &ok, "ok", "ok", None),
+        (
+            &ok,
+            &timing_only,
+            "ok",
+            "timing_only",
+            Some("run verdict: ok -> timing_only\n"),
+        ),
+        (
+            &ok,
+            &hardware,
+            "ok",
+            "hardware_failure",
+            Some("run verdict: ok -> hardware_failure\n"),
+        ),
+        (
+            &hardware,
+            &ok,
+            "hardware_failure",
+            "ok",
+            Some("run verdict: hardware_failure -> ok\n"),
+        ),
+    ];
+    for (before, after, vb, va, line) in cases {
+        let (out, code) = diff_cli(before, after, &["--json"]);
+        let d: Value = serde_json::from_str(out.trim()).expect("json");
+        assert_eq!(d["schema"], "control.day_one_diff/1", "{d}");
+        assert_eq!(d["before_verdict"], vb, "{d}");
+        assert_eq!(d["after_verdict"], va, "{d}");
+        assert_eq!(d.get("before_verdict_detail").is_some(), vb != "ok", "{d}");
+        assert_eq!(d.get("after_verdict_detail").is_some(), va != "ok", "{d}");
+        assert_eq!(code, i32::from(d["regressed"] == true), "{d}");
+        let (human, hcode) = diff_cli(before, after, &[]);
+        assert_eq!(hcode, code, "{human}");
+        match line {
+            Some(l) => assert!(human.contains(l), "{human}"),
+            None => assert!(!human.contains("run verdict"), "{human}"),
+        }
+    }
+    // A timing-only run regresses only through the existing readiness and ok rules; verdicts do not change the exit code.
+    let (_, code) = diff_cli(&ok, &timing_only, &[]);
+    assert_eq!(code, 1);
+    let (_, code) = diff_cli(&hardware, &ok, &[]);
+    assert_eq!(code, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -14,6 +14,51 @@ pub fn load(path: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// The run's readiness report (control.readiness/1), from the recorded path or beside the receipt at 'path'; Null when missing.
+pub fn load_readiness(path: &str, receipt: &Value) -> Value {
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    };
+    let recorded = std::path::PathBuf::from(receipt["readiness_path"].as_str().unwrap_or(""));
+    let beside = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("readiness.json");
+    read(&recorded)
+        .or_else(|| read(&beside))
+        .unwrap_or(Value::Null)
+}
+
+/// The run's verdict from classify_receipt: ("ok", None), ("timing_only", Some(detail)) or ("hardware_failure", Some(why)). An ok receipt whose readiness report was not kept stays "ok", since its checks cannot be re-read.
+pub fn verdict(receipt: &Value, readiness: &Value) -> (&'static str, Option<String>) {
+    use crate::can::day_one_receipt::{classify_receipt, ReceiptVerdict};
+    if receipt["ok"] == true && readiness.is_null() {
+        return ("ok", None);
+    }
+    match classify_receipt(receipt, readiness) {
+        ReceiptVerdict::Ok => ("ok", None),
+        ReceiptVerdict::RunnerTimingNoise(d) => ("timing_only", Some(d)),
+        ReceiptVerdict::Failed(why) => ("hardware_failure", Some(why)),
+    }
+}
+
+/// Adds before_verdict and after_verdict (plus a _detail field for each run that is not ok) to a diff; existing fields are untouched.
+pub fn with_verdicts(
+    mut d: Value,
+    before: (&str, Option<String>),
+    after: (&str, Option<String>),
+) -> Value {
+    for (side, (name, detail)) in [("before", before), ("after", after)] {
+        d[format!("{side}_verdict")] = json!(name);
+        if let Some(detail) = detail {
+            d[format!("{side}_verdict_detail")] = json!(detail);
+        }
+    }
+    d
+}
+
 fn readiness_rank(status: &str) -> u8 {
     match status {
         "ready" => 0,
@@ -165,10 +210,92 @@ pub fn render(d: &Value) -> String {
         s["fault"].as_i64().unwrap_or(0),
         s["no_response"].as_i64().unwrap_or(0)
     );
+    let (vb, va) = (
+        d["before_verdict"].as_str().unwrap_or("ok"),
+        d["after_verdict"].as_str().unwrap_or("ok"),
+    );
+    if vb != "ok" || va != "ok" {
+        out += &format!("run verdict: {vb} -> {va}\n");
+    }
     out += if d["regressed"] == true {
         "REGRESSED: the current bring-up is worse than the baseline\n"
     } else {
         "NO REGRESSION: nothing got worse since the baseline\n"
     };
     out
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    fn receipt(ok: bool, readiness: &str, failed: Value) -> Value {
+        json!({"schema": "control.day_one/1", "ok": ok, "readiness_status": readiness, "bus_up_exit": 0,
+            "buses": [{"bus": 0, "exit": 0, "failed_joints": failed}], "failed_joints": failed})
+    }
+
+    #[test]
+    fn verdicts_name_ok_timing_only_and_hardware_failure_and_leave_the_diff_unchanged() {
+        let pass = json!({"schema": "control.readiness/1", "checks": [{"name": "loop timing against the preflight thresholds", "status": "pass", "detail": "fine"}]});
+        let timing = json!({"schema": "control.readiness/1", "checks": [{"name": "loop timing against the preflight thresholds", "status": "fail",
+            "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]});
+        let ok = verdict(&receipt(true, "not_ready", json!([])), &pass);
+        let timing_only = verdict(&receipt(false, "fail", json!([])), &timing);
+        let hardware = verdict(
+            &receipt(
+                false,
+                "not_ready",
+                json!([{"vendor": "rmd", "id": 3, "rating": "no_response"}]),
+            ),
+            &Value::Null,
+        );
+        assert_eq!(ok, ("ok", None));
+        assert_eq!(
+            verdict(&receipt(true, "not_ready", json!([])), &Value::Null),
+            ("ok", None)
+        );
+        assert_eq!(timing_only.0, "timing_only");
+        assert!(timing_only
+            .1
+            .as_deref()
+            .unwrap_or("")
+            .contains("idle 1 kHz wakes over 10 us late"));
+        assert_eq!(hardware.0, "hardware_failure");
+        assert!(hardware.1.is_some());
+
+        let base = receipt(true, "not_ready", json!([]));
+        let plain = diff(&base, &base);
+        for (b, a) in [
+            (&ok, &ok),
+            (&ok, &timing_only),
+            (&ok, &hardware),
+            (&hardware, &ok),
+        ] {
+            let d = with_verdicts(plain.clone(), b.clone(), a.clone());
+            for k in [
+                "schema",
+                "regressed",
+                "regressions",
+                "recoveries",
+                "bus_summary_delta",
+            ] {
+                assert_eq!(d[k], plain[k], "{k}");
+            }
+            assert_eq!(d["before_verdict"], b.0);
+            assert_eq!(d["after_verdict"], a.0);
+            let human = render(&d);
+            if b.0 == "ok" && a.0 == "ok" {
+                assert!(!human.contains("run verdict"), "{human}");
+                assert!(
+                    d.get("before_verdict_detail").is_none()
+                        && d.get("after_verdict_detail").is_none()
+                );
+            } else {
+                assert!(
+                    human.contains(&format!("run verdict: {} -> {}\n", b.0, a.0)),
+                    "{human}"
+                );
+            }
+        }
+    }
 }
