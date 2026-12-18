@@ -206,6 +206,38 @@ pub fn trend_windowed(runs: Vec<Run>, total: Option<usize>, requested: Option<us
     })
 }
 
+/// Which failures make the trend exit 1: Any keeps the joint-class verdict (exit 1 only when a joint is flaky or persistently failed); Hardware also exits 1 when hardware_failures > 0, while timing-only failures stay non-fatal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FailOn {
+    Any,
+    Hardware,
+}
+
+/// Parses --fail-on: any or hardware.
+pub fn parse_fail_on(v: &str) -> Result<FailOn, String> {
+    match v {
+        "any" => Ok(FailOn::Any),
+        "hardware" => Ok(FailOn::Hardware),
+        _ => Err(format!("--fail-on needs any or hardware, got {v:?}")),
+    }
+}
+
+/// Records fail_on and, for hardware, recomputes exit_code as 1 when a joint is flaky or persistently failed or hardware_failures > 0; healthy and unhealthy keep the joint-class verdict.
+pub fn apply_fail_on(mut t: Value, fail_on: FailOn) -> Value {
+    let joints_unhealthy = t["unhealthy"] == true;
+    let hardware = t["hardware_failures"].as_u64().unwrap_or(0) > 0;
+    let fail = match fail_on {
+        FailOn::Any => joints_unhealthy,
+        FailOn::Hardware => joints_unhealthy || hardware,
+    };
+    t["fail_on"] = json!(match fail_on {
+        FailOn::Any => "any",
+        FailOn::Hardware => "hardware",
+    });
+    t["exit_code"] = json!(u8::from(fail));
+    t
+}
+
 /// The trend as an operator summary: totals, then one line per joint that is not healthy, then the verdict.
 pub fn render(t: &Value) -> String {
     let mut out = format!(
@@ -236,6 +268,16 @@ pub fn render(t: &Value) -> String {
             j["no_response"],
             j["seen"]
         );
+    }
+    if t["fail_on"] == "hardware" && t["timing_only_failures"].as_u64().unwrap_or(0) > 0 {
+        out += &format!(
+            "fail-on hardware: {} timing-only failure(s) not counted as failures\n",
+            t["timing_only_failures"]
+        );
+    }
+    if t["fail_on"] == "hardware" && t["exit_code"] == 1 && t["unhealthy"] != true {
+        out += "HARDWARE FAILURE: a run failed for a reason other than runner loop timing\n";
+        return out;
     }
     out += if t["unhealthy"] == true {
         "UNHEALTHY: at least one joint was flaky or persistently failed\n"

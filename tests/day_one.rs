@@ -493,3 +493,46 @@ fn the_dry_run_says_it_would_print_the_trend_summary_line_and_writes_nothing() {
     let (out, _) = day_one(&["--if", "can0"]);
     assert!(!out.contains("trend summary line"), "{out}");
 }
+
+#[test]
+fn trend_fail_on_accepts_any_or_hardware_only_together_with_trend_fail() {
+    for bad in ["sometimes", ""] {
+        let (out, code) = day_one(&[
+            "--history",
+            "/tmp/qrcl_fail_on_unused",
+            "--trend-fail",
+            "--trend-fail-on",
+            bad,
+        ]);
+        assert_eq!(code, 64, "{bad}: {out}");
+        assert!(
+            out.contains("--trend-fail-on needs any or hardware"),
+            "{out}"
+        );
+    }
+    let (out, code) = day_one(&[
+        "--history",
+        "/tmp/qrcl_fail_on_unused",
+        "--trend-fail",
+        "--trend-fail-on",
+    ]);
+    assert_eq!(code, 64, "{out}");
+    let (out, code) = day_one(&[
+        "--history",
+        "/tmp/qrcl_fail_on_unused",
+        "--trend-fail-on",
+        "hardware",
+    ]);
+    assert_eq!(code, 64, "{out}");
+    assert!(out.contains("--trend-fail-on needs --trend-fail"), "{out}");
+    for ok in ["any", "hardware"] {
+        let (out, code) = day_one(&[
+            "--history",
+            "/tmp/qrcl_fail_on_unused",
+            "--trend-fail",
+            "--trend-fail-on",
+            ok,
+        ]);
+        assert_eq!(code, 0, "{ok}: {out}");
+    }
+}

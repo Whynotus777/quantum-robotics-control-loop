@@ -311,3 +311,107 @@ fn trend_json_splits_failed_runs_into_timing_only_and_hardware_failures() {
         human(&m)
     );
 }
+
+#[test]
+fn fail_on_hardware_fails_hardware_failures_and_tolerates_timing_only_failures() {
+    let r = root("fail_on");
+    let timing = json!([{"name": "loop timing against the preflight thresholds", "status": "fail",
+        "detail": "25 of 1000 idle 1 kHz wakes over 10 us late (2.50% against 1%)"}]);
+    let other =
+        json!([{"name": "encoder feedback rate and age", "status": "fail", "detail": "slow"}]);
+    let healthy = [("odrive", 1, "ok"), ("rmd", 3, "ok")];
+    let faulted = [("odrive", 1, "ok"), ("rmd", 3, "no_response")];
+    let ok_run = |dir: &Path, n: &str, ts: &str| run_dir(dir, n, ts, true, "not_ready", &healthy);
+    let timing_run = |dir: &Path, n: &str, ts: &str| {
+        let d = run_dir(dir, n, ts, false, "fail", &healthy);
+        std::fs::write(
+            d.join("readiness.json"),
+            json!({"schema": "control.readiness/1", "checks": timing}).to_string(),
+        )
+        .unwrap();
+    };
+    // A receipt that failed for a non-timing readiness reason while every joint stayed ok.
+    let hw_receipt_run = |dir: &Path, n: &str, ts: &str| {
+        let d = run_dir(dir, n, ts, false, "fail", &healthy);
+        std::fs::write(
+            d.join("readiness.json"),
+            json!({"schema": "control.readiness/1", "checks": other}).to_string(),
+        )
+        .unwrap();
+    };
+    let clean = r.join("clean");
+    ok_run(&clean, "a", "2026-12-18T01:00:00Z");
+    ok_run(&clean, "b", "2026-12-18T02:00:00Z");
+    let timing_only = r.join("timing");
+    ok_run(&timing_only, "a", "2026-12-18T01:00:00Z");
+    timing_run(&timing_only, "b", "2026-12-18T02:00:00Z");
+    let hardware = r.join("hardware");
+    ok_run(&hardware, "a", "2026-12-18T01:00:00Z");
+    hw_receipt_run(&hardware, "b", "2026-12-18T02:00:00Z");
+    let joint = r.join("joint");
+    ok_run(&joint, "a", "2026-12-18T01:00:00Z");
+    run_dir(
+        &joint,
+        "b",
+        "2026-12-18T02:00:00Z",
+        false,
+        "not_ready",
+        &faulted,
+    );
+    let mixed = r.join("mixed");
+    timing_run(&mixed, "a", "2026-12-18T01:00:00Z");
+    hw_receipt_run(&mixed, "b", "2026-12-18T02:00:00Z");
+
+    // (dir, any exit, hardware exit, timing_only, hardware_failures)
+    let cases = [
+        (&clean, 0, 0, 0, 0),
+        (&timing_only, 0, 0, 1, 0),
+        (&hardware, 0, 1, 0, 1),
+        (&joint, 1, 1, 0, 1),
+        (&mixed, 0, 1, 1, 1),
+    ];
+    for (dir, any_code, hw_code, t, h) in cases {
+        let d = dir.to_str().unwrap();
+        for (args, mode, code) in [
+            (vec![d, "--json"], "any", any_code),
+            (vec![d, "--json", "--fail-on", "any"], "any", any_code),
+            (
+                vec![d, "--json", "--fail-on", "hardware"],
+                "hardware",
+                hw_code,
+            ),
+        ] {
+            let (out, got) = trend(&args);
+            let v: Value =
+                serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+            assert_eq!(got, code, "{d} {args:?}: {v}");
+            assert_eq!(v["exit_code"], code, "{d} {args:?}: {v}");
+            assert_eq!(v["fail_on"], mode, "{v}");
+            assert_eq!(v["timing_only_failures"], t, "{v}");
+            assert_eq!(v["hardware_failures"], h, "{v}");
+            assert_eq!(v["healthy"], any_code == 0, "{v}");
+        }
+        let (human, got) = trend(&[d, "--fail-on", "hardware"]);
+        assert_eq!(got, hw_code, "{human}");
+        assert_eq!(
+            human.contains("timing-only failure(s) not counted as failures"),
+            t > 0,
+            "{human}"
+        );
+        assert_eq!(
+            human.contains("HARDWARE FAILURE"),
+            hw_code == 1 && any_code == 0,
+            "{human}"
+        );
+        let (human, got) = trend(&[d]);
+        assert_eq!(got, any_code, "{human}");
+        assert!(!human.contains("fail-on hardware"), "{human}");
+    }
+    for bad in [&["--fail-on", "sometimes"][..], &["--fail-on"][..]] {
+        let mut args = vec![clean.to_str().unwrap()];
+        args.extend_from_slice(bad);
+        let (out, code) = trend(&args);
+        assert_eq!(code, 2, "{bad:?}: {out}");
+        assert!(out.contains("--fail-on needs any or hardware"), "{out}");
+    }
+}

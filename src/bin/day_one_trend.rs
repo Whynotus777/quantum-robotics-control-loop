@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use quantum_control_core::can::day_one_trend::{
-    chronological, load, parse_keep, receipts_in, render, trend_windowed, window,
+    apply_fail_on, chronological, load, parse_fail_on, parse_keep, receipts_in, render,
+    trend_windowed, window, FailOn,
 };
 
 fn main() {
@@ -12,6 +13,7 @@ fn main() {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut errors = Vec::new();
     let mut keep = None;
+    let mut fail_on = FailOn::Any;
     let mut rest = args.iter().filter(|a| *a != "--json");
     while let Some(a) = rest.next() {
         if a == "--keep" {
@@ -19,6 +21,14 @@ fn main() {
                 Some(Ok(k)) => keep = Some(k),
                 Some(Err(e)) => errors.push(e),
                 None => errors.push("--keep needs a positive integer".into()),
+            }
+            continue;
+        }
+        if a == "--fail-on" {
+            match rest.next().map(|v| parse_fail_on(v)) {
+                Some(Ok(f)) => fail_on = f,
+                Some(Err(e)) => errors.push(e),
+                None => errors.push("--fail-on needs any or hardware".into()),
             }
             continue;
         }
@@ -51,7 +61,10 @@ fn main() {
     }
     chronological(&mut runs);
     let total = runs.len();
-    let t = trend_windowed(window(runs, keep), Some(total), keep);
+    let t = apply_fail_on(
+        trend_windowed(window(runs, keep), Some(total), keep),
+        fail_on,
+    );
     if json {
         println!("{t}");
     } else {

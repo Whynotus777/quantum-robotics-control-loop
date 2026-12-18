@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; KEEP=""
+IF=can0; LAYOUT=layouts/odrive-3-bringup.layout; LIVE=0; OUT=day-one-artifacts; ASSIGN=(); BASELINE=""; HISTORY=""; TREND_FAIL=0; FAIL_ON=any; KEEP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --if) IF="$2"; shift 2 ;;
@@ -18,6 +18,7 @@ while [ $# -gt 0 ]; do
     --baseline) BASELINE="$2"; shift 2 ;;
     --history) [ $# -ge 2 ] || { echo "--history needs a directory" >&2; exit 64; }; HISTORY="$2"; shift 2 ;;
     --trend-fail) TREND_FAIL=1; shift ;;
+    --trend-fail-on) [ $# -ge 2 ] || { echo "--trend-fail-on needs any or hardware" >&2; exit 64; }; FAIL_ON="$2"; shift 2 ;;
     --history-keep) [ $# -ge 2 ] || { echo "--history-keep needs a positive integer" >&2; exit 64; }; KEEP="$2"; shift 2 ;;
     --live) LIVE=1; shift ;;
     *) echo "unknown option $1" >&2; exit 64 ;;
@@ -29,6 +30,8 @@ done
 [ -z "$KEEP" ] || [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || { echo "--history-keep needs a positive integer, got $KEEP" >&2; exit 64; }
 [ "$TREND_FAIL" = 0 ] || [ -n "$HISTORY" ] || { echo "--trend-fail needs --history DIR" >&2; exit 64; }
 [ -z "$HISTORY" ] || [ ! -e "$HISTORY" ] || [ -d "$HISTORY" ] || { echo "history $HISTORY is not a directory" >&2; exit 64; }
+case "$FAIL_ON" in any|hardware) ;; *) echo "--trend-fail-on needs any or hardware, got $FAIL_ON" >&2; exit 64 ;; esac
+[ "$FAIL_ON" = any ] || [ "$TREND_FAIL" = 1 ] || { echo "--trend-fail-on needs --trend-fail" >&2; exit 64; }
 VENDORS="$(awk '$1=="joint" { print $3 }' "$LAYOUT" | sort -u | tr '\n' ' ')"
 BUSES="$(awk '$1=="bus" { print $2 }' "$LAYOUT" | tr '\n' ' ')"
 step() { echo; echo "== $*"; }
@@ -71,12 +74,16 @@ archive_and_trend() {
   echo "archived $OUT/summary.json as $run/summary.json"
   local win=()
   [ -z "$KEEP" ] || win=(--keep "$KEEP")
-  "$TREND" "$HISTORY" "${win[@]}" --json > "$OUT/trend.json" || code=$?
-  "$TREND" "$HISTORY" "${win[@]}" || true
+  "$TREND" "$HISTORY" "${win[@]}" --fail-on "$FAIL_ON" --json > "$OUT/trend.json" || code=$?
+  "$TREND" "$HISTORY" "${win[@]}" --fail-on "$FAIL_ON" || true
   echo "saved $OUT/trend.json (trend exit $code)"
   trend_line "$OUT/trend.json"
   if [ "$TREND_FAIL" = 1 ] && [ "$code" = 1 ]; then
-    echo "--trend-fail: the history has a flaky or persistently failed joint"
+    if [ "$FAIL_ON" = hardware ]; then
+      echo "--trend-fail: the history has a flaky or persistently failed joint or a hardware failure"
+    else
+      echo "--trend-fail: the history has a flaky or persistently failed joint"
+    fi
     OK=0
   fi
   [ "$code" != 2 ] || exit 2
