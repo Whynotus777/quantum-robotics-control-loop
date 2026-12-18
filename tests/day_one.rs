@@ -1,4 +1,4 @@
-//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, refuses unknown options, and sends nothing.
+//! The day-one bring-up script's dry run: it prints each step in order (including the layout-driven odrive_diag snapshot plan), handles mixed-vendor layouts cleanly, prints the control.day_one/1 receipt path it would write, refuses unknown options, and sends nothing.
 
 use std::process::Command;
 
@@ -40,6 +40,7 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
         "odrive_diag --can can0 --layout layouts/odrive-3-bringup.layout --report json",
         "bus_diag --can can0 --layout layouts/odrive-3-bringup.layout --bus 0 --report json > day-one-artifacts/bus_diag-bus0.json",
         "readiness plan for can0 (dry run",
+        "would write day-one-artifacts/summary.json (control.day_one/1) on --live",
         "dry run only: nothing was sent",
     ] {
         assert!(out.contains(want), "missing {want:?}\n{out}");
@@ -87,4 +88,29 @@ fn a_cia402_only_layout_uses_bus_diag_and_skips_the_odrive_serial_step() {
 fn an_unknown_option_is_refused() {
     let (out, code) = day_one(&["--bogus"]);
     assert_eq!(code, 64, "{out}");
+}
+
+#[test]
+fn the_dry_run_names_the_receipt_under_the_given_out_dir_and_writes_nothing() {
+    let out_dir = std::env::temp_dir().join(format!("qrcl_day_one_dry_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let (out, code) = day_one(&[
+        "--if",
+        "can0",
+        "--layout",
+        "layouts/mixed-6.layout",
+        "--out",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let want = format!(
+        "would write {}/summary.json (control.day_one/1) on --live",
+        out_dir.display()
+    );
+    assert!(out.contains(&want), "missing {want:?}\n{out}");
+    assert!(
+        !out_dir.exists(),
+        "the dry run must not create {}",
+        out_dir.display()
+    );
 }

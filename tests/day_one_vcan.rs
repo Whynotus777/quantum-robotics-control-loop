@@ -1,0 +1,151 @@
+//! Ignored end-to-end test of scripts/day_one.sh --live on vcan against a simulated mixed-vendor bus (ODrive, CiA 402, RMD, AK): the healthy run exits 0 and writes control.bus_diag/1 snapshots and a control.day_one/1 summary.json with ok true; a faulted AK and a silent RMD exit 1 and still write summary.json with ok false.
+#![cfg(all(feature = "socketcan", target_os = "linux"))]
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use quantum_control_core::can::cia402::can_frame;
+use quantum_control_core::can::odrive::{
+    encode_error, encode_estimates, encode_heartbeat, encode_temperature, encode_version, AxisState,
+};
+use quantum_control_core::can::socket::{RxFilter, SocketBus};
+use quantum_control_core::can::{Frame, FrameBus};
+
+const LAYOUT: &str = "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 odrive id=1 mode=torque bus=0 hz=500 kp=40 kd=2 torque=3\njoint 1 cia402 id=5 mode=torque bus=0 hz=500 kp=40 kd=2 torque=3 rated=5\njoint 2 rmd id=3 mode=velocity bus=0 hz=500 speed=10\njoint 3 ak id=7 mode=position bus=0 hz=500 model=AK70-10 position=3\n";
+
+fn ifname() -> String {
+    std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into())
+}
+
+/// Runs the script from the repo root; stdout and stderr together, and the exit code.
+fn day_one(args: &[&str]) -> (String, i32) {
+    let out = Command::new("bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/day_one.sh"))
+        .args(args)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run scripts/day_one.sh");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn json(path: &std::path::Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{}: {e}\n{text}", path.display()))
+}
+
+#[test]
+#[ignore = "needs a vcan interface"]
+fn day_one_live_writes_a_receipt_when_healthy_and_when_a_joint_is_faulted_or_silent() {
+    let done = Arc::new(AtomicBool::new(false));
+    let ak_error = Arc::new(AtomicU8::new(0));
+    let rmd_silent = Arc::new(AtomicBool::new(false));
+    let sim = {
+        let (done, ak_error, rmd_silent) = (done.clone(), ak_error.clone(), rmd_silent.clone());
+        let mut bus =
+            SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
+        std::thread::spawn(move || {
+            let mut next = Instant::now();
+            while !done.load(Ordering::SeqCst) {
+                if Instant::now() >= next {
+                    bus.send(&encode_heartbeat(1, 0, AxisState::Idle)).unwrap();
+                    bus.send(&encode_estimates(1, 0.0, 0.0)).unwrap();
+                    bus.send(&Frame {
+                        id: 7,
+                        len: 8,
+                        data: [7, 0x80, 0, 0x80, 0, 0, 65, ak_error.load(Ordering::SeqCst)],
+                        extended: false,
+                    })
+                    .unwrap();
+                    next = Instant::now() + Duration::from_millis(10);
+                }
+                let Some(f) = bus.recv(Duration::from_millis(5)).unwrap() else {
+                    continue;
+                };
+                let node = ((f.id & 0x7FF) >> 5) as u8;
+                if node == 1 && f.len == 0 {
+                    match f.id & 0x1F {
+                        0x00 => bus
+                            .send(&encode_version(1, [4, 4, 58], [0, 6, 12], 0))
+                            .unwrap(),
+                        0x03 => bus.send(&encode_error(1, 0, 0)).unwrap(),
+                        0x15 => bus.send(&encode_temperature(1, 36.0, 40.0)).unwrap(),
+                        _ => {}
+                    }
+                } else if f.id == 0x605 && f.len == 8 && f.data[0] == 0x40 {
+                    let index = u16::from_le_bytes([f.data[1], f.data[2]]);
+                    let value: u16 = if index == 0x6041 { 0x0237 } else { 0 };
+                    let [lo, hi] = value.to_le_bytes();
+                    let [i0, i1] = index.to_le_bytes();
+                    bus.send(&can_frame(0x585, 8, [0x4B, i0, i1, 0, lo, hi, 0, 0]))
+                        .unwrap();
+                } else if f.id == 0x143 && f.data[0] == 0x9A && !rmd_silent.load(Ordering::SeqCst) {
+                    bus.send(&Frame {
+                        id: 0x243,
+                        len: 8,
+                        data: [0x9A, 31, 0, 0, 0, 0, 0, 0],
+                        extended: false,
+                    })
+                    .unwrap();
+                }
+            }
+        })
+    };
+
+    let dir = std::env::temp_dir().join(format!("qrcl_day_one_vcan_{}", std::process::id()));
+    let layout = dir.join("mixed.layout");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&layout, LAYOUT).unwrap();
+    let (layout_s, iface) = (layout.to_str().unwrap().to_string(), ifname());
+    eprintln!("DAY_ONE_VCAN start: scripts/day_one.sh --live on {iface}, mixed ODrive + CiA 402 + RMD + AK");
+
+    let healthy = dir.join("healthy");
+    let (out, code) = day_one(&[
+        "--live",
+        "--if",
+        &iface,
+        "--layout",
+        &layout_s,
+        "--out",
+        healthy.to_str().unwrap(),
+    ]);
+    let summary = json(&healthy.join("summary.json"));
+    let snap = json(&healthy.join("bus_diag-bus0.json"));
+    eprintln!("DAY_ONE_VCAN healthy: exit {code}, summary {summary}");
+    assert_eq!(snap["schema"], "control.bus_diag/1", "{out}");
+    assert_eq!(summary["schema"], "control.day_one/1", "{out}");
+    assert_eq!(code, 0, "{out}\n{summary}");
+    assert_eq!(summary["ok"], true, "{out}\n{summary}");
+    assert_eq!(summary["buses"][0]["exit"], 0);
+    assert_eq!(summary["readiness_exit"], 0, "{out}");
+
+    ak_error.store(2, Ordering::SeqCst);
+    rmd_silent.store(true, Ordering::SeqCst);
+    let faulted = dir.join("faulted");
+    let (out, code) = day_one(&[
+        "--live",
+        "--if",
+        &iface,
+        "--layout",
+        &layout_s,
+        "--out",
+        faulted.to_str().unwrap(),
+    ]);
+    let summary = json(&faulted.join("summary.json"));
+    let snap = json(&faulted.join("bus_diag-bus0.json"));
+    eprintln!("DAY_ONE_VCAN faulted: exit {code}, summary {summary}");
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(summary["schema"], "control.day_one/1");
+    assert_eq!(summary["ok"], false, "{summary}");
+    assert_eq!(summary["buses"][0]["exit"], 1, "{summary}");
+    assert_eq!(snap["joints"][3]["status"], "fault", "{snap}");
+    assert_eq!(snap["joints"][2]["status"], "no_response", "{snap}");
+
+    done.store(true, Ordering::SeqCst);
+    sim.join().unwrap();
+    eprintln!("DAY_ONE_VCAN passed: healthy receipt ok true, faulted receipt ok false");
+}
