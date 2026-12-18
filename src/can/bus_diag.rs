@@ -61,6 +61,8 @@ pub struct BusConfig {
     pub joints: Vec<(usize, Joint)>,
     pub window: Duration,
     pub thresholds: Thresholds,
+    /// Applied to every vendor that reports a temperature, unlike the ODrive-only FET and motor limits.
+    pub max_temp_c: Option<f32>,
 }
 
 impl BusConfig {
@@ -83,6 +85,7 @@ impl BusConfig {
             joints,
             window,
             thresholds,
+            max_temp_c: None,
         }
     }
 }
@@ -296,6 +299,32 @@ impl JointDiag {
         }
     }
 
+    /// Bus voltage and temperature limits, checked on whatever the joint reported.
+    fn apply_limits(&mut self, t: &Thresholds, max_temp_c: Option<f32>) {
+        if !self.seen {
+            return;
+        }
+        let mut over = Vec::new();
+        if let Some(v) = self.voltage_v {
+            if let Some(min) = t.min_vbus_v.filter(|&m| v < m) {
+                over.push(format!("vbus {v:.2} V below min {min:.2} V"));
+            }
+            if let Some(max) = t.max_vbus_v.filter(|&m| v > m) {
+                over.push(format!("vbus {v:.2} V above max {max:.2} V"));
+            }
+        }
+        if let (Some(temp), Some(max)) = (self.temp_c, max_temp_c) {
+            if temp > max {
+                over.push(format!("temp {temp:.1} C above max {max:.1} C"));
+            }
+        }
+        for why in over {
+            if !self.findings.contains(&why) {
+                self.fault(why);
+            }
+        }
+    }
+
     fn judge(&mut self) {
         if !self.seen {
             self.status = Status::NoResponse;
@@ -409,6 +438,7 @@ pub fn snapshot<B: FrameBus>(
             }
         }
         j.judge();
+        j.apply_limits(&cfg.thresholds, cfg.max_temp_c);
     }
     Ok(BusReport {
         interface: interface.to_string(),
@@ -447,6 +477,34 @@ fn num<T: std::fmt::Display>(v: Option<T>, prec: Option<usize>) -> String {
     }
 }
 
+/// Joint counts by status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub total: usize,
+    pub ok: usize,
+    pub warn: usize,
+    pub fault: usize,
+    pub no_response: usize,
+}
+
+impl BusReport {
+    pub fn summary(&self) -> Summary {
+        let mut s = Summary {
+            total: self.joints.len(),
+            ..Summary::default()
+        };
+        for j in &self.joints {
+            match j.status {
+                Status::Ok => s.ok += 1,
+                Status::Warn => s.warn += 1,
+                Status::Fault => s.fault += 1,
+                Status::NoResponse => s.no_response += 1,
+            }
+        }
+        s
+    }
+}
+
 /// One line per joint: status, joint index, vendor, id, state, error, temperature, voltage and findings.
 pub fn render(report: &BusReport) -> String {
     let mut out = format!(
@@ -481,6 +539,12 @@ pub fn render(report: &BusReport) -> String {
             }
         );
     }
+    let s = report.summary();
+    let _ = writeln!(
+        out,
+        "summary: total={} ok={} warn={} fault={} no_response={}",
+        s.total, s.ok, s.warn, s.fault, s.no_response
+    );
     out
 }
 
@@ -507,12 +571,17 @@ pub fn render_json(report: &BusReport) -> String {
         })
         .collect();
     format!(
-        r#"{{"schema":"{SCHEMA}","interface":{},"bus":{},"window_ms":{},"frames":{},"healthy":{},"joints":[{}]}}"#,
+        r#"{{"schema":"{SCHEMA}","interface":{},"bus":{},"window_ms":{},"frames":{},"healthy":{},"summary":{{"total":{},"ok":{},"warn":{},"fault":{},"no_response":{}}},"joints":[{}]}}"#,
         json_str(&report.interface),
         report.bus,
         report.window_ms,
         report.frames,
         report.healthy(),
+        report.summary().total,
+        report.summary().ok,
+        report.summary().warn,
+        report.summary().fault,
+        report.summary().no_response,
         joints.join(",")
     )
 }

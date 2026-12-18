@@ -217,3 +217,54 @@ fn the_plan_lists_each_joint_and_watch_streams_count_lines() {
         assert_eq!(v["schema"], SCHEMA);
     }
 }
+
+#[test]
+fn summary_counts_statuses_and_temperature_limits_apply_to_every_vendor() {
+    let mut bus = Bus::new(vec![ak_reply(7, 65, 0)]);
+    let r = snapshot(&mut bus, "can0", &cfg()).unwrap();
+    assert_eq!(
+        r.summary(),
+        quantum_control_core::can::bus_diag::Summary {
+            total: 4,
+            ok: 4,
+            warn: 0,
+            fault: 0,
+            no_response: 0
+        }
+    );
+    assert!(render(&r).contains("summary: total=4 ok=4 warn=0 fault=0 no_response=0"));
+    let v: serde_json::Value = serde_json::from_str(&render_json(&r)).unwrap();
+    assert_eq!(v["summary"]["total"], 4);
+    assert_eq!(v["summary"]["ok"], 4);
+
+    // AK at 25 C and RMD at 31 C: a 28 C limit faults only the RMD; the ODrive FET is 36 C.
+    let mut c = cfg();
+    c.max_temp_c = Some(28.0);
+    let mut bus = Bus::new(vec![ak_reply(7, 65, 0)]);
+    let r = snapshot(&mut bus, "can0", &c).unwrap();
+    let s = r.summary();
+    assert_eq!((s.fault, s.ok), (2, 2), "{}", render(&r));
+    assert!(
+        r.joints[2]
+            .findings
+            .iter()
+            .any(|f| f.contains("temp 31.0 C above max 28.0 C")),
+        "{}",
+        render(&r)
+    );
+    assert!(
+        r.joints[0]
+            .findings
+            .iter()
+            .any(|f| f.contains("above max 28.0 C")),
+        "{}",
+        render(&r)
+    );
+    assert_eq!(r.joints[3].status, Status::Ok);
+
+    // Silent joints are counted as no_response and not judged against limits.
+    let mut silent = Bus::new(vec![]);
+    silent.mute = true;
+    let r = snapshot(&mut silent, "can0", &c).unwrap();
+    assert_eq!(r.summary().no_response, 4);
+}

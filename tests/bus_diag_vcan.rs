@@ -92,6 +92,7 @@ fn the_cli_rates_a_mixed_bus_healthy_faulted_and_silent_joints() {
     std::fs::write(&path, LAYOUT).expect("write layout");
     let layout = path.to_str().unwrap().to_string();
     let i = ifname();
+    eprintln!("BUS_DIAG_VCAN start: mixed ODrive + CiA 402 + RMD + AK on {i}");
 
     let (out, code) = cli(&["--layout", &layout, "--can", &i, "--window-ms", "200"]);
     assert_eq!(code, 0, "{out}");
@@ -141,6 +142,25 @@ fn the_cli_rates_a_mixed_bus_healthy_faulted_and_silent_joints() {
         "{out}"
     );
 
+    let (out, code) = cli(&[
+        "--layout",
+        &layout,
+        "--can",
+        &i,
+        "--window-ms",
+        "200",
+        "--report",
+        "json",
+        "--max-temp-c",
+        "28",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("json");
+    assert_eq!(v["joints"][2]["status"], "fault", "{out}");
+    assert_eq!(v["joints"][0]["status"], "fault", "{out}");
+    assert_eq!(v["summary"]["fault"], 2, "{out}");
+    assert_eq!(v["summary"]["total"], 4, "{out}");
+
     ak_error.store(2, Ordering::SeqCst);
     rmd_silent.store(true, Ordering::SeqCst);
     let (out, code) = cli(&[
@@ -162,4 +182,7 @@ fn the_cli_rates_a_mixed_bus_healthy_faulted_and_silent_joints() {
     let _ = std::fs::remove_file(&path);
     done.store(true, Ordering::SeqCst);
     sim.join().unwrap();
+    eprintln!(
+        "BUS_DIAG_VCAN passed: healthy snapshot, watch, dry run, faulted AK and silent RMD exit 1"
+    );
 }

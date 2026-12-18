@@ -36,7 +36,7 @@ fn main() {
     };
     let has = |name: &str| args.iter().any(|a| a == name);
     let Some(path) = flag("--layout") else {
-        eprintln!("usage: bus_diag --layout FILE [--bus N] [--can IFACE] [--window-ms 500] [--min-vbus V] [--max-vbus V] [--max-fet-c C] [--max-motor-c C] [--report json] [--watch [--interval-ms 1000] [--count N]] [--dry-run]");
+        eprintln!("usage: bus_diag --layout FILE [--bus N] [--can IFACE] [--window-ms 500] [--min-vbus V] [--max-vbus V] [--max-fet-c C] [--max-motor-c C] [--max-temp-c C] [--report json] [--watch [--interval-ms 1000] [--count N]] [--dry-run]");
         std::process::exit(2);
     };
     let bus_index: usize = flag("--bus").map_or(0, |v| {
@@ -66,6 +66,8 @@ fn main() {
             max_motor_c: f32_flag("--max-motor-c"),
         },
     );
+    let mut cfg = cfg;
+    cfg.max_temp_c = f32_flag("--max-temp-c");
     if cfg.joints.is_empty() {
         eprintln!("layout {path} has no joints on bus {bus_index}");
         std::process::exit(2);

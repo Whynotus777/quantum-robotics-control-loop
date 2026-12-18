@@ -22,7 +22,7 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
         "== build",
         "== 1. bus up",
         "== 2. drives on the bus",
-        "== 3. power, thermal and error snapshot",
+        "== 3. health snapshot",
         "== 4. what readiness",
         "== 5. readiness",
     ];
@@ -38,6 +38,7 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
         "DRY RUN: would send id 0x7e6",
         "odrive_diag plan for can0 (dry run",
         "odrive_diag --can can0 --layout layouts/odrive-3-bringup.layout --report json",
+        "bus_diag --can can0 --layout layouts/odrive-3-bringup.layout --bus 0 --report json > day-one-artifacts/bus_diag-bus0.json",
         "readiness plan for can0 (dry run",
         "dry run only: nothing was sent",
     ] {
@@ -53,14 +54,33 @@ fn the_dry_run_prints_the_steps_in_order_and_sends_nothing() {
 fn the_dry_run_handles_a_mixed_vendor_layout_cleanly() {
     let (out, code) = day_one(&["--if", "can0", "--layout", "layouts/mixed-6.layout"]);
     assert_eq!(code, 0, "{out}");
-    assert!(
-        out.contains("node 1: query version") && out.contains("node 2: query version"),
-        "{out}"
-    );
-    assert!(
-        out.contains("skipped 4 non-odrive joint(s)") && out.contains("ak") && out.contains("rmd"),
-        "{out}"
-    );
+    for want in [
+        "bus_diag plan for can0 bus 0",
+        "joint 2 ak id=1",
+        "bus_diag --can can1 --layout layouts/mixed-6.layout --bus 1",
+        "bus_diag --can can2 --layout layouts/mixed-6.layout --bus 2",
+        "bus_diag-bus2.json",
+    ] {
+        assert!(
+            out.contains(want),
+            "missing {want:?}
+{out}"
+        );
+    }
+    assert!(!out.contains("odrive_diag plan"), "{out}");
+}
+
+#[test]
+fn a_cia402_only_layout_uses_bus_diag_and_skips_the_odrive_serial_step() {
+    let dir = std::env::temp_dir().join("qrcl_day_one_cia402.layout");
+    std::fs::write(&dir, "layout 2\nloop_hz 500\ndetection fast\nbus 0 classic 1000000\njoint 0 cia402 id=1 mode=torque bus=0 hz=500 kp=40 kd=2 torque=3 rated=5\n").unwrap();
+    let (out, code) = day_one(&["--if", "can0", "--layout", dir.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&dir);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("joint 0 cia402 id=1"), "{out}");
+    assert!(out.contains("bus_diag-bus0.json"), "{out}");
+    assert!(!out.contains("odrive_address enumerate"), "{out}");
+    assert!(!out.contains("odrive_diag plan"), "{out}");
 }
 
 #[test]
