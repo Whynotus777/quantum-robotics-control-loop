@@ -1239,6 +1239,8 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
                 "--endpoints",
             ])
             .arg(&endpoints)
+            // Like the library config's enforce_timing: false, so a shared runner's wake jitter is reported, not a failed verdict.
+            .args(["--timing", "report"])
             .args(extra)
             .output()
             .expect("run bench_bringup");
