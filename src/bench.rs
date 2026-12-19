@@ -429,7 +429,11 @@ pub fn render_trend(t: &serde_json::Value) -> String {
         v.as_f64()
             .map_or("- ms".to_string(), |m| format!("{m:.1} ms"))
     };
-    let mut out = format!(
+    let mut out = match t["total_runs"].as_u64() {
+        Some(total) => format!("window: last {} of {total} runs\n", t["run_count"]),
+        None => String::new(),
+    };
+    out += &format!(
         "bench bring-up trend: {} runs, {} passed, {} failed, pass rate {:.1}%, latest {}\n",
         t["run_count"],
         t["passed_count"],
@@ -628,5 +632,11 @@ pub fn apply_trend_jog_wait_drift(
     t["max_jog_wait_drift_budget_us"] = json!(budget_us);
     t["jog_wait_drift_breached"] = json!(breached);
     t["drift_breaching_buses"] = json!(breaching);
+    t
+}
+
+/// Marks a bench bring-up trend (control.bench_bringup_trend/1) computed over the latest runs of a longer series: adds total_runs, the number of reports before --last N kept only the latest ones, so JSON and text say which window the trend covers.
+pub fn mark_trend_window(mut t: serde_json::Value, total_runs: usize) -> serde_json::Value {
+    t["total_runs"] = serde_json::json!(total_runs);
     t
 }

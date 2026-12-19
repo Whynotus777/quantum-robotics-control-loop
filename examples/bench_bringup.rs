@@ -300,6 +300,23 @@ fn main() {
             }
         };
         let drift_value = drift_at.and_then(|b| args.get(b + 1));
+        // --last N: trend only the latest N reports of the series, so older archives stay but do not count.
+        let last_at = args.iter().position(|a| a == "--last");
+        let last = match last_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") => match v.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    eprintln!("bench_bringup: --last needs a positive integer of runs, got {v:?}");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                eprintln!("bench_bringup: --last needs a positive integer of runs");
+                std::process::exit(2);
+            }
+        };
+        let last_value = last_at.and_then(|b| args.get(b + 1));
         let files: Vec<&String> = args[i + 1..]
             .iter()
             .filter(|a| {
@@ -307,9 +324,11 @@ fn main() {
                     && *a != "--max-jog-wait-us"
                     && *a != "--max-jog-wait-delta-us"
                     && *a != "--max-jog-wait-drift-us"
+                    && *a != "--last"
                     && Some(*a) != budget_value
                     && Some(*a) != delta_value
                     && Some(*a) != drift_value
+                    && Some(*a) != last_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -343,6 +362,10 @@ fn main() {
             }
             std::process::exit(2);
         }
+        let total = reports.len();
+        if let Some(n) = last {
+            reports.drain(..total.saturating_sub(n));
+        }
         let t = quantum_control_core::bench::trend_reports(&reports);
         let t = match budget {
             Some(us) => quantum_control_core::bench::apply_jog_wait_budget(t, us, &reports),
@@ -354,6 +377,10 @@ fn main() {
         };
         let t = match drift_budget {
             Some(us) => quantum_control_core::bench::apply_trend_jog_wait_drift(t, us, &reports),
+            None => t,
+        };
+        let t = match last {
+            Some(_) => quantum_control_core::bench::mark_trend_window(t, total),
             None => t,
         };
         if args.iter().any(|a| a == "--json") {

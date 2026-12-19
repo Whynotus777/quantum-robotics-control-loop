@@ -883,6 +883,96 @@ fn the_trend_jog_wait_drift_budget_exits_one_on_creep_and_two_on_an_invalid_budg
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// bench_bringup --trend DIR --last N trends only the latest N reports in series order (human and --json report the window and the total), so the jog-wait budget, delta and drift gates judge only those runs; N larger than the series keeps every run, N == 0, a missing or non-numeric N exits 2, and without --last the output is unchanged.
+#[test]
+fn the_trend_last_window_keeps_the_latest_runs_and_rejects_a_zero_or_invalid_count() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_trend_last_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    // The oldest run is slow; the latest three creep 500 -> 560 -> 620.
+    for (name, wait) in [
+        ("01.json", 5000),
+        ("02.json", 500),
+        ("03.json", 560),
+        ("04.json", 620),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"ok","jog_worst_wait_us":[{wait}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let trend = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(["--trend", "."])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --trend");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, _) = trend(&[]);
+    assert!(!text.contains("window"), "{text}");
+    assert_eq!(trend(&["--max-jog-wait-us", "1000"]).1, Some(1));
+    let (text, code) = trend(&["--last", "3", "--max-jog-wait-us", "1000"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.starts_with("window: last 3 of 4 runs\n"), "{text}");
+    assert_eq!(
+        trend(&["--last", "3", "--max-jog-wait-delta-us", "100"]).1,
+        Some(0)
+    );
+    assert_eq!(
+        trend(&["--last", "3", "--max-jog-wait-drift-us", "100"]).1,
+        Some(1)
+    );
+    assert_eq!(
+        trend(&["--last", "3", "--max-jog-wait-drift-us", "120"]).1,
+        Some(0)
+    );
+    let (json, code) = trend(&["--json", "--last", "2"]);
+    let t: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(
+        (&t["run_count"], &t["total_runs"]),
+        (&serde_json::json!(2), &serde_json::json!(4)),
+        "{t}"
+    );
+    let (json, _) = trend(&["--json", "--last", "9"]);
+    let t: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(
+        (&t["run_count"], &t["total_runs"]),
+        (&serde_json::json!(4), &serde_json::json!(4)),
+        "{t}"
+    );
+    let (json, _) = trend(&["--json"]);
+    assert!(
+        !json.contains("total_runs"),
+        "default JSON stays unchanged: {json}"
+    );
+    for bad in [
+        &["--last", "0"][..],
+        &["--last", "x"],
+        &["--last", "-1"],
+        &["--last"],
+    ] {
+        assert_eq!(trend(bad).1, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// bench_bringup --trend accepts directories: their .json files are taken in sorted filename order, unrelated .json and non-.json files are skipped, a directory mixes with explicit files and with --max-jog-wait-us and --json, an explicit bad file still exits 2, and a directory with no control.bench_bringup/1 report exits 2.
 #[test]
 fn the_trend_flag_reads_directories_in_sorted_order_and_rejects_directories_without_reports() {

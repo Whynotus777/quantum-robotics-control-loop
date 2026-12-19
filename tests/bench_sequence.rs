@@ -666,3 +666,21 @@ fn the_trend_jog_wait_drift_budget_fails_creep_from_the_first_run_to_the_latest(
         .get("max_jog_wait_drift_budget_us")
         .is_none());
 }
+
+/// Marking a trend window adds total_runs to the JSON and a "window: last N of M runs" line ahead of the trend header; an unmarked trend prints neither.
+#[test]
+fn a_marked_trend_window_reports_the_window_and_the_total_runs() {
+    use quantum_control_core::bench::{mark_trend_window, render_trend, trend_reports};
+    let runs = [
+        report("pass", "pass", Some("[500]")),
+        report("pass", "pass", Some("[520]")),
+    ];
+    let plain = trend_reports(&runs);
+    assert!(plain.get("total_runs").is_none());
+    assert!(render_trend(&plain).starts_with("bench bring-up trend: 2 runs"));
+    let marked = mark_trend_window(plain, 5);
+    assert_eq!(marked["total_runs"], 5);
+    assert!(
+        render_trend(&marked).starts_with("window: last 2 of 5 runs\nbench bring-up trend: 2 runs")
+    );
+}
