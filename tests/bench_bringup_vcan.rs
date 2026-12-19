@@ -870,3 +870,112 @@ fn the_summary_flag_renders_every_report_in_a_directory_in_sorted_order() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --diff DIR compares the second-latest report in DIR with its latest in sorted filename order, skipping unrelated files (exit 0 when not regressed, 1 when regressed, 2 with fewer than 2 reports or a single file); --diff BEFORE AFTER takes directories as their latest report and keeps file behavior.
+#[test]
+fn the_diff_flag_compares_the_latest_reports_of_directories() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_diff_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let improved = dir.join("improved");
+    let regressed = dir.join("regressed");
+    let one = dir.join("one");
+    for d in [&improved, &regressed, &one] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let report = |verdict: &str, wait: u64| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"d","jog_worst_wait_us":[{wait}]}}]}}"#
+        )
+    };
+    std::fs::write(improved.join("01-a.json"), report("pass", 525)).unwrap();
+    std::fs::write(improved.join("02-b.json"), report("fail", 6997)).unwrap();
+    std::fs::write(improved.join("03-c.json"), report("pass", 540)).unwrap();
+    std::fs::write(
+        improved.join("trend.json"),
+        r#"{"schema":"control.bench_bringup_trend/1"}"#,
+    )
+    .unwrap();
+    std::fs::write(improved.join("notes.txt"), "not json").unwrap();
+    std::fs::write(regressed.join("01.json"), report("pass", 525)).unwrap();
+    std::fs::write(regressed.join("02.json"), report("pass", 540)).unwrap();
+    std::fs::write(regressed.join("03.json"), report("fail", 6997)).unwrap();
+    std::fs::write(one.join("01.json"), report("pass", 525)).unwrap();
+
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let diff = |args: &[&std::path::Path], extra: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--diff")
+            .args(args)
+            .args(extra)
+            .output()
+            .expect("run bench_bringup --diff");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let parse = |json: &str| {
+        serde_json::from_str::<serde_json::Value>(json).unwrap_or_else(|e| panic!("{e}: {json}"))
+    };
+
+    let (text, _, code) = diff(&[&improved], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with("bench bring-up diff: fail -> pass (improved)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("jog worst wait bus 0: 6997 -> 540 us (-6457)"),
+        "{text}"
+    );
+    let (text, _, code) = diff(&[&regressed], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.starts_with("bench bring-up diff: pass -> fail (regressed)\n"),
+        "{text}"
+    );
+    let (_, err, code) = diff(&[&one], &[]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("holds fewer than 2 control.bench_bringup/1 reports"),
+        "{err}"
+    );
+    assert_eq!(diff(&[&dir.join("missing")], &[]).2, Some(2));
+    assert_eq!(diff(&[&improved.join("01-a.json")], &[]).2, Some(2));
+
+    let (json, _, code) = diff(&[&regressed, &improved], &["--json"]);
+    let d = parse(&json);
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(d["schema"], "control.bench_bringup_diff/1");
+    assert_eq!(
+        (&d["before_verdict"], &d["after_verdict"], &d["transition"]),
+        (
+            &serde_json::json!("fail"),
+            &serde_json::json!("pass"),
+            &serde_json::json!("improved")
+        ),
+        "{d}"
+    );
+    let (text, _, code) = diff(&[&improved.join("01-a.json"), &regressed], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.starts_with("bench bring-up diff: pass -> fail (regressed)\n"),
+        "{text}"
+    );
+    let (text, _, code) = diff(
+        &[&improved.join("01-a.json"), &improved.join("02-b.json")],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.starts_with("bench bring-up diff: pass -> fail (regressed)\n"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

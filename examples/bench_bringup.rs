@@ -79,9 +79,14 @@ fn main() {
         print!("{}", quantum_control_core::bench::format_summary(&report));
         std::process::exit(i32::from(report["verdict"] != "pass"));
     }
-    // bench_bringup --diff BEFORE AFTER [--json] compares two saved control.bench_bringup/1 reports without touching a bus.
+    // bench_bringup --diff BEFORE AFTER [--json] compares two saved control.bench_bringup/1 reports (a directory stands for its latest), and --diff DIR compares the second-latest report in DIR with its latest, without touching a bus.
     if let Some(i) = args.iter().position(|a| a == "--diff") {
+        // A directory stands for its latest control.bench_bringup/1 report in sorted filename order.
         let read = |path: &String| -> Result<serde_json::Value, String> {
+            if std::path::Path::new(path).is_dir() {
+                return reports_in(path)
+                    .map(|mut found| found.pop().expect("reports_in is not empty").1);
+            }
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
             let v: serde_json::Value =
@@ -91,8 +96,42 @@ fn main() {
             }
             Ok(v)
         };
-        let (Some(before), Some(after)) = (args.get(i + 1), args.get(i + 2)) else {
-            eprintln!("usage: bench_bringup --diff BEFORE AFTER [--json]");
+        let operands: Vec<&String> = args[i + 1..].iter().filter(|a| *a != "--json").collect();
+        // --diff DIR compares the second-latest report in DIR with its latest.
+        if let [dir] = operands[..] {
+            let pair = if std::path::Path::new(dir).is_dir() {
+                reports_in(dir).and_then(|found| match &found[..] {
+                    [.., (_, before), (_, after)] => Ok((before.clone(), after.clone())),
+                    _ => Err(format!(
+                        "{dir} holds fewer than 2 control.bench_bringup/1 reports"
+                    )),
+                })
+            } else {
+                Err(format!(
+                    "{dir} is not a directory; --diff needs BEFORE and AFTER, or one directory"
+                ))
+            };
+            match pair {
+                Ok((before, after)) => {
+                    let d = quantum_control_core::bench::diff_reports(&before, &after);
+                    if args.iter().any(|a| a == "--json") {
+                        println!("{d}");
+                    } else {
+                        print!("{}", quantum_control_core::bench::render_diff(&d));
+                    }
+                    std::process::exit(d["exit_code"].as_i64().unwrap_or(1) as i32);
+                }
+                Err(e) => {
+                    eprintln!("bench_bringup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let (Some(before), Some(after)) = (
+            operands.first().copied().filter(|_| operands.len() == 2),
+            operands.get(1).copied(),
+        ) else {
+            eprintln!("usage: bench_bringup --diff BEFORE AFTER [--json] | bench_bringup --diff DIR [--json]");
             std::process::exit(2);
         };
         let (before, after) = (read(before), read(after));
