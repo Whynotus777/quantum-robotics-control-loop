@@ -6923,3 +6923,306 @@ fn the_min_reports_flag_exits_one_when_fewer_than_n_reports_survive() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn the_no_header_flag_drops_only_the_csv_header_line() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_no_header_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "pass", "200,50"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+    let strip = |csv: &[u8]| match csv.iter().position(|b| *b == b'\n') {
+        Some(i) => csv[i + 1..].to_vec(),
+        None => Vec::new(),
+    };
+
+    let cases: &[(&[&str], i32)] = &[
+        (&["--summary", ".", "--csv", "--match", "alpha"], 0),
+        (&["--summary", ".", "--csv"], 1),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            1,
+        ),
+        (&["--summary", ".", "--csv", "--match", "nomatch"], 0),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--match",
+                "nomatch",
+                "--fail-on-empty",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--match",
+                "alpha",
+                "--min-reports",
+                "3",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--match",
+                "a",
+                "--exclude",
+                "beta",
+            ],
+            0,
+        ),
+        (&["--summary", ".", "--csv", "--first", "1"], 0),
+        (
+            &["--summary", ".", "--csv", "--last", "2", "--only-failed"],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--only-passed",
+                "--min-wait-us",
+                "300",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--max-wait-us",
+                "250",
+                "--bus",
+                "0",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--csv",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            0,
+        ),
+        (&["--trend", ".", "--csv", "--match", "alpha"], 0),
+        (&["--trend", ".", "--csv"], 1),
+        (
+            &[
+                "--trend",
+                ".",
+                "--csv",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--csv",
+                "--match",
+                "nomatch",
+                "--fail-on-empty",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--csv",
+                "--match",
+                "alpha",
+                "--min-reports",
+                "3",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--csv",
+                "--exclude",
+                "alpha",
+                "--first",
+                "1",
+                "--bus",
+                "vcan1",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--csv",
+                "--last",
+                "3",
+                "--only-passed",
+                "--max-wait-us",
+                "600",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--csv",
+                "--min-wait-us",
+                "100",
+                "--only-failed",
+            ],
+            1,
+        ),
+        (&["--trend", ".", "--csv", "--reverse"], 1),
+    ];
+    for (case, code) in cases {
+        let (plain, plain_err, plain_code) = run(case);
+        assert_eq!(plain_code, Some(*code), "{case:?}");
+        let mut n = case.to_vec();
+        n.push("--no-header");
+        let want = strip(&plain);
+        let (nout, nerr, ncode) = run(&n);
+        assert_eq!(
+            (nout, nerr, ncode),
+            (want.clone(), plain_err.clone(), Some(*code)),
+            "{n:?}"
+        );
+        // --out gets the same headerless rows; --quiet prints nothing and keeps the exit code.
+        let mut o = n.clone();
+        o.extend(["--out", "n.csv"]);
+        let (oout, _, ocode) = run(&o);
+        assert_eq!((oout.len(), ocode), (0, Some(*code)), "{o:?}");
+        assert_eq!(std::fs::read(dir.join("n.csv")).unwrap(), want, "{o:?}");
+        n.push("--quiet");
+        let (qout, qerr, qcode) = run(&n);
+        assert_eq!(
+            (qout.len(), qerr, qcode),
+            (0, plain_err, Some(*code)),
+            "{n:?}"
+        );
+        n.extend(["--out", "n.csv"]);
+        let (qout, _, qcode) = run(&n);
+        assert_eq!((qout.len(), qcode), (0, Some(*code)), "{n:?}");
+        assert_eq!(std::fs::read(dir.join("n.csv")).unwrap(), want, "{n:?}");
+    }
+
+    // A directory holding no reports: --fail-on-empty / --min-reports exit 1 and the CSV body is empty.
+    for case in [
+        &["--summary", ".", "--csv", "--fail-on-empty"][..],
+        &["--trend", ".", "--csv", "--fail-on-empty"],
+        &["--summary", ".", "--csv", "--min-reports", "1"],
+        &["--trend", ".", "--csv", "--min-reports", "1"],
+    ] {
+        let (plain, _, plain_code) = run_in(&empty, case);
+        assert_eq!(plain_code, Some(1), "{case:?}");
+        assert!(!plain.is_empty() && strip(&plain).is_empty(), "{case:?}");
+        let mut n = case.to_vec();
+        n.push("--no-header");
+        let (nout, _, ncode) = run_in(&empty, &n);
+        assert_eq!((nout.len(), ncode), (0, Some(1)), "{n:?}");
+        n.extend(["--out", "n.csv"]);
+        run_in(&empty, &n);
+        assert!(
+            std::fs::read(empty.join("n.csv")).unwrap().is_empty(),
+            "{n:?}"
+        );
+    }
+
+    for bad in [
+        &["--summary", ".", "--no-header"][..],
+        &["--trend", ".", "--no-header"],
+        &["--summary", ".", "--json", "--no-header"],
+        &["--summary", ".", "--json", "--csv", "--no-header"],
+        &["--trend", ".", "--json", "--no-header"],
+        &["--summary", "01-alpha.json", "--csv", "--no-header"],
+        &["--trend", "01-alpha.json", "--csv", "--no-header"],
+        &[
+            "--trend",
+            "01-alpha.json",
+            "02-beta.json",
+            "--csv",
+            "--no-header",
+        ],
+        &[
+            "--diff",
+            "01-alpha.json",
+            "02-beta.json",
+            "--csv",
+            "--no-header",
+        ],
+        &["--can", "vcan0", "--csv", "--no-header"],
+        &["--no-header"],
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--no-header needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

@@ -37,6 +37,17 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --no-header on --summary DIR --csv or --trend DIR --csv: drop only the CSV header line, from stdout and from --out.
+    let no_header = args.iter().any(|a| a == "--no-header");
+    if no_header
+        && (!args.iter().any(|a| a == "--csv")
+            || args.iter().any(|a| a == "--json")
+            || !(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --no-header needs --csv with --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
     // --csv renders an offline --summary, a --trend or a --diff; --json and --csv cannot both choose the output format.
     if args.iter().any(|a| a == "--csv") {
         let offline_summary =
@@ -79,6 +90,12 @@ fn main() {
         std::process::exit(2);
     }
     let emit = |text: String| {
+        let text = if no_header {
+            text.split_once('\n')
+                .map_or(String::new(), |(_, rows)| rows.to_string())
+        } else {
+            text
+        };
         if let Some(path) = &out_path {
             if let Err(e) = quantum_control_core::bench::write_atomic(path, &text) {
                 eprintln!("bench_bringup: {e}");
@@ -450,6 +467,7 @@ fn main() {
                 && *a != "--reverse"
                 && *a != "--fail-on-empty"
                 && *a != "--quiet"
+                && *a != "--no-header"
                 && *a != "--min-reports"
                 && Some(*a) != min_reports_value
                 && Some(*a) != budget_value
@@ -520,6 +538,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if no_header && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --no-header needs --csv with --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -990,6 +1014,7 @@ fn main() {
                     && *a != "--reverse"
                     && *a != "--fail-on-empty"
                     && *a != "--quiet"
+                    && *a != "--no-header"
                     && *a != "--min-reports"
                     && Some(*a) != min_reports_value
             })
@@ -1096,6 +1121,12 @@ fn main() {
         if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if no_header && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --no-header needs --csv with --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
