@@ -142,6 +142,31 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // --top N on --summary DIR: after --last, --only-failed and --sort, keep only the first N rows.
+    let top_at = args.iter().position(|a| a == "--top");
+    let top_value = top_at
+        .and_then(|b| args.get(b + 1))
+        .filter(|v| !v.starts_with("--"));
+    let top = match (top_at, top_value.map(String::as_str)) {
+        (None, _) => None,
+        (Some(_), _)
+            if !args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--can") =>
+        {
+            eprintln!("bench_bringup: --top needs --summary DIR");
+            std::process::exit(2);
+        }
+        (Some(_), Some(v)) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("bench_bringup: --top needs a positive integer of rows, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+        (Some(_), None) => {
+            eprintln!("bench_bringup: --top needs a positive integer of rows");
+            std::process::exit(2);
+        }
+    };
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -206,6 +231,8 @@ fn main() {
                 && *a != "--only-failed"
                 && *a != "--sort"
                 && Some(*a) != sort_value
+                && *a != "--top"
+                && Some(*a) != top_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -233,6 +260,10 @@ fn main() {
         };
         if only_failed && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
+            std::process::exit(2);
+        }
+        if top_at.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!("bench_bringup: --top needs --summary DIR, not a single file");
             std::process::exit(2);
         }
         if sort_at.is_some() && !std::path::Path::new(path).is_dir() {
@@ -274,6 +305,9 @@ fn main() {
                             }
                             .then_with(|| fa.cmp(fb))
                         });
+                    }
+                    if let Some(n) = top {
+                        found.truncate(n);
                     }
                     let mut failed = false;
                     let mut text = String::new();

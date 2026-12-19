@@ -3627,3 +3627,204 @@ fn the_summary_sort_flag_orders_directory_reports_by_name_or_worst_wait() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --top N keeps only the first N rows after --last, --only-failed and --sort, in text, --json, --csv and --out, with --bus and --max-jog-wait-us; N above the row count keeps every row; 0, negative, non-integer or missing values, a single file, --trend, --diff, live --can, or --top without --summary exits 2 with a message starting --top needs.
+#[test]
+fn the_summary_top_flag_keeps_the_first_rows_after_last_only_failed_and_sort() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_top_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        let waits = if waits.is_empty() {
+            String::new()
+        } else {
+            format!(r#","jog_worst_wait_us":[{waits}]"#)
+        };
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine"{waits}}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01.json", "pass", "500,100"),
+        ("02.json", "fail", "300,900"),
+        ("03.json", "pass", "700,200"),
+        ("04.json", "pass", ""),
+        ("05.json", "pass", "300,50"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let json_files = |args: &[&str]| -> (Vec<String>, Option<i32>) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, code) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        let names = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["file"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect();
+        (names, code)
+    };
+    let cases: &[(&[&str], &[&str], i32)] = &[
+        (
+            &["--summary", ".", "--top", "2"],
+            &["01.json", "02.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--sort", "name", "--top", "3"],
+            &["01.json", "02.json", "03.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--sort", "worst-wait", "--top", "2"],
+            &["02.json", "03.json"],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--bus",
+                "0",
+                "--top",
+                "2",
+            ],
+            &["03.json", "01.json"],
+            0,
+        ),
+        // --last 3 keeps 03..05; worst-wait orders 03, 05, 04; top 1 keeps 03.
+        (
+            &[
+                "--summary",
+                ".",
+                "--last",
+                "3",
+                "--sort",
+                "worst-wait",
+                "--top",
+                "1",
+            ],
+            &["03.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--only-failed", "--top", "5"],
+            &["02.json"],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--only-failed",
+                "--max-jog-wait-us",
+                "600",
+                "--sort",
+                "worst-wait",
+                "--top",
+                "1",
+            ],
+            &["02.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--top", "50"],
+            &["01.json", "02.json", "03.json", "04.json", "05.json"],
+            1,
+        ),
+    ];
+    for (args, want, code) in cases {
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+        let (got, c) = json_files(args);
+        assert_eq!((got.clone(), c), (want.clone(), Some(*code)), "{args:?}");
+        let (text, _, tc) = run(args);
+        let text_order: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("== ./"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!((text_order, tc), (want.clone(), Some(*code)), "{args:?}");
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let mut rows: Vec<String> = Vec::new();
+        for r in csv.lines().skip(1) {
+            let f = r
+                .split(',')
+                .next()
+                .unwrap()
+                .trim_start_matches("./")
+                .to_string();
+            if rows.last() != Some(&f) {
+                rows.push(f);
+            }
+        }
+        assert_eq!((rows, cc), (want.clone(), Some(*code)), "{args:?}: {csv}");
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = args.to_vec();
+            a.extend(extra);
+            let (stdout, _, c) = run(&a);
+            a.extend(["--out", "t.txt"]);
+            let (out_stdout, err, out_code) = run(&a);
+            assert_eq!(
+                (out_stdout.as_str(), err.as_str(), out_code),
+                ("", "", c),
+                "{a:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("t.txt")).unwrap(),
+                stdout,
+                "{a:?}"
+            );
+        }
+    }
+    for bad in [
+        &["--summary", ".", "--top", "0"][..],
+        &["--summary", ".", "--top", "-1"],
+        &["--summary", ".", "--top", "two"],
+        &["--summary", ".", "--top"],
+        &["--summary", "01.json", "--top", "1"],
+        &["--trend", ".", "--top", "1"],
+        &["--diff", ".", "--top", "1"],
+        &["--can", "vcan0", "--top", "1"],
+        &["--top", "1"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--top needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
