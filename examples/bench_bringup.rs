@@ -288,6 +288,27 @@ fn main() {
         eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]] | bench_bringup --diff BEFORE AFTER [--json] | bench_bringup --trend FILE [FILE...] [--json] [--max-jog-wait-us US]");
         std::process::exit(2);
     };
+    // --max-jog-wait-us US on a live run: a positive budget, checked before any bus is touched.
+    let live_budget = match args
+        .iter()
+        .position(|a| a == "--max-jog-wait-us")
+        .map(|b| args.get(b + 1))
+    {
+        None => None,
+        Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+            Ok(us) if us > 0 => Some(us),
+            _ => {
+                eprintln!(
+                    "bench_bringup: --max-jog-wait-us needs a positive integer of microseconds, got {v:?}"
+                );
+                std::process::exit(2);
+            }
+        },
+        Some(_) => {
+            eprintln!("bench_bringup: --max-jog-wait-us needs a positive integer of microseconds");
+            std::process::exit(2);
+        }
+    };
     let number =
         |name: &str, default: f64| flag(name).and_then(|v| v.parse().ok()).unwrap_or(default);
     let ifaces: Vec<String> = ifaces.split(',').map(str::to_string).collect();
@@ -375,11 +396,17 @@ fn main() {
             .is_some_and(|l| l.trim() == "yes")
     });
     let json = seq.to_json();
+    let report: serde_json::Value = serde_json::from_str(&json).expect("the report is JSON");
     if args.iter().any(|a| a == "--summary") {
         // The summary goes to stderr so stdout stays the JSON report that scripts and CI parse.
-        let report = serde_json::from_str(&json).expect("the report is JSON");
         eprint!("{}", quantum_control_core::bench::format_summary(&report));
     }
+    // --max-jog-wait-us on a live run: the SLO lines go to stderr, so the stdout report stays control.bench_bringup/1 unchanged.
+    let (breached, lines) = match live_budget {
+        Some(us) => quantum_control_core::bench::summary_jog_wait_budget(&report, us),
+        None => (false, String::new()),
+    };
+    eprint!("{lines}");
     println!("{json}");
-    std::process::exit(i32::from(!seq.passed()));
+    std::process::exit(i32::from(!seq.passed() || breached));
 }

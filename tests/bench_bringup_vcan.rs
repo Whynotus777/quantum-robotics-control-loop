@@ -1133,3 +1133,134 @@ fn the_summary_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budge
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A live bench_bringup --max-jog-wait-us US rejects a missing, zero or non-numeric budget with exit 2 before touching a bus, and offline --summary keeps its own budget handling.
+#[test]
+fn a_live_jog_wait_budget_that_is_missing_zero_or_not_a_number_exits_two() {
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for bad in [
+        &["--max-jog-wait-us", "0"][..],
+        &["--max-jog-wait-us", "abc"],
+        &["--max-jog-wait-us"],
+    ] {
+        let out = std::process::Command::new(&example)
+            .args([
+                "--can",
+                &ifname(),
+                "--layout",
+                "layouts/odrive-3-bringup.layout",
+                "--target",
+                "0.8,-0.4,0.5",
+            ])
+            .args(bad)
+            .output()
+            .expect("run bench_bringup");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {err}");
+        assert!(
+            err.contains("--max-jog-wait-us needs a positive integer"),
+            "{bad:?}: {err}"
+        );
+    }
+}
+
+/// A live bench_bringup against three simulated ODrives with --max-jog-wait-us US: the stdout report stays control.bench_bringup/1 without budget fields, the SLO line goes to stderr, a budget at or above every bus's jog wait exits with the bring-up verdict, and a budget of 1 us exits 1 even when the bring-up passed.
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() {
+    let plant = shared_plant::<3>(0.02, 0.05);
+    let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
+    let _sim = SimOdrive::spawn(
+        bus,
+        [1, 2, 3],
+        plant,
+        SimOdriveConfig {
+            version: ([4, 4, 58], GOOD, 0),
+            index_search: Some(Duration::from_millis(300)),
+            index_at_rad: Some(INDEX_AT_RAD),
+            heartbeat_period: Duration::from_millis(20),
+            estimate_period: Duration::from_millis(5),
+            watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
+            tracking: Some(Tracking {
+                bandwidth_hz: 20.0,
+                torque_limit_nm: 5.0,
+                velocity_limit_rad_s: 6.0,
+            }),
+            ..SimOdriveConfig::default()
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_live_slo_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoints = dir.join("endpoints.json");
+    std::fs::write(&endpoints, sim_flat_endpoints_json()).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let live = |extra: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args([
+                "--can",
+                &ifname(),
+                "--layout",
+                "layouts/odrive-3-bringup.layout",
+                "--target",
+                "0.8,-0.4,0.5",
+                "--yes",
+                "--feedback",
+                "0x29,0x49,0x69",
+                "--endpoints",
+            ])
+            .arg(&endpoints)
+            .args(extra)
+            .output()
+            .expect("run bench_bringup");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let report: serde_json::Value =
+            serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+        (
+            report,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (plain, err, code) = live(&["--summary"]);
+    assert_eq!(plain["verdict"], "pass", "{plain} {err}");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("SLO"), "{err}");
+    let waits = quantum_control_core::bench::jog_worst_wait_us(&plain).expect("jog waits recorded");
+    let worst = *waits.iter().max().unwrap();
+    assert!(
+        plain.get("slo_breached").is_none() && plain.get("max_jog_wait_budget_us").is_none(),
+        "{plain}"
+    );
+
+    let (report, err, code) = live(&["--summary", "--max-jog-wait-us", &worst.max(1).to_string()]);
+    assert_eq!(code, Some(0), "{report} {err}");
+    assert!(
+        err.contains(&format!(
+            "jog wait SLO met: no bus exceeded {} us",
+            worst.max(1)
+        )),
+        "{err}"
+    );
+    assert!(report.get("slo_breached").is_none(), "{report}");
+
+    let (report, err, code) = live(&["--max-jog-wait-us", "1"]);
+    assert_eq!(report["schema"], "control.bench_bringup/1");
+    if worst > 1 {
+        assert_eq!(code, Some(1), "{report} {err}");
+        assert!(
+            err.contains("SLO BREACH: bus") && err.contains("is over the budget 1 us"),
+            "{err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
