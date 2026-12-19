@@ -1198,6 +1198,14 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
     std::fs::create_dir_all(&dir).unwrap();
     let endpoints = dir.join("endpoints.json");
     std::fs::write(&endpoints, sim_flat_endpoints_json()).unwrap();
+    // The same rig as the library bring-up tests: index homing configured, unlike layouts/odrive-3-bringup.layout.
+    let layout = dir.join("rig.layout");
+    let mut text =
+        String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
+    for i in 0..3 {
+        text += &format!("joint {i} odrive id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 home=index home_timeout=1\n", i + 1);
+    }
+    std::fs::write(&layout, text).unwrap();
     // The vcan job builds the bench_bringup example, but a test binary can sit in a different target directory than the examples, so take the first candidate that exists.
     let mut beside = std::env::current_exe().unwrap();
     beside.pop();
@@ -1219,7 +1227,7 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
                 "--can",
                 &ifname(),
                 "--layout",
-                "layouts/odrive-3-bringup.layout",
+                layout.to_str().unwrap(),
                 "--target",
                 "0.8,-0.4,0.5",
                 "--yes",
