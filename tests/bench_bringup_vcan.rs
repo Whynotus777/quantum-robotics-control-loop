@@ -1068,3 +1068,68 @@ fn the_diff_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget()
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary FILE|DIR --max-jog-wait-us US exits 0 when every report passed and met the budget (a wait equal to US included), 1 when a passing report breaches it (in a directory, one breaching report fails the directory), and 2 for a missing, zero or non-numeric budget; without the flag the summary output is unchanged.
+#[test]
+fn the_summary_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_slo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = |wait: u64| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"d","jog_worst_wait_us":[{wait}]}}]}}"#
+        )
+    };
+    std::fs::write(dir.join("01.json"), report(525)).unwrap();
+    std::fs::write(dir.join("02.json"), report(540)).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let summary = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--summary")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --summary");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, code) = summary(&["02.json"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("SLO"), "{text}");
+    let (text, code) = summary(&["02.json", "--max-jog-wait-us", "540"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.ends_with("jog wait SLO met: no bus exceeded 540 us\n"),
+        "{text}"
+    );
+    let (text, code) = summary(&["--max-jog-wait-us", "539", "02.json"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.starts_with("bench bring-up pass")
+            && text.contains("SLO BREACH: bus 0 jog worst wait 540 us is over the budget 539 us"),
+        "{text}"
+    );
+    let (text, code) = summary(&["."]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("SLO"), "{text}");
+    let (_, code) = summary(&[".", "--max-jog-wait-us", "540"]);
+    assert_eq!(code, Some(0));
+    let (text, code) = summary(&[".", "--max-jog-wait-us", "530"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(text.matches("SLO BREACH").count(), 1, "{text}");
+    for bad in [
+        &["02.json", "--max-jog-wait-us", "0"][..],
+        &[".", "--max-jog-wait-us", "x"],
+        &["02.json", "--max-jog-wait-us"],
+    ] {
+        assert_eq!(summary(bad).1, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

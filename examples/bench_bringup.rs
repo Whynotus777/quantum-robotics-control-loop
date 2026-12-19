@@ -44,12 +44,38 @@ fn main() {
             .cloned()
     };
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
-    if let Some(path) = args
+    let summary_at = args
         .iter()
         .position(|a| a == "--summary")
-        .and_then(|i| args.get(i + 1))
-        .filter(|_| !args.iter().any(|a| a == "--can"))
-    {
+        .filter(|_| !args.iter().any(|a| a == "--can"));
+    // --max-jog-wait-us US on an offline --summary: a positive budget; its value is not the report path.
+    let budget_at = summary_at.and(args.iter().position(|a| a == "--max-jog-wait-us"));
+    let budget = match budget_at.map(|b| args.get(b + 1)) {
+        None => None,
+        Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+            Ok(us) if us > 0 => Some(us),
+            _ => {
+                eprintln!(
+                    "bench_bringup: --max-jog-wait-us needs a positive integer of microseconds, got {v:?}"
+                );
+                std::process::exit(2);
+            }
+        },
+        Some(_) => {
+            eprintln!("bench_bringup: --max-jog-wait-us needs a positive integer of microseconds");
+            std::process::exit(2);
+        }
+    };
+    let budget_value = budget_at.and_then(|b| args.get(b + 1));
+    if let Some(path) = summary_at.and_then(|i| {
+        args[i + 1..]
+            .iter()
+            .find(|a| *a != "--max-jog-wait-us" && Some(*a) != budget_value)
+    }) {
+        let slo = |report: &serde_json::Value| match budget {
+            Some(us) => quantum_control_core::bench::summary_jog_wait_budget(report, us),
+            None => (false, String::new()),
+        };
         if std::path::Path::new(path).is_dir() {
             match reports_in(path) {
                 Ok(found) => {
@@ -57,7 +83,9 @@ fn main() {
                     for (file, report) in &found {
                         println!("== {}", file.display());
                         print!("{}", quantum_control_core::bench::format_summary(report));
-                        failed |= report["verdict"] != "pass";
+                        let (breached, lines) = slo(report);
+                        print!("{lines}");
+                        failed |= report["verdict"] != "pass" || breached;
                     }
                     std::process::exit(i32::from(failed));
                 }
@@ -77,7 +105,9 @@ fn main() {
             std::process::exit(2);
         };
         print!("{}", quantum_control_core::bench::format_summary(&report));
-        std::process::exit(i32::from(report["verdict"] != "pass"));
+        let (breached, lines) = slo(&report);
+        print!("{lines}");
+        std::process::exit(i32::from(report["verdict"] != "pass" || breached));
     }
     // bench_bringup --diff BEFORE AFTER [--json] compares two saved control.bench_bringup/1 reports (a directory stands for its latest), and --diff DIR compares the second-latest report in DIR with its latest, without touching a bus.
     if let Some(i) = args.iter().position(|a| a == "--diff") {

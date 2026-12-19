@@ -468,3 +468,25 @@ fn the_diff_jog_wait_budget_fails_a_later_report_over_budget_even_when_nothing_r
         "{plain}"
     );
 }
+
+/// The summary jog-wait budget names each bus whose jog_worst_wait_us is over the budget, passes a wait equal to the budget, and cannot be breached by a report without jog waits.
+#[test]
+fn the_summary_jog_wait_budget_names_buses_over_the_budget_and_passes_the_boundary() {
+    use quantum_control_core::bench::summary_jog_wait_budget;
+    let r = report("pass", "pass", Some("[525, 540]"));
+    assert_eq!(
+        summary_jog_wait_budget(&r, 530),
+        (
+            true,
+            "SLO BREACH: bus 1 jog worst wait 540 us is over the budget 530 us\n".to_string()
+        )
+    );
+    assert_eq!(
+        summary_jog_wait_budget(&r, 540),
+        (
+            false,
+            "jog wait SLO met: no bus exceeded 540 us\n".to_string()
+        )
+    );
+    assert!(!summary_jog_wait_budget(&report("pass", "pass", None), 1).0);
+}

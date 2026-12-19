@@ -196,6 +196,28 @@ pub fn format_summary(report: &serde_json::Value) -> String {
     out
 }
 
+/// The jog-wait budget verdict for one control.bench_bringup/1 summary: whether any bus's jog_worst_wait_us is over 'budget_us', and the lines a summary prints for it (one SLO BREACH line per bus over budget, else one line saying the budget was met). A report without jog_worst_wait_us cannot breach.
+pub fn summary_jog_wait_budget(report: &serde_json::Value, budget_us: u64) -> (bool, String) {
+    let over: Vec<(usize, u64)> = jog_worst_wait_us(report)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, w)| *w > budget_us)
+        .collect();
+    let lines = if over.is_empty() {
+        format!("jog wait SLO met: no bus exceeded {budget_us} us\n")
+    } else {
+        let mut lines = String::new();
+        for (bus, w) in &over {
+            lines += &format!(
+                "SLO BREACH: bus {bus} jog worst wait {w} us is over the budget {budget_us} us\n"
+            );
+        }
+        lines
+    };
+    (!over.is_empty(), lines)
+}
+
 /// Compares two control.bench_bringup/1 reports offline: the verdict transition, each stage's status transition and duration delta, and per-bus jog_worst_wait_us deltas for buses present in both (empty when either report predates the field). 'regressed' is true when a passing run now fails or a stage that passed before no longer passes.
 pub fn diff_reports(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
     use serde_json::json;
