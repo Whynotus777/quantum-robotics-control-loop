@@ -642,7 +642,11 @@ pub fn mark_trend_window(mut t: serde_json::Value, total_runs: usize) -> serde_j
 }
 
 /// A bench bring-up trend's runs as CSV, one row per run and bus in series order (run is the 1-based position): run,verdict,bus,jog_worst_wait_us,delta_us (the rise from the bus's previous recording run, negative for a fall),slo (over_budget, delta_breach or drift_breach joined by ';', ok when none, empty without any jog-wait gate). A run without jog waits is one row with an empty bus. verdict is quoted when it holds a comma, quote or newline.
-pub fn trend_csv(reports: &[serde_json::Value], t: &serde_json::Value) -> String {
+pub fn trend_csv(
+    reports: &[serde_json::Value],
+    t: &serde_json::Value,
+    bus: Option<usize>,
+) -> String {
     let cell = |s: &str| {
         if s.contains([',', '"', '\n', '\r']) {
             format!("\"{}\"", s.replace('"', "\"\""))
@@ -677,7 +681,12 @@ pub fn trend_csv(reports: &[serde_json::Value], t: &serde_json::Value) -> String
             out += &format!("{run},{verdict},,,,{plain}\n");
             continue;
         };
-        for (bus, w) in waits.iter().enumerate() {
+        for (b, w) in waits
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| bus.is_none_or(|k| k == *b))
+        {
+            let bus = b;
             let delta = prev
                 .as_ref()
                 .and_then(|p| p.get(bus))
@@ -704,4 +713,53 @@ pub fn trend_csv(reports: &[serde_json::Value], t: &serde_json::Value) -> String
         prev = Some(waits);
     }
     out
+}
+
+/// The bus index a --trend --bus selector names: a decimal index, or the index N of a "bus N (iface)" mention in any stage detail of the reports; None when no report ties the name to a bus.
+pub fn trend_bus_index(reports: &[serde_json::Value], selector: &str) -> Option<usize> {
+    if let Ok(i) = selector.parse::<usize>() {
+        return Some(i);
+    }
+    let needle = format!("({selector})");
+    reports
+        .iter()
+        .flat_map(|r| r["stages"].as_array().into_iter().flatten())
+        .filter_map(|s| s["detail"].as_str())
+        .flat_map(|d| d.match_indices("bus ").map(move |(at, _)| &d[at + 4..]))
+        .find_map(|rest| {
+            let (n, tail) = rest.split_once(' ')?;
+            tail.starts_with(&needle).then(|| n.parse().ok()).flatten()
+        })
+}
+
+/// Keeps only bus 'bus' in a bench bring-up trend (control.bench_bringup_trend/1) after its jog-wait gates ran: drops the other buses from jog_worst_wait_us and from the budget, delta and drift breach lists, recomputes each gate's breached flag from what remains, and sets exit_code from the run verdicts and the remaining breaches, so a breach on another bus does not fail the selected bus. Bus numbers are unchanged.
+pub fn filter_trend_bus(mut t: serde_json::Value, bus: usize) -> serde_json::Value {
+    use serde_json::json;
+    let mine = |e: &serde_json::Value| e["bus"].as_u64() == Some(bus as u64);
+    for key in [
+        "jog_worst_wait_us",
+        "breaching_buses",
+        "breaching_runs",
+        "delta_breaching_jumps",
+        "drift_breaching_buses",
+    ] {
+        if let Some(list) = t[key].as_array() {
+            let kept: Vec<serde_json::Value> = list.iter().filter(|e| mine(e)).cloned().collect();
+            t[key] = json!(kept);
+        }
+    }
+    let mut breached = t["all_passed"] == false;
+    for (flag, list) in [
+        ("slo_breached", "breaching_buses"),
+        ("jog_wait_delta_breached", "delta_breaching_jumps"),
+        ("jog_wait_drift_breached", "drift_breaching_buses"),
+    ] {
+        if t[flag].is_boolean() {
+            let b = t[list].as_array().is_some_and(|l| !l.is_empty());
+            breached |= b;
+            t[flag] = json!(b);
+        }
+    }
+    t["exit_code"] = json!(u8::from(breached));
+    t
 }

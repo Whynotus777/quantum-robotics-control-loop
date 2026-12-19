@@ -48,6 +48,10 @@ fn main() {
             std::process::exit(2);
         }
     }
+    if args.iter().any(|a| a == "--bus") && !args.iter().any(|a| a == "--trend") {
+        eprintln!("bench_bringup: --bus needs --trend");
+        std::process::exit(2);
+    }
     let flag = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -328,6 +332,16 @@ fn main() {
             }
         };
         let last_value = last_at.and_then(|b| args.get(b + 1));
+        // --bus SEL: trend only one bus, by index or by the interface name a report ties to it.
+        let bus_at = args.iter().position(|a| a == "--bus");
+        let bus_selector = match bus_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") && !v.is_empty() => Some(v.clone()),
+            _ => {
+                eprintln!("bench_bringup: --bus needs a bus index or interface name");
+                std::process::exit(2);
+            }
+        };
         let files: Vec<&String> = args[i + 1..]
             .iter()
             .filter(|a| {
@@ -337,6 +351,8 @@ fn main() {
                     && *a != "--max-jog-wait-drift-us"
                     && *a != "--last"
                     && *a != "--csv"
+                    && *a != "--bus"
+                    && Some(*a) != bus_selector.as_ref()
                     && Some(*a) != budget_value
                     && Some(*a) != delta_value
                     && Some(*a) != drift_value
@@ -374,6 +390,19 @@ fn main() {
             }
             std::process::exit(2);
         }
+        let bus = bus_selector.as_deref().map(|sel| {
+            quantum_control_core::bench::trend_bus_index(&reports, sel)
+                .filter(|b| {
+                    reports
+                        .iter()
+                        .filter_map(quantum_control_core::bench::jog_worst_wait_us)
+                        .any(|w| *b < w.len())
+                })
+                .unwrap_or_else(|| {
+                    eprintln!("bench_bringup: --bus {sel:?} matches no bus in these reports");
+                    std::process::exit(2);
+                })
+        });
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));
@@ -395,8 +424,15 @@ fn main() {
             Some(_) => quantum_control_core::bench::mark_trend_window(t, total),
             None => t,
         };
+        let t = match bus {
+            Some(b) => quantum_control_core::bench::filter_trend_bus(t, b),
+            None => t,
+        };
         if args.iter().any(|a| a == "--csv") {
-            print!("{}", quantum_control_core::bench::trend_csv(&reports, &t));
+            print!(
+                "{}",
+                quantum_control_core::bench::trend_csv(&reports, &t, bus)
+            );
         } else if args.iter().any(|a| a == "--json") {
             println!("{t}");
         } else {

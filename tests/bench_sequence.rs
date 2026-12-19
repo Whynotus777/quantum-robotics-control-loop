@@ -698,7 +698,7 @@ fn the_trend_csv_lists_each_run_and_bus_with_deltas_and_slo_status() {
         report("fail", "fail", Some("[520, 700]")),
         report("pass", "pass", Some("[480, 760]")),
     ];
-    let plain = trend_csv(&runs, &trend_reports(&runs));
+    let plain = trend_csv(&runs, &trend_reports(&runs), None);
     assert_eq!(
         plain,
         "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n\
@@ -715,7 +715,7 @@ fn the_trend_csv_lists_each_run_and_bus_with_deltas_and_slo_status() {
     let t = apply_trend_jog_wait_delta(t, 100, &runs);
     let t = apply_trend_jog_wait_drift(t, 300, &runs);
     assert_eq!(
-        trend_csv(&runs, &t),
+        trend_csv(&runs, &t, None),
         "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n\
          1,pass,0,500,,ok\n\
          1,pass,1,400,,ok\n\
@@ -728,5 +728,55 @@ fn the_trend_csv_lists_each_run_and_bus_with_deltas_and_slo_status() {
     let mut odd = report("pass", "pass", Some("[1]"));
     odd["verdict"] = serde_json::json!(r#"a,"b"#);
     let odd = [odd];
-    assert!(trend_csv(&odd, &trend_reports(&odd)).contains("1,\"a,\"\"b\",0,1,,\n"));
+    assert!(trend_csv(&odd, &trend_reports(&odd), None).contains("1,\"a,\"\"b\",0,1,,\n"));
+}
+
+/// A --trend --bus selector is a bus index or an interface name that a "bus N (iface)" detail ties to an index, and filtering a gated trend to one bus drops the other buses' samples and breaches, recomputes the breached flags and exit code, and leaves bus numbers unchanged.
+#[test]
+fn a_trend_bus_filter_isolates_one_bus_and_its_slo_breaches() {
+    use quantum_control_core::bench::{
+        apply_jog_wait_budget, filter_trend_bus, render_trend, trend_bus_index, trend_csv,
+        trend_reports,
+    };
+    let mut a = report("pass", "pass", Some("[500, 900]"));
+    a["stages"][0]["detail"] = serde_json::json!("bus 0: fine; bus 1 (can1): fine");
+    let b = report("pass", "pass", Some("[520, 950]"));
+    let runs = [a, b];
+    assert_eq!(trend_bus_index(&runs, "1"), Some(1));
+    assert_eq!(trend_bus_index(&runs, "can1"), Some(1));
+    assert_eq!(trend_bus_index(&runs, "can7"), None);
+    let gated = apply_jog_wait_budget(trend_reports(&runs), 600, &runs);
+    assert_eq!(gated["exit_code"], 1);
+    let bus0 = filter_trend_bus(gated.clone(), 0);
+    assert_eq!(
+        (
+            &bus0["slo_breached"],
+            &bus0["breaching_buses"],
+            &bus0["exit_code"]
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        ),
+        "{bus0}"
+    );
+    assert_eq!(
+        bus0["jog_worst_wait_us"],
+        serde_json::json!([{"bus": 0, "samples": 2, "min_us": 500, "max_us": 520, "latest_us": 520}])
+    );
+    assert!(
+        !render_trend(&bus0).contains("bus 1"),
+        "{}",
+        render_trend(&bus0)
+    );
+    let bus1 = filter_trend_bus(gated.clone(), 1);
+    assert_eq!(
+        (&bus1["slo_breached"], &bus1["exit_code"]),
+        (&serde_json::json!(true), &serde_json::json!(1))
+    );
+    assert_eq!(
+        trend_csv(&runs, &bus1, Some(1)),
+        "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n1,pass,1,900,,over_budget\n2,pass,1,950,50,over_budget\n"
+    );
 }
