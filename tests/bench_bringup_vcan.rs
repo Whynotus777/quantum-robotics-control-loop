@@ -1046,7 +1046,9 @@ fn the_trend_csv_flag_prints_rows_keeps_slo_exit_codes_and_rejects_bad_combos() 
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--csv needs --summary, --trend or --diff"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--csv needs --summary, --trend or --diff")
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
