@@ -205,6 +205,40 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // --max-wait-us US on --summary DIR or --trend DIR: keep only reports whose worst jog wait (on the --bus selection) is at most US; with --min-wait-us, a latency band.
+    let max_wait_at = args.iter().position(|a| a == "--max-wait-us");
+    let max_wait_value = max_wait_at
+        .and_then(|b| args.get(b + 1))
+        .filter(|v| !v.starts_with("--"));
+    let max_wait = match (max_wait_at, max_wait_value.map(String::as_str)) {
+        (None, _) => None,
+        (Some(_), _)
+            if !(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+                || args.iter().any(|a| a == "--can") =>
+        {
+            eprintln!("bench_bringup: --max-wait-us needs --summary DIR or --trend DIR");
+            std::process::exit(2);
+        }
+        (Some(_), Some(v)) => match v.parse::<u64>() {
+            Ok(us) => Some(us),
+            Err(_) => {
+                eprintln!(
+                    "bench_bringup: --max-wait-us needs a non-negative integer of microseconds, got {v:?}"
+                );
+                std::process::exit(2);
+            }
+        },
+        (Some(_), None) => {
+            eprintln!("bench_bringup: --max-wait-us needs a non-negative integer of microseconds");
+            std::process::exit(2);
+        }
+    };
+    if let (Some(min), Some(max)) = (min_wait, max_wait) {
+        if min > max {
+            eprintln!("bench_bringup: --min-wait-us cannot exceed --max-wait-us");
+            std::process::exit(2);
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -274,6 +308,8 @@ fn main() {
                 && Some(*a) != top_value
                 && *a != "--min-wait-us"
                 && Some(*a) != min_wait_value
+                && *a != "--max-wait-us"
+                && Some(*a) != max_wait_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -307,6 +343,12 @@ fn main() {
         }
         if only_failed && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
+            std::process::exit(2);
+        }
+        if max_wait_at.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --max-wait-us needs --summary DIR or --trend DIR, not a single file"
+            );
             std::process::exit(2);
         }
         if min_wait_at.is_some() && !std::path::Path::new(path).is_dir() {
@@ -352,6 +394,16 @@ fn main() {
                                     None => waits.into_iter().max(),
                                 })
                                 .is_some_and(|w| w >= min)
+                        });
+                    }
+                    if let Some(max) = max_wait {
+                        found.retain(|(_, report)| {
+                            quantum_control_core::bench::jog_worst_wait_us(report)
+                                .and_then(|waits| match bus {
+                                    Some(b) => waits.get(b).copied(),
+                                    None => waits.into_iter().max(),
+                                })
+                                .is_some_and(|w| w <= max)
                         });
                     }
                     if sort_worst_wait {
@@ -724,6 +776,8 @@ fn main() {
                     && *a != "--only-passed"
                     && *a != "--min-wait-us"
                     && Some(*a) != min_wait_value
+                    && *a != "--max-wait-us"
+                    && Some(*a) != max_wait_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -788,6 +842,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if max_wait_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --max-wait-us needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         if min_wait_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --min-wait-us needs --summary DIR or --trend DIR, not single files"
@@ -822,6 +882,16 @@ fn main() {
                         None => waits.into_iter().max(),
                     })
                     .is_some_and(|w| w >= min)
+            });
+        }
+        if let Some(max) = max_wait {
+            reports.retain(|r| {
+                quantum_control_core::bench::jog_worst_wait_us(r)
+                    .and_then(|waits| match bus {
+                        Some(b) => waits.get(b).copied(),
+                        None => waits.into_iter().max(),
+                    })
+                    .is_some_and(|w| w <= max)
             });
         }
         let t = quantum_control_core::bench::trend_reports(&reports);

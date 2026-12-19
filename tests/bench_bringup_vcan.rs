@@ -4530,3 +4530,384 @@ fn the_only_passed_flag_keeps_passing_reports_in_summaries_and_trends() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// bench_bringup --summary DIR --max-wait-us US and --trend DIR --max-wait-us US keep only reports whose worst jog wait (on the --bus selection) is at most US, dropping reports with no jog waits; with --min-wait-us they select the band [min, max]; both run after --last and --only-failed/--only-passed and before --sort and --top, in text, --json, --csv and --out, with --max-jog-wait-us; --min-wait-us above --max-wait-us, missing, negative or non-integer values, a single file, multi-file --trend, --diff, live --can, or standalone --max-wait-us exits 2.
+#[test]
+fn the_max_wait_flag_keeps_reports_at_or_below_the_wait() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_max_wait_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        let waits = if waits.is_empty() {
+            String::new()
+        } else {
+            format!(r#","jog_worst_wait_us":[{waits}]"#)
+        };
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine"{waits}}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // worst waits: 01 500, 02 900 (fail), 03 700, 04 none, 05 300, 06 0.
+    for (name, verdict, waits) in [
+        ("01.json", "pass", "500,100"),
+        ("02.json", "fail", "300,900"),
+        ("03.json", "pass", "700,200"),
+        ("04.json", "pass", ""),
+        ("05.json", "pass", "300,50"),
+        ("06.json", "pass", "0,0"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let summary_files = |args: &[&str]| -> (Vec<String>, Option<i32>) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, code) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        let names = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["file"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect();
+        (names, code)
+    };
+    let names = |want: &[&str]| want.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let summary_cases: &[(&[&str], &[&str], i32)] = &[
+        (
+            &["--summary", ".", "--max-wait-us", "500"],
+            &["01.json", "05.json", "06.json"],
+            0,
+        ),
+        (&["--summary", ".", "--max-wait-us", "0"], &["06.json"], 0),
+        (
+            &["--summary", ".", "--max-wait-us", "5000"],
+            &["01.json", "02.json", "03.json", "05.json", "06.json"],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--min-wait-us",
+                "300",
+                "--max-wait-us",
+                "700",
+            ],
+            &["01.json", "03.json", "05.json"],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--min-wait-us",
+                "500",
+                "--max-wait-us",
+                "500",
+            ],
+            &["01.json"],
+            0,
+        ),
+        // --bus 0: 01 500, 02 300, 03 700, 05 300, 06 0.
+        (
+            &["--summary", ".", "--bus", "0", "--max-wait-us", "300"],
+            &["02.json", "05.json", "06.json"],
+            1,
+        ),
+        // --bus vcan1: 01 100, 02 900, 03 200, 05 50, 06 0.
+        (
+            &["--summary", ".", "--bus", "vcan1", "--max-wait-us", "150"],
+            &["01.json", "05.json", "06.json"],
+            0,
+        ),
+        // --last 3 keeps 04..06.
+        (
+            &["--summary", ".", "--last", "3", "--max-wait-us", "400"],
+            &["05.json", "06.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--only-passed", "--max-wait-us", "900"],
+            &["01.json", "03.json", "05.json", "06.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--only-failed", "--max-wait-us", "900"],
+            &["02.json"],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--max-wait-us",
+                "900",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            &["01.json", "02.json", "03.json", "05.json", "06.json"],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--max-wait-us",
+                "900",
+                "--sort",
+                "worst-wait",
+                "--top",
+                "2",
+            ],
+            &["02.json", "03.json"],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--max-wait-us",
+                "900",
+                "--sort",
+                "name",
+                "--top",
+                "1",
+            ],
+            &["01.json"],
+            0,
+        ),
+    ];
+    for (args, want, code) in summary_cases {
+        let want = names(want);
+        let (got, c) = summary_files(args);
+        assert_eq!((got, c), (want.clone(), Some(*code)), "{args:?}");
+        let (text, _, tc) = run(args);
+        let order: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("== ./"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!((order, tc), (want.clone(), Some(*code)), "{args:?}");
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let mut rows: Vec<String> = Vec::new();
+        for r in csv.lines().skip(1) {
+            let f = r
+                .split(',')
+                .next()
+                .unwrap()
+                .trim_start_matches("./")
+                .to_string();
+            if rows.last() != Some(&f) {
+                rows.push(f);
+            }
+        }
+        assert_eq!((rows, cc), (want, Some(*code)), "{args:?}: {csv}");
+    }
+
+    let trend_cases: &[(&[&str], u64, i32)] = &[
+        (&["--trend", ".", "--max-wait-us", "500"], 3, 0),
+        (&["--trend", ".", "--max-wait-us", "0"], 1, 0),
+        (
+            &[
+                "--trend",
+                ".",
+                "--min-wait-us",
+                "300",
+                "--max-wait-us",
+                "700",
+            ],
+            3,
+            0,
+        ),
+        (
+            &["--trend", ".", "--bus", "0", "--max-wait-us", "300"],
+            3,
+            1,
+        ),
+        (
+            &["--trend", ".", "--bus", "vcan1", "--max-wait-us", "150"],
+            3,
+            0,
+        ),
+        (
+            &["--trend", ".", "--last", "3", "--max-wait-us", "400"],
+            2,
+            0,
+        ),
+        (
+            &["--trend", ".", "--only-passed", "--max-wait-us", "900"],
+            4,
+            0,
+        ),
+        (
+            &["--trend", ".", "--only-failed", "--max-wait-us", "900"],
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--max-wait-us",
+                "900",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            5,
+            1,
+        ),
+    ];
+    for (args, kept, code) in trend_cases {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, c) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        assert_eq!(
+            (v["run_count"].as_u64(), c),
+            (Some(*kept), Some(*code)),
+            "{args:?}"
+        );
+        let (text, _, tc) = run(args);
+        assert_eq!(tc, Some(*code), "{args:?}");
+        assert!(
+            text.contains(&format!("bench bring-up trend: {kept} runs")),
+            "{args:?}: {text}"
+        );
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let runs: std::collections::BTreeSet<&str> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').next().unwrap())
+            .collect();
+        assert_eq!(
+            (runs.len() as u64, cc),
+            (*kept, Some(*code)),
+            "{args:?}: {csv}"
+        );
+    }
+
+    for case in [
+        &["--summary", ".", "--max-wait-us", "500"][..],
+        &[
+            "--summary",
+            ".",
+            "--json",
+            "--min-wait-us",
+            "300",
+            "--max-wait-us",
+            "700",
+        ],
+        &[
+            "--summary",
+            ".",
+            "--csv",
+            "--max-wait-us",
+            "900",
+            "--sort",
+            "worst-wait",
+        ],
+        &["--trend", ".", "--max-wait-us", "500"],
+        &["--trend", ".", "--json", "--max-wait-us", "0"],
+        &[
+            "--trend",
+            ".",
+            "--csv",
+            "--max-wait-us",
+            "900",
+            "--bus",
+            "0",
+        ],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "x.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+
+    for band in [
+        &[
+            "--summary",
+            ".",
+            "--min-wait-us",
+            "600",
+            "--max-wait-us",
+            "500",
+        ][..],
+        &[
+            "--trend",
+            ".",
+            "--max-wait-us",
+            "500",
+            "--min-wait-us",
+            "501",
+        ],
+    ] {
+        let (_, err, code) = run(band);
+        assert_eq!(code, Some(2), "{band:?}: {err}");
+        assert!(
+            err.contains("--min-wait-us cannot exceed --max-wait-us"),
+            "{band:?}: {err}"
+        );
+    }
+    for bad in [
+        &["--summary", ".", "--max-wait-us"][..],
+        &["--summary", ".", "--max-wait-us", "-1"],
+        &["--summary", ".", "--max-wait-us", "lots"],
+        &["--trend", ".", "--max-wait-us", "1.5"],
+        &["--summary", "01.json", "--max-wait-us", "1"],
+        &["--trend", "01.json", "--max-wait-us", "1"],
+        &["--trend", "01.json", "02.json", "--max-wait-us", "1"],
+        &["--diff", ".", "--max-wait-us", "1"],
+        &["--can", "vcan0", "--max-wait-us", "1"],
+        &["--max-wait-us", "1"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--max-wait-us needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
