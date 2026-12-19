@@ -554,3 +554,58 @@ fn the_diff_jog_wait_delta_budget_fails_a_rise_over_budget_even_when_nothing_reg
         .get("max_jog_wait_delta_budget_us")
         .is_none());
 }
+
+/// The trend jog-wait delta budget judges each bus's rise in jog_worst_wait_us between consecutive recording runs: a rise over the budget fails a trend whose runs all passed, a rise at the budget or a fall passes, runs without jog waits are skipped so the comparison spans them, and a trend without the flag has none of the delta fields.
+#[test]
+fn the_trend_jog_wait_delta_budget_fails_a_jump_between_consecutive_runs() {
+    use quantum_control_core::bench::{apply_trend_jog_wait_delta, render_trend, trend_reports};
+    let runs = [
+        report("pass", "pass", Some("[500, 400]")),
+        report("pass", "pass", None),
+        report("pass", "pass", Some("[520, 650]")),
+        report("pass", "pass", Some("[450, 640]")),
+    ];
+    let delta = |us| apply_trend_jog_wait_delta(trend_reports(&runs), us, &runs);
+    let jumped = delta(100);
+    assert_eq!(jumped["all_passed"], true);
+    assert_eq!(
+        (
+            &jumped["jog_wait_delta_breached"],
+            &jumped["delta_breaching_jumps"],
+            &jumped["exit_code"]
+        ),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!([{"run": 3, "from_run": 1, "bus": 1, "delta_us": 250}]),
+            &serde_json::json!(1)
+        ),
+        "{jumped}"
+    );
+    assert!(render_trend(&jumped).contains(
+        "JOG WAIT REGRESSION: run 3 bus 1 jog worst wait rose +250 us from run 1, over the delta budget 100 us\n"
+    ));
+    let met = delta(250);
+    assert_eq!(
+        (
+            &met["jog_wait_delta_breached"],
+            &met["delta_breaching_jumps"],
+            &met["exit_code"]
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        ),
+        "{met}"
+    );
+    assert!(render_trend(&met).contains(
+        "jog wait delta met: no bus rose by more than 250 us between consecutive runs\n"
+    ));
+    assert_eq!(
+        delta(0)["delta_breaching_jumps"].as_array().unwrap().len(),
+        2
+    );
+    assert!(trend_reports(&runs)
+        .get("max_jog_wait_delta_budget_us")
+        .is_none());
+}

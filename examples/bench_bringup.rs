@@ -266,9 +266,32 @@ fn main() {
             }
         };
         let budget_value = budget_at.and_then(|b| args.get(b + 1));
+        // --max-jog-wait-delta-us US: how much a bus's jog wait may rise between consecutive runs; 0 allows no rise.
+        let delta_at = args.iter().position(|a| a == "--max-jog-wait-delta-us");
+        let delta_budget = match delta_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+                Ok(us) => Some(us),
+                _ => {
+                    eprintln!("bench_bringup: --max-jog-wait-delta-us needs a non-negative integer of microseconds, got {v:?}");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                eprintln!("bench_bringup: --max-jog-wait-delta-us needs a non-negative integer of microseconds");
+                std::process::exit(2);
+            }
+        };
+        let delta_value = delta_at.and_then(|b| args.get(b + 1));
         let files: Vec<&String> = args[i + 1..]
             .iter()
-            .filter(|a| *a != "--json" && *a != "--max-jog-wait-us" && Some(*a) != budget_value)
+            .filter(|a| {
+                *a != "--json"
+                    && *a != "--max-jog-wait-us"
+                    && *a != "--max-jog-wait-delta-us"
+                    && Some(*a) != budget_value
+                    && Some(*a) != delta_value
+            })
             .collect();
         let mut reports = Vec::new();
         let mut errors = Vec::new();
@@ -304,6 +327,10 @@ fn main() {
         let t = quantum_control_core::bench::trend_reports(&reports);
         let t = match budget {
             Some(us) => quantum_control_core::bench::apply_jog_wait_budget(t, us, &reports),
+            None => t,
+        };
+        let t = match delta_budget {
+            Some(us) => quantum_control_core::bench::apply_trend_jog_wait_delta(t, us, &reports),
             None => t,
         };
         if args.iter().any(|a| a == "--json") {
