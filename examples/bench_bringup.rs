@@ -118,6 +118,30 @@ fn main() {
         eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR");
         std::process::exit(2);
     }
+    // --sort name|worst-wait on --summary DIR: name keeps sorted filename order; worst-wait orders kept reports by their highest jog worst wait, descending.
+    let sort_at = args.iter().position(|a| a == "--sort");
+    let sort_value = sort_at
+        .and_then(|b| args.get(b + 1))
+        .filter(|v| !v.starts_with("--"));
+    let sort_worst_wait = match (sort_at, sort_value.map(String::as_str)) {
+        (None, _) => false,
+        (Some(_), _)
+            if !args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--can") =>
+        {
+            eprintln!("bench_bringup: --sort needs --summary DIR");
+            std::process::exit(2);
+        }
+        (Some(_), Some("name")) => false,
+        (Some(_), Some("worst-wait")) => true,
+        (Some(_), Some(v)) => {
+            eprintln!("bench_bringup: --sort needs name or worst-wait, got {v:?}");
+            std::process::exit(2);
+        }
+        (Some(_), None) => {
+            eprintln!("bench_bringup: --sort needs name or worst-wait");
+            std::process::exit(2);
+        }
+    };
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -180,6 +204,8 @@ fn main() {
                 && *a != "--last"
                 && Some(*a) != summary_last_value
                 && *a != "--only-failed"
+                && *a != "--sort"
+                && Some(*a) != sort_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -209,6 +235,10 @@ fn main() {
             eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
             std::process::exit(2);
         }
+        if sort_at.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!("bench_bringup: --sort needs --summary DIR, not a single file");
+            std::process::exit(2);
+        }
         if summary_last.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --last needs --summary DIR, not a single file");
             std::process::exit(2);
@@ -225,6 +255,24 @@ fn main() {
                     if only_failed {
                         found.retain(|(_, report)| {
                             report["verdict"] != "pass" || slo(report, bus).0
+                        });
+                    }
+                    if sort_worst_wait {
+                        let worst = |report: &serde_json::Value| {
+                            let waits = quantum_control_core::bench::jog_worst_wait_us(report)?;
+                            match bus {
+                                Some(b) => waits.get(b).copied(),
+                                None => waits.into_iter().max(),
+                            }
+                        };
+                        found.sort_by(|(fa, ra), (fb, rb)| {
+                            match (worst(ra), worst(rb)) {
+                                (Some(a), Some(b)) => b.cmp(&a),
+                                (Some(_), None) => std::cmp::Ordering::Less,
+                                (None, Some(_)) => std::cmp::Ordering::Greater,
+                                (None, None) => std::cmp::Ordering::Equal,
+                            }
+                            .then_with(|| fa.cmp(fb))
                         });
                     }
                     let mut failed = false;
