@@ -1,6 +1,6 @@
 //! Hard-stop homing of a simulated ODrive over an in-memory bus, on every machine: the joint presses on the stop at the torque cap, backs off the set distance and reports that position, and with no stop in its travel it aborts at the travel limit.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quantum_control_core::can::home_bus::{home, Homed};
 use quantum_control_core::can::mem::MemHub;
@@ -40,7 +40,15 @@ fn run_with(cfg: SimOdriveConfig, iq: bool, backoff_rad: f64) -> Homed {
         setup.send(&f).unwrap();
     }
     let mut sensor = CanSensor::<_, _, 1>::new(hub.endpoint(), codec, Duration::from_millis(50));
-    sensor.wait_for_feedback(Duration::from_secs(2)).unwrap();
+    // Setup only: the simulated drive runs on its own thread, which a loaded host can hold back for seconds before its first frame; the homing assertions below are unchanged.
+    let began = Instant::now();
+    if let Err(e) = sensor.wait_for_feedback(Duration::from_secs(10)) {
+        panic!(
+            "simulated ODrive axis 1 sent no feedback within {:.1} s of startup ({}), so homing was not started",
+            began.elapsed().as_secs_f64(),
+            e.kind
+        );
+    }
     let mut motor =
         CanMotor::<_, _, 1>::new(hub.endpoint(), codec).with_modes([ControlMode::Torque]);
     let spec = Spec {
