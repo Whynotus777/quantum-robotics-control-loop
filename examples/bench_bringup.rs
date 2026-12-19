@@ -351,6 +351,30 @@ fn main() {
         eprintln!("bench_bringup: --reverse needs --summary DIR or --trend DIR");
         std::process::exit(2);
     }
+    // --max-failed N on --summary DIR or --trend DIR: exit 1 for failed verdicts only when more than N surviving reports failed; budget breaches and the empty gates still exit 1, and output is unchanged.
+    let max_failed_at = args.iter().position(|a| a == "--max-failed");
+    let max_failed_value = max_failed_at.and_then(|b| args.get(b + 1));
+    let max_failed = match (max_failed_at, max_failed_value.map(String::as_str)) {
+        (None, _) => None,
+        (Some(_), Some(v)) if !v.starts_with("--") => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                eprintln!("bench_bringup: --max-failed needs a non-negative integer of reports, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+        _ => {
+            eprintln!("bench_bringup: --max-failed needs a non-negative integer of reports");
+            std::process::exit(2);
+        }
+    };
+    if max_failed.is_some()
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --max-failed needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
     // --min-reports N on --summary DIR or --trend DIR: exit 1 when fewer than N reports survive filtering (or the directory holds none), keeping the normal output.
     let min_reports_at = args.iter().position(|a| a == "--min-reports");
     let min_reports_value = min_reports_at.and_then(|b| args.get(b + 1));
@@ -468,6 +492,8 @@ fn main() {
                 && *a != "--fail-on-empty"
                 && *a != "--quiet"
                 && *a != "--no-header"
+                && *a != "--max-failed"
+                && Some(*a) != max_failed_value
                 && *a != "--min-reports"
                 && Some(*a) != min_reports_value
                 && Some(*a) != budget_value
@@ -538,6 +564,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if max_failed.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --max-failed needs --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -651,14 +683,20 @@ fn main() {
                         found.truncate(n);
                     }
                     let mut failed = false;
+                    let mut breached_any = false;
                     let mut text = String::new();
                     for (file, report) in &found {
                         text += &format!("== {}\n", file.display());
                         text += &quantum_control_core::bench::format_summary_bus(report, bus);
                         let (breached, lines) = slo(report, bus);
                         text += &lines;
+                        breached_any |= breached;
                         failed |= report["verdict"] != "pass" || breached;
                     }
+                    let failed_count = found
+                        .iter()
+                        .filter(|(_, report)| report["verdict"] != "pass")
+                        .count();
                     if as_json {
                         let reports: Vec<serde_json::Value> = found
                             .iter()
@@ -687,7 +725,7 @@ fn main() {
                     }
                     emit(text);
                     std::process::exit(i32::from(
-                        failed
+                        max_failed.map_or(failed, |n| failed_count > n || breached_any)
                             || (fail_on_empty && found.is_empty())
                             || min_reports.is_some_and(|n| found.len() < n),
                     ));
@@ -1015,6 +1053,8 @@ fn main() {
                     && *a != "--fail-on-empty"
                     && *a != "--quiet"
                     && *a != "--no-header"
+                    && *a != "--max-failed"
+                    && Some(*a) != max_failed_value
                     && *a != "--min-reports"
                     && Some(*a) != min_reports_value
             })
@@ -1121,6 +1161,12 @@ fn main() {
         if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if max_failed.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --max-failed needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
@@ -1246,6 +1292,19 @@ fn main() {
             emit(quantum_control_core::bench::render_trend(&t));
         }
         let code = t["exit_code"].as_i64().unwrap_or(1) as i32;
+        let code = match max_failed {
+            Some(n) => i32::from(
+                reports.iter().filter(|r| r["verdict"] != "pass").count() > n
+                    || [
+                        "slo_breached",
+                        "jog_wait_delta_breached",
+                        "jog_wait_drift_breached",
+                    ]
+                    .iter()
+                    .any(|k| t[*k] == true),
+            ),
+            None => code,
+        };
         std::process::exit(
             if (fail_on_empty && reports.is_empty())
                 || min_reports.is_some_and(|n| reports.len() < n)

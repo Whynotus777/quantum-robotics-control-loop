@@ -7226,3 +7226,270 @@ fn the_no_header_flag_drops_only_the_csv_header_line() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn the_max_failed_flag_tolerates_up_to_n_failed_reports() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_max_failed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "fail", "200,50"),
+        ("05-alpha.json", "pass", "400,80"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+
+    // (case, N, exit code without --max-failed, exit code with it); output must be identical.
+    let cases: &[(&[&str], &str, i32, i32)] = &[
+        (&["--summary", ".", "--match", "alpha"], "0", 0, 0),
+        (&["--summary", ".", "--exclude", "04-beta"], "0", 1, 1),
+        (&["--summary", ".", "--exclude", "04-beta"], "1", 1, 0),
+        (&["--summary", ".", "--exclude", "04-beta"], "2", 1, 0),
+        (&["--summary", "."], "1", 1, 1),
+        (&["--summary", "."], "2", 1, 0),
+        (
+            &["--summary", ".", "--match", "a", "--exclude", "alpha"],
+            "1",
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "a", "--exclude", "alpha"],
+            "2",
+            1,
+            0,
+        ),
+        (&["--summary", ".", "--first", "2"], "1", 1, 0),
+        (&["--summary", ".", "--last", "3"], "1", 1, 0),
+        (&["--summary", ".", "--only-failed"], "1", 1, 1),
+        (&["--summary", ".", "--only-failed"], "2", 1, 0),
+        (&["--summary", ".", "--only-passed"], "0", 0, 0),
+        (&["--summary", ".", "--min-wait-us", "300"], "1", 1, 0),
+        (&["--summary", ".", "--max-wait-us", "500"], "1", 1, 0),
+        (&["--summary", ".", "--bus", "0"], "2", 1, 0),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "3",
+            ],
+            "0",
+            1,
+            1,
+        ),
+        (&["--trend", ".", "--match", "alpha"], "0", 0, 0),
+        (&["--trend", ".", "--exclude", "04-beta"], "0", 1, 1),
+        (&["--trend", ".", "--exclude", "04-beta"], "1", 1, 0),
+        (&["--trend", ".", "--exclude", "04-beta"], "2", 1, 0),
+        (&["--trend", "."], "1", 1, 1),
+        (&["--trend", "."], "2", 1, 0),
+        (&["--trend", ".", "--first", "2"], "1", 1, 0),
+        (&["--trend", ".", "--last", "3"], "1", 1, 0),
+        (&["--trend", ".", "--only-failed"], "1", 1, 1),
+        (&["--trend", ".", "--only-failed"], "2", 1, 0),
+        (&["--trend", ".", "--only-passed"], "0", 0, 0),
+        (&["--trend", ".", "--min-wait-us", "300"], "1", 1, 0),
+        (
+            &["--trend", ".", "--max-wait-us", "500", "--bus", "0"],
+            "2",
+            1,
+            0,
+        ),
+        (&["--trend", ".", "--reverse"], "2", 1, 0),
+        // Independent gates still exit 1 when failed <= N.
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--exclude",
+                "04-beta",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "nomatch", "--fail-on-empty"],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--min-reports", "4"],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--exclude",
+                "04-beta",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "nomatch", "--fail-on-empty"],
+            "5",
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha", "--min-reports", "4"],
+            "5",
+            1,
+            1,
+        ),
+    ];
+    for (case, n, plain_expect, max_expect) in cases {
+        for extra in [&[][..], &["--json"], &["--csv"], &["--csv", "--no-header"]] {
+            let mut a = case.to_vec();
+            a.retain(|x| !(extra.contains(&"--csv") && *x == "--csv"));
+            a.extend(extra);
+            let (plain, plain_err, plain_code) = run(&a);
+            assert_eq!(plain_code, Some(*plain_expect), "{a:?}");
+            let mut m = a.clone();
+            m.extend(["--max-failed", n]);
+            let (mout, merr, mcode) = run(&m);
+            assert_eq!(
+                (mout, merr, mcode),
+                (plain.clone(), plain_err.clone(), Some(*max_expect)),
+                "{m:?}"
+            );
+            let mut o = m.clone();
+            o.extend(["--out", "f.txt"]);
+            let (oout, _, ocode) = run(&o);
+            assert_eq!((oout.len(), ocode), (0, Some(*max_expect)), "{o:?}");
+            assert_eq!(std::fs::read(dir.join("f.txt")).unwrap(), plain, "{o:?}");
+            m.push("--quiet");
+            let (qout, qerr, qcode) = run(&m);
+            assert_eq!(
+                (qout.len(), qerr, qcode),
+                (0, plain_err, Some(*max_expect)),
+                "{m:?}"
+            );
+        }
+    }
+
+    // An empty directory: exit 2 as before without the empty gates; exit 1 with them.
+    for case in [&["--summary", "."][..], &["--trend", "."]] {
+        let mut m = case.to_vec();
+        m.extend(["--max-failed", "3"]);
+        let (out, err, code) = run_in(&empty, &m);
+        assert_eq!((out, code), (Vec::new(), Some(2)), "{m:?}");
+        assert!(
+            err.contains("holds no control.bench_bringup/1 reports"),
+            "{m:?}: {err}"
+        );
+        for gate in [&["--fail-on-empty"][..], &["--min-reports", "1"]] {
+            let mut g = m.clone();
+            g.extend(gate);
+            let (gout, _, gcode) = run_in(&empty, &g);
+            let mut plain = case.to_vec();
+            plain.extend(gate);
+            assert_eq!((gout, gcode), (run_in(&empty, &plain).0, Some(1)), "{g:?}");
+        }
+    }
+
+    for bad in [
+        &["--summary", ".", "--max-failed", "-1"][..],
+        &["--summary", ".", "--max-failed", "abc"],
+        &["--summary", ".", "--max-failed"],
+        &["--trend", ".", "--max-failed", "--json"],
+        &["--trend", ".", "--max-failed", "1.5"],
+        &["--summary", "01-alpha.json", "--max-failed", "1"],
+        &["--trend", "01-alpha.json", "--max-failed", "1"],
+        &[
+            "--trend",
+            "01-alpha.json",
+            "02-beta.json",
+            "--max-failed",
+            "1",
+        ],
+        &[
+            "--diff",
+            "01-alpha.json",
+            "02-beta.json",
+            "--max-failed",
+            "1",
+        ],
+        &["--can", "vcan0", "--max-failed", "1"],
+        &["--max-failed", "1"],
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--max-failed needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
