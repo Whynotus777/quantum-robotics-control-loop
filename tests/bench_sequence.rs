@@ -508,3 +508,49 @@ fn the_summary_jog_wait_budget_names_buses_over_the_budget_and_passes_the_bounda
     );
     assert!(!summary_jog_wait_budget(&report("pass", "pass", None), 1).0);
 }
+
+/// The diff jog-wait delta budget judges each bus's rise in jog_worst_wait_us from before to after: a rise over the budget fails a diff that did not regress, a rise at the budget or a fall passes, and a diff without per-bus deltas cannot breach.
+#[test]
+fn the_diff_jog_wait_delta_budget_fails_a_rise_over_budget_even_when_nothing_regressed() {
+    use quantum_control_core::bench::{apply_diff_jog_wait_delta, diff_reports, render_diff};
+    let quick = report("pass", "pass", Some("[500, 400]"));
+    let slower = report("pass", "pass", Some("[700, 450]"));
+    let legacy = report("pass", "pass", None);
+    let diff = |b: &serde_json::Value, a: &serde_json::Value, us| {
+        apply_diff_jog_wait_delta(diff_reports(b, a), us)
+    };
+    let rose = diff(&quick, &slower, 100);
+    assert_eq!(rose["regressed"], false);
+    assert_eq!(
+        (
+            &rose["jog_wait_delta_breached"],
+            &rose["delta_breaching_buses"],
+            &rose["exit_code"]
+        ),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!([{"bus": 0, "delta": 200}]),
+            &serde_json::json!(1)
+        ),
+        "{rose}"
+    );
+    assert!(render_diff(&rose).ends_with(
+        "JOG WAIT REGRESSION: bus 0 jog worst wait rose +200 us, over the delta budget 100 us\n"
+    ));
+    for met in [
+        diff(&quick, &slower, 200),
+        diff(&slower, &quick, 0),
+        diff(&legacy, &slower, 0),
+    ] {
+        assert_eq!(
+            (&met["jog_wait_delta_breached"], &met["exit_code"]),
+            (&serde_json::json!(false), &serde_json::json!(0)),
+            "{met}"
+        );
+    }
+    assert!(render_diff(&diff(&quick, &slower, 200))
+        .ends_with("jog wait delta met: no bus rose by more than 200 us\n"));
+    assert!(diff_reports(&quick, &slower)
+        .get("max_jog_wait_delta_budget_us")
+        .is_none());
+}

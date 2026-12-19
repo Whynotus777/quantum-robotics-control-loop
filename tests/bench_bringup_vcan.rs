@@ -1069,6 +1069,84 @@ fn the_diff_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget()
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// bench_bringup --diff ... --max-jog-wait-delta-us US exits 1 when a bus's jog wait rose by more than US from before to after even if the diff did not regress (human and --json, files or a directory), 0 when the rise is within US or 0 allows no rise and none happened, and 2 for a missing or non-numeric budget; it combines with --max-jog-wait-us.
+#[test]
+fn the_diff_jog_wait_delta_budget_exits_one_on_a_rise_and_two_on_an_invalid_budget() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_diff_delta_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = |wait: u64| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"d","jog_worst_wait_us":[{wait}]}}]}}"#
+        )
+    };
+    std::fs::write(dir.join("01-quick.json"), report(500)).unwrap();
+    std::fs::write(dir.join("02-slower.json"), report(700)).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let diff = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--diff")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --diff");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let pair = ["01-quick.json", "02-slower.json"];
+    let (text, code) = diff(&pair);
+    assert_eq!(code, Some(0), "{text}");
+    let (text, code) = diff(&[pair[0], pair[1], "--max-jog-wait-delta-us", "100"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("NOT REGRESSED")
+            && text.contains("JOG WAIT REGRESSION: bus 0 jog worst wait rose +200 us, over the delta budget 100 us"),
+        "{text}"
+    );
+    for ok in [
+        &[pair[0], pair[1], "--max-jog-wait-delta-us", "200"][..],
+        &["--max-jog-wait-delta-us", "0", pair[1], pair[0]],
+        &[".", "--max-jog-wait-delta-us", "200"],
+    ] {
+        assert_eq!(diff(ok).1, Some(0), "{ok:?}");
+    }
+    let (json, code) = diff(&[pair[0], pair[1], "--json", "--max-jog-wait-delta-us", "0"]);
+    let d: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(
+        (&d["jog_wait_delta_breached"], &d["delta_breaching_buses"]),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!([{"bus": 0, "delta": 200}])
+        ),
+        "{d}"
+    );
+    let (_, code) = diff(&[
+        ".",
+        "--max-jog-wait-delta-us",
+        "100",
+        "--max-jog-wait-us",
+        "900",
+    ]);
+    assert_eq!(code, Some(1));
+    for bad in [
+        &[pair[0], pair[1], "--max-jog-wait-delta-us", "x"][..],
+        &[pair[0], pair[1], "--max-jog-wait-delta-us", "-1"],
+        &[pair[0], pair[1], "--max-jog-wait-delta-us"],
+    ] {
+        assert_eq!(diff(bad).1, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// bench_bringup --summary FILE|DIR --max-jog-wait-us US exits 0 when every report passed and met the budget (a wait equal to US included), 1 when a passing report breaches it (in a directory, one breaching report fails the directory), and 2 for a missing, zero or non-numeric budget; without the flag the summary output is unchanged.
 #[test]
 fn the_summary_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget() {

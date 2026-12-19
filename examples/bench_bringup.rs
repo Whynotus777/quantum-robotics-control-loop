@@ -145,9 +145,32 @@ fn main() {
             }
         };
         let budget_value = budget_at.and_then(|b| args.get(b + 1));
+        // --max-jog-wait-delta-us US: how much a bus's jog wait may rise from before to after; 0 allows no rise.
+        let delta_at = args.iter().position(|a| a == "--max-jog-wait-delta-us");
+        let delta_budget = match delta_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+                Ok(us) => Some(us),
+                _ => {
+                    eprintln!("bench_bringup: --max-jog-wait-delta-us needs a non-negative integer of microseconds, got {v:?}");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                eprintln!("bench_bringup: --max-jog-wait-delta-us needs a non-negative integer of microseconds");
+                std::process::exit(2);
+            }
+        };
+        let delta_value = delta_at.and_then(|b| args.get(b + 1));
         let operands: Vec<&String> = args[i + 1..]
             .iter()
-            .filter(|a| *a != "--json" && *a != "--max-jog-wait-us" && Some(*a) != budget_value)
+            .filter(|a| {
+                *a != "--json"
+                    && *a != "--max-jog-wait-us"
+                    && *a != "--max-jog-wait-delta-us"
+                    && Some(*a) != budget_value
+                    && Some(*a) != delta_value
+            })
             .collect();
         // --diff DIR compares the second-latest report in DIR with its latest.
         if let [dir] = operands[..] {
@@ -170,6 +193,10 @@ fn main() {
                         Some(us) => {
                             quantum_control_core::bench::apply_diff_jog_wait_budget(d, &after, us)
                         }
+                        None => d,
+                    };
+                    let d = match delta_budget {
+                        Some(us) => quantum_control_core::bench::apply_diff_jog_wait_delta(d, us),
                         None => d,
                     };
                     if args.iter().any(|a| a == "--json") {
@@ -205,6 +232,10 @@ fn main() {
         let d = quantum_control_core::bench::diff_reports(before, after);
         let d = match budget {
             Some(us) => quantum_control_core::bench::apply_diff_jog_wait_budget(d, after, us),
+            None => d,
+        };
+        let d = match delta_budget {
+            Some(us) => quantum_control_core::bench::apply_diff_jog_wait_delta(d, us),
             None => d,
         };
         if args.iter().any(|a| a == "--json") {

@@ -316,6 +316,19 @@ pub fn render_diff(d: &serde_json::Value) -> String {
     {
         out += &format!("jog wait SLO met: no bus exceeded {budget} us\n");
     }
+    for b in d["delta_breaching_buses"].as_array().into_iter().flatten() {
+        out +=
+            &format!(
+            "JOG WAIT REGRESSION: bus {} jog worst wait rose +{} us, over the delta budget {} us\n",
+            b["bus"], b["delta"].as_i64().unwrap_or(0), d["max_jog_wait_delta_budget_us"]
+        );
+    }
+    if let Some(budget) = d["max_jog_wait_delta_budget_us"]
+        .as_u64()
+        .filter(|_| d["jog_wait_delta_breached"] == false)
+    {
+        out += &format!("jog wait delta met: no bus rose by more than {budget} us\n");
+    }
     out
 }
 
@@ -504,4 +517,24 @@ pub fn apply_jog_wait_budget(
         .collect();
     t["breaching_runs"] = json!(runs);
     t
+}
+
+/// Checks a bench bring-up diff (control.bench_bringup_diff/1) for jog-wait regressions: adds max_jog_wait_delta_budget_us, jog_wait_delta_breached and delta_breaching_buses (each bus whose jog_worst_wait_us rose by more than 'budget_us' from before to after, with that delta), and sets exit_code 1 when a bus breaches, even if nothing regressed. A diff without per-bus deltas cannot breach.
+pub fn apply_diff_jog_wait_delta(mut d: serde_json::Value, budget_us: u64) -> serde_json::Value {
+    use serde_json::json;
+    let breaching: Vec<serde_json::Value> = d["jog_worst_wait_us_delta"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["delta"].as_i64().is_some_and(|x| x > budget_us as i64))
+        .map(|w| json!({"bus": w["bus"], "delta": w["delta"]}))
+        .collect();
+    let breached = !breaching.is_empty();
+    if breached {
+        d["exit_code"] = json!(1);
+    }
+    d["max_jog_wait_delta_budget_us"] = json!(budget_us);
+    d["jog_wait_delta_breached"] = json!(breached);
+    d["delta_breaching_buses"] = json!(breaching);
+    d
 }
