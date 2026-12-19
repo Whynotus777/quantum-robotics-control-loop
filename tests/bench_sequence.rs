@@ -128,3 +128,18 @@ fn the_commission_stage_carries_each_bus_jog_worst_wait_and_other_stages_and_ski
         "{v}"
     );
 }
+
+#[test]
+fn the_reader_gives_the_commission_jog_worst_waits_and_none_for_older_or_foreign_reports() {
+    use quantum_control_core::bench::jog_worst_wait_us;
+    let mut seq = Sequence::new();
+    seq.stage("bench_check", || Ok("fine".into()));
+    seq.stage("commission", || Ok("fine".into()));
+    seq.set_jog_worst_wait_us(vec![6997, 558]);
+    let new: serde_json::Value = serde_json::from_str(&seq.to_json()).unwrap();
+    assert_eq!(jog_worst_wait_us(&new), Some(vec![6997, 558]));
+    let legacy: serde_json::Value = serde_json::from_str(r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"commission","status":"fail","ms":1.0,"detail":"jog stopped"}]}"#).unwrap();
+    assert_eq!(jog_worst_wait_us(&legacy), None);
+    let commission: serde_json::Value = serde_json::from_str(r#"{"schema":"control.commission/1","stages":[{"stage":"commission","jog_worst_wait_us":[1]}]}"#).unwrap();
+    assert_eq!(jog_worst_wait_us(&commission), None);
+}

@@ -143,6 +143,11 @@ fn bring_up(silence_in_move: bool) -> serde_json::Value {
     eprintln!("{json}\n  CiA 402 drive as it saw it: {}", servo.report());
     if serde_json::from_str::<serde_json::Value>(&json).is_ok_and(|v| v["verdict"] != "pass") {
         eprintln!(
+            "  commission jog worst wait per bus (us): {}; compare with the send gaps below: a jog wait near a send gap points at the simulator thread, a jog wait well above every send gap at delivery or the host",
+            quantum_control_core::bench::jog_worst_wait_us(&serde_json::from_str(&json).unwrap())
+                .map_or("not recorded".to_string(), |w| format!("{w:?}"))
+        );
+        eprintln!(
             "  simulated ODrive longest send gap per axis (us): {:?}; a gap near a long host ppoll wait means the simulator thread was late, a small gap means the frame was sent on time",
             odrives.max_send_gap_us()
         );

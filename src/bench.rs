@@ -154,3 +154,18 @@ impl Sequence {
         )
     }
 }
+
+/// The commission stage's jog_worst_wait_us (each commissioned bus's longest worst-cycle jog wait, us) in a control.bench_bringup/1 report; None when the report is another schema or was written before the field existed, or when no bus jogged.
+pub fn jog_worst_wait_us(report: &serde_json::Value) -> Option<Vec<u64>> {
+    if report["schema"] != "control.bench_bringup/1" {
+        return None;
+    }
+    report["stages"]
+        .as_array()?
+        .iter()
+        .find(|s| s["stage"] == "commission")?["jog_worst_wait_us"]
+        .as_array()?
+        .iter()
+        .map(serde_json::Value::as_u64)
+        .collect()
+}
