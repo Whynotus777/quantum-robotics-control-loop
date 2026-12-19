@@ -110,12 +110,12 @@ fn main() {
             std::process::exit(2);
         }
     }
-    // --only-failed keeps only the failed or budget-breaching reports of an offline --summary DIR.
+    // --only-failed keeps only the failed or budget-breaching reports of an offline --summary DIR or --trend DIR.
     let only_failed = args.iter().any(|a| a == "--only-failed");
     let offline_summary_dir =
         args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can");
-    if only_failed && !offline_summary_dir {
-        eprintln!("bench_bringup: --only-failed needs --summary DIR");
+    if only_failed && !offline_summary_dir && !args.iter().any(|a| a == "--trend") {
+        eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR");
         std::process::exit(2);
     }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
@@ -206,7 +206,7 @@ fn main() {
             None => (false, String::new()),
         };
         if only_failed && !std::path::Path::new(path).is_dir() {
-            eprintln!("bench_bringup: --only-failed needs --summary DIR, not a single file");
+            eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
             std::process::exit(2);
         }
         if summary_last.is_some() && !std::path::Path::new(path).is_dir() {
@@ -572,6 +572,7 @@ fn main() {
                     && Some(*a) != last_value
                     && *a != "--out"
                     && Some(*a) != out_path.as_ref()
+                    && *a != "--only-failed"
             })
             .collect();
         let mut reports = Vec::new();
@@ -624,9 +625,23 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if only_failed && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --only-failed needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));
+        }
+        if only_failed {
+            reports.retain(|r| {
+                r["verdict"] != "pass"
+                    || budget.is_some_and(|b| {
+                        quantum_control_core::bench::summary_jog_wait_budget_bus(r, b, bus).0
+                    })
+            });
         }
         let t = quantum_control_core::bench::trend_reports(&reports);
         let t = match budget {

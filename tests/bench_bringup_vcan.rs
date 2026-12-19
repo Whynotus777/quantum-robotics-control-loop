@@ -3246,14 +3246,166 @@ fn the_summary_only_failed_flag_keeps_failed_or_breaching_reports() {
     }
     for bad in [
         &["--summary", "02.json", "--only-failed"][..],
-        &["--trend", ".", "--only-failed"],
+        &["--trend", "02.json", "--only-failed"],
         &["--diff", ".", "--only-failed"],
         &["--can", "vcan0", "--only-failed"],
     ] {
         let (_, err, code) = run(bad);
         assert_eq!(code, Some(2), "{bad:?}: {err}");
         assert!(
-            err.contains("--only-failed needs --summary DIR"),
+            err.contains("--only-failed needs --summary DIR or --trend DIR"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// bench_bringup --trend DIR --only-failed keeps only reports whose verdict failed or whose jog-wait budget (judged on the --bus selection) was breached, after --last N; text, --json and --csv (and --out) trend only those, exit 1 when any remain and 0 with an empty trend when none do; --only-failed with single trend files exits 2.
+#[test]
+fn the_trend_only_failed_flag_keeps_failed_or_breaching_reports() {
+    let dir = std::env::temp_dir().join(format!(
+        "qrcl_bench_trend_only_failed_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [
+        ("01.json", "pass", 500, 520),
+        ("02.json", "fail", 510, 530),
+        ("03.json", "pass", 520, 900),
+        ("04.json", "pass", 530, 540),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let count = |args: &[&str]| {
+        let (json, err, code) = run(args);
+        let t: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        (t["run_count"].as_u64().unwrap(), code)
+    };
+    assert_eq!(
+        count(&["--trend", ".", "--json", "--only-failed"]),
+        (1, Some(1))
+    );
+    assert_eq!(
+        count(&[
+            "--trend",
+            ".",
+            "--json",
+            "--only-failed",
+            "--max-jog-wait-us",
+            "800"
+        ]),
+        (2, Some(1))
+    );
+    // --bus 0: bus 1's 900 does not count, so only the failed 02.json remains.
+    assert_eq!(
+        count(&[
+            "--trend",
+            ".",
+            "--json",
+            "--only-failed",
+            "--max-jog-wait-us",
+            "800",
+            "--bus",
+            "0",
+        ]),
+        (1, Some(1))
+    );
+    assert_eq!(
+        count(&[
+            "--trend",
+            ".",
+            "--json",
+            "--only-failed",
+            "--bus",
+            "vcan1",
+            "--max-jog-wait-us",
+            "800"
+        ]),
+        (2, Some(1))
+    );
+    // --last 2 keeps 03 and 04, both passing: with a budget above every kept wait, nothing remains.
+    assert_eq!(
+        count(&[
+            "--trend",
+            ".",
+            "--json",
+            "--only-failed",
+            "--last",
+            "2",
+            "--max-jog-wait-us",
+            "1000"
+        ]),
+        (0, Some(0))
+    );
+    let (text, _, code) = run(&["--trend", ".", "--only-failed", "--last", "1"]);
+    assert_eq!(code, Some(0));
+    let (empty_text, _, _) = run(&["--trend", ".", "--only-failed", "--last", "1", "--json"]);
+    assert!(empty_text.contains(r#""run_count":0"#), "{empty_text}");
+    let _ = text;
+    let (csv, _, code) = run(&["--trend", ".", "--csv", "--only-failed", "--last", "1"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(csv, "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n");
+    let (csv, _, code) = run(&["--trend", ".", "--csv", "--only-failed"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        csv.starts_with("run,verdict,bus,") && csv.lines().count() == 3,
+        "{csv}"
+    );
+
+    for case in [
+        &["--trend", ".", "--only-failed"][..],
+        &["--trend", ".", "--json", "--only-failed", "--last", "1"],
+        &["--trend", ".", "--csv", "--only-failed", "--bus", "vcan1"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "t.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("t.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    for bad in [
+        &["--trend", "02.json", "--only-failed"][..],
+        &["--trend", "01.json", "02.json", "--only-failed"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.contains("--only-failed needs --summary DIR or --trend DIR"),
             "{bad:?}: {err}"
         );
     }
