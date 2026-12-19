@@ -41,7 +41,10 @@ fn rig(stop_after: Option<(Duration, &[usize])>) -> Vec<Row> {
     // 'stop_after' counts simulated drive time, not wall time: the drives go quiet once they have sent as many estimates as 'after' holds at the 10 ms estimate period, however late the sim thread is scheduled.
     let quiet_after = stop_after.map(|(after, dying)| {
         let per_axis = after.as_millis() / SimOdriveConfig::default().estimate_period.as_millis();
-        (u64::try_from(per_axis).unwrap() * 3, dying)
+        // check() runs its 1 s idle timing probe before it listens, and the drives send through it, so those estimates come first.
+        let probe = Duration::from_secs(1).as_millis()
+            / SimOdriveConfig::default().estimate_period.as_millis();
+        (u64::try_from(probe + per_axis).unwrap() * 3, dying)
     });
     let done = std::sync::atomic::AtomicBool::new(false);
     let done = &done;
