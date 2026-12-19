@@ -105,6 +105,7 @@ pub fn run(cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Sequence {
     };
     let mut moved: Option<Moved> = None;
     let ifaces: Vec<String> = cfg.buses.iter().map(|b| b.iface.clone()).collect();
+    seq.set_bus_ifaces(ifaces.clone());
     seq.stage("bench_check", || {
         if let Some(j) = cfg
             .layout

@@ -41,6 +41,7 @@ pub struct Sequence {
     order: &'static [&'static str; 5],
     stages: Vec<StageReport>,
     stop_reason: Option<String>,
+    bus_ifaces: Vec<String>,
 }
 
 impl Default for Sequence {
@@ -55,6 +56,7 @@ impl Sequence {
             order: &STAGES,
             stages: Vec::new(),
             stop_reason: None,
+            bus_ifaces: Vec::new(),
         }
     }
 
@@ -107,6 +109,11 @@ impl Sequence {
         }
     }
 
+    /// Records the CAN interface of each bus, in bus order, as the report's optional bus_ifaces.
+    pub fn set_bus_ifaces(&mut self, ifaces: Vec<String>) {
+        self.bus_ifaces = ifaces;
+    }
+
     /// Why the motion stopped (the supervisor's trigger, the watchdog's reason, or "completed"), for the report.
     pub fn set_stop_reason(&mut self, reason: impl Into<String>) {
         self.stop_reason = Some(reason.into());
@@ -152,6 +159,18 @@ impl Sequence {
                 .map_or("null".to_string(), json_str),
             stages.join(",")
         )
+        .strip_suffix('}')
+        .expect("the report is a JSON object")
+        .to_string()
+            + &match self.bus_ifaces.is_empty() {
+                true => String::new(),
+                false => {
+                    let names: Vec<String> =
+                        self.bus_ifaces.iter().map(|i| json_str(i)).collect();
+                    format!(r#","bus_ifaces":[{}]"#, names.join(","))
+                }
+            }
+            + "}"
     }
 }
 
@@ -715,10 +734,17 @@ pub fn trend_csv(
     out
 }
 
-/// The bus index a --trend --bus selector names: a decimal index, or the index N of a "bus N (iface)" mention in any stage detail of the reports; None when no report ties the name to a bus.
+/// The bus index a --trend --bus selector names: a decimal index, or the index of the name in the reports' bus_ifaces, else the index N of a "bus N (iface)" mention in any stage detail of the reports (for reports written before bus_ifaces); None when no report ties the name to a bus.
 pub fn trend_bus_index(reports: &[serde_json::Value], selector: &str) -> Option<usize> {
     if let Ok(i) = selector.parse::<usize>() {
         return Some(i);
+    }
+    let recorded = reports
+        .iter()
+        .filter_map(|r| r["bus_ifaces"].as_array())
+        .find_map(|names| names.iter().position(|n| n == selector));
+    if recorded.is_some() {
+        return recorded;
     }
     let needle = format!("({selector})");
     reports

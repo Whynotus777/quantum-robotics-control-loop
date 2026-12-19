@@ -825,3 +825,65 @@ fn a_diff_bus_filter_isolates_one_bus_and_its_jog_wait_breaches() {
     );
     assert_eq!(failed["exit_code"], 1, "a verdict regression still fails");
 }
+
+/// A bench bring-up report records its buses' CAN interfaces as the optional bus_ifaces only when set, so a report without them is byte-identical to one written before the field existed; --trend/--diff --bus resolves an interface name from bus_ifaces first, then from the legacy "bus N (iface)" stage details.
+#[test]
+fn bus_ifaces_are_optional_in_the_report_and_resolve_trend_bus_names_before_legacy_details() {
+    use quantum_control_core::bench::{trend_bus_index, Sequence};
+    let mut seq = Sequence::new();
+    let bare = seq.to_json();
+    assert!(
+        bare.ends_with("]}") && !bare.contains("bus_ifaces"),
+        "{bare}"
+    );
+    seq.set_bus_ifaces(vec!["vcan0".into(), "vcan1".into()]);
+    let named = seq.to_json();
+    assert_eq!(
+        named,
+        format!(
+            r#"{},"bus_ifaces":["vcan0","vcan1"]}}"#,
+            &bare[..bare.len() - 1]
+        )
+    );
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert_eq!(
+        parse(&named)["bus_ifaces"],
+        serde_json::json!(["vcan0", "vcan1"])
+    );
+
+    let passing = parse(
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[500,520]}],"bus_ifaces":["vcan0","vcan1"]}"#,
+    );
+    let legacy = parse(
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"bench_check","status":"fail","ms":10.0,"detail":"bus 1 (can1): no heartbeat"}]}"#,
+    );
+    assert_eq!(
+        trend_bus_index(std::slice::from_ref(&passing), "vcan1"),
+        Some(1)
+    );
+    assert_eq!(
+        trend_bus_index(std::slice::from_ref(&passing), "vcan0"),
+        Some(0)
+    );
+    assert_eq!(
+        trend_bus_index(std::slice::from_ref(&passing), "can9"),
+        None
+    );
+    assert_eq!(
+        trend_bus_index(std::slice::from_ref(&passing), "1"),
+        Some(1)
+    );
+    assert_eq!(
+        trend_bus_index(std::slice::from_ref(&legacy), "can1"),
+        Some(1)
+    );
+    assert_eq!(
+        trend_bus_index(&[passing.clone(), legacy.clone()], "can1"),
+        Some(1)
+    );
+    // bus_ifaces wins over a legacy detail that names the same interface on another bus.
+    let conflicting = parse(
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"bench_check","status":"fail","ms":10.0,"detail":"bus 0 (can1): x"}],"bus_ifaces":["vcan0","can1"]}"#,
+    );
+    assert_eq!(trend_bus_index(&[conflicting], "can1"), Some(1));
+}

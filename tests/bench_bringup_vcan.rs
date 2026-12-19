@@ -1941,3 +1941,257 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --trend/--diff --bus IFACE resolves the interface name from reports' bus_ifaces on passing reports (whose stage details never name the interface), still resolves legacy reports without bus_ifaces through "bus N (iface)" details, and a mix resolves by name; an unknown name still exits 2.
+#[test]
+fn bus_ifaces_resolve_trend_and_diff_bus_names_on_passing_reports_and_legacy_reports_still_resolve()
+{
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_bus_ifaces_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |w0: u64, w1: u64, tail: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine; bus 1: fine","jog_worst_wait_us":[{w0},{w1}]}}]{tail}}}"#
+        )
+    };
+    std::fs::write(
+        dir.join("n1.json"),
+        report(500, 900, r#","bus_ifaces":["vcan0","vcan1"]"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("n2.json"),
+        report(520, 950, r#","bus_ifaces":["vcan0","vcan1"]"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("legacy.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stop_reason":null,"stages":[{"stage":"bench_check","status":"fail","ms":10.0,"detail":"bus 1 (vcan1): no heartbeat"},{"stage":"commission","status":"pass","ms":600.0,"detail":"fine","jog_worst_wait_us":[510,930]}]}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (csv, err, code) = run(&["--trend", "n1.json", "n2.json", "--csv", "--bus", "vcan1"]);
+    assert_eq!(code, Some(0), "{csv} {err}");
+    assert_eq!(
+        csv,
+        "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n1,pass,1,900,,\n2,pass,1,950,50,\n"
+    );
+    let (by_index, _, _) = run(&["--trend", "n1.json", "n2.json", "--csv", "--bus", "1"]);
+    assert_eq!(csv, by_index);
+    let (json, err, code) = run(&["--trend", "n1.json", "n2.json", "--json", "--bus", "vcan0"]);
+    let t: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(t["jog_worst_wait_us"].as_array().unwrap().len(), 1);
+    assert_eq!(t["jog_worst_wait_us"][0]["bus"], 0);
+
+    let (json, err, code) = run(&["--diff", "n1.json", "n2.json", "--json", "--bus", "vcan1"]);
+    let d: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(
+        d["jog_worst_wait_us_delta"],
+        serde_json::json!([{"bus": 1, "before": 900, "after": 950, "delta": 50}])
+    );
+
+    // Legacy reports keep resolving through stage details, alone and mixed with new reports.
+    let (csv, err, code) = run(&[
+        "--trend",
+        "legacy.json",
+        "legacy.json",
+        "--csv",
+        "--bus",
+        "vcan1",
+    ]);
+    assert_ne!(code, Some(2), "{csv} {err}");
+    let (_, err, code) = run(&[
+        "--trend",
+        "legacy.json",
+        "n1.json",
+        "--json",
+        "--bus",
+        "vcan0",
+    ]);
+    assert_ne!(code, Some(2), "{err}");
+    let (_, err, code) = run(&[
+        "--diff",
+        "legacy.json",
+        "n2.json",
+        "--json",
+        "--bus",
+        "vcan1",
+    ]);
+    assert_ne!(code, Some(2), "{err}");
+    for args in [
+        &["--trend", "n1.json", "n2.json", "--bus", "vcan7"][..],
+        &["--diff", "n1.json", "n2.json", "--bus", "vcan7"],
+    ] {
+        assert_eq!(run(args).2, Some(2), "{args:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A live passing bench_bringup records its CAN interface in the report's bus_ifaces, so --trend --bus IFACE and --diff --bus IFACE on the saved passing reports resolve by name exactly as by index; the same reports with bus_ifaces removed (as written before the field) are refused by name but still resolve by index.
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn live_passing_reports_record_bus_ifaces_and_resolve_trend_and_diff_bus_by_name() {
+    let spawn = || {
+        let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
+        SimOdrive::spawn(
+            bus,
+            [1, 2, 3],
+            shared_plant::<3>(0.02, 0.05),
+            SimOdriveConfig {
+                version: ([4, 4, 58], GOOD, 0),
+                index_search: Some(Duration::from_millis(300)),
+                index_at_rad: Some(INDEX_AT_RAD),
+                heartbeat_period: Duration::from_millis(20),
+                estimate_period: Duration::from_millis(5),
+                watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
+                tracking: Some(Tracking {
+                    bandwidth_hz: 20.0,
+                    torque_limit_nm: 5.0,
+                    velocity_limit_rad_s: 6.0,
+                }),
+                ..SimOdriveConfig::default()
+            },
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_live_ifaces_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("legacy")).unwrap();
+    let endpoints = dir.join("endpoints.json");
+    std::fs::write(&endpoints, sim_flat_endpoints_json()).unwrap();
+    let layout = dir.join("rig.layout");
+    let mut text =
+        String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
+    for i in 0..3 {
+        text += &format!("joint {i} odrive id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 home=index home_timeout=1\n", i + 1);
+    }
+    std::fs::write(&layout, text).unwrap();
+    let mut beside = std::env::current_exe().unwrap();
+    beside.pop();
+    if beside.ends_with("deps") {
+        beside.pop();
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example = [
+        beside.join("examples/bench_bringup"),
+        manifest.join("target/release/examples/bench_bringup"),
+        manifest.join("target/debug/examples/bench_bringup"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .expect("the bench_bringup example is built");
+    for name in ["01.json", "02.json"] {
+        let _sim = spawn();
+        let out = std::process::Command::new(&example)
+            .args([
+                "--can",
+                &ifname(),
+                "--layout",
+                layout.to_str().unwrap(),
+                "--target",
+                "0.8,-0.4,0.5",
+                "--yes",
+                "--feedback",
+                "0x29,0x49,0x69",
+                "--endpoints",
+            ])
+            .arg(&endpoints)
+            .args(["--timing", "report"])
+            .output()
+            .expect("run bench_bringup");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let report: serde_json::Value =
+            serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+        assert_eq!(report["verdict"], "pass", "{stdout}");
+        assert_eq!(
+            report["bus_ifaces"],
+            serde_json::json!([ifname()]),
+            "{stdout}"
+        );
+        std::fs::write(dir.join(name), stdout.trim()).unwrap();
+        let mut legacy = report.clone();
+        legacy.as_object_mut().unwrap().remove("bus_ifaces");
+        std::fs::write(dir.join("legacy").join(name), legacy.to_string()).unwrap();
+    }
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup offline");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let iface = ifname();
+    for mode in [
+        &["--trend", "01.json", "02.json"][..],
+        &["--diff", "01.json", "02.json"],
+    ] {
+        let mut by_name = mode.to_vec();
+        by_name.extend(["--json", "--bus", iface.as_str()]);
+        let mut by_index = mode.to_vec();
+        by_index.extend(["--json", "--bus", "0"]);
+        let (named, err, code) = cli(&by_name);
+        let (indexed, _, icode) = cli(&by_index);
+        assert_eq!(code, icode, "{by_name:?}: {err}");
+        assert_ne!(code, Some(2), "{by_name:?}: {err}");
+        assert_eq!(named, indexed, "{by_name:?}");
+        let v: serde_json::Value = serde_json::from_str(&named).unwrap();
+        let key = if mode[0] == "--trend" {
+            "jog_worst_wait_us"
+        } else {
+            "jog_worst_wait_us_delta"
+        };
+        assert!(
+            v[key]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|e| e["bus"] == 0)),
+            "{named}"
+        );
+    }
+    for args in [
+        &[
+            "--trend",
+            "legacy/01.json",
+            "legacy/02.json",
+            "--bus",
+            iface.as_str(),
+        ][..],
+        &[
+            "--diff",
+            "legacy/01.json",
+            "legacy/02.json",
+            "--bus",
+            iface.as_str(),
+        ],
+    ] {
+        assert_eq!(cli(args).2, Some(2), "{args:?}");
+        let mut indexed = args[..args.len() - 1].to_vec();
+        indexed.push("0");
+        assert_ne!(cli(&indexed).2, Some(2), "{indexed:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
