@@ -284,3 +284,109 @@ pub fn render_diff(d: &serde_json::Value) -> String {
     };
     out
 }
+
+/// Summarizes saved control.bench_bringup/1 reports offline, in the order given (the last is the latest): run counts and pass rate, each stage's pass, fail and skipped counts with its median and max duration over the runs that reached it, and per bus the jog_worst_wait_us samples, min, max and latest over the runs that recorded it (older reports without it are ignored).
+pub fn trend_reports(reports: &[serde_json::Value]) -> serde_json::Value {
+    use serde_json::json;
+    let round1 = |x: f64| (x * 10.0).round() / 10.0;
+    let passed = reports.iter().filter(|r| r["verdict"] == "pass").count();
+    let latest = reports
+        .last()
+        .map(|r| r["verdict"].clone())
+        .unwrap_or(serde_json::Value::Null);
+    let mut names: Vec<String> = Vec::new();
+    for s in reports
+        .iter()
+        .flat_map(|r| r["stages"].as_array().into_iter().flatten())
+    {
+        if let Some(n) = s["stage"].as_str() {
+            if !names.iter().any(|k| k == n) {
+                names.push(n.to_string());
+            }
+        }
+    }
+    let stages: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let seen: Vec<&serde_json::Value> = reports
+                .iter()
+                .flat_map(|r| r["stages"].as_array().into_iter().flatten())
+                .filter(|s| s["stage"] == name.as_str())
+                .collect();
+            let count = |status: &str| seen.iter().filter(|s| s["status"] == status).count();
+            let mut ms: Vec<f64> = seen
+                .iter()
+                .filter(|s| s["status"] != "skipped")
+                .filter_map(|s| s["ms"].as_f64())
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            let median = match ms.len() {
+                0 => None,
+                n if n % 2 == 1 => Some(ms[n / 2]),
+                n => Some((ms[n / 2 - 1] + ms[n / 2]) / 2.0),
+            };
+            json!({"stage": name, "pass": count("pass"), "fail": count("fail"), "skipped": count("skipped"),
+                "median_ms": median.map(round1), "max_ms": ms.last().map(|m| round1(*m))})
+        })
+        .collect();
+    let waits: Vec<Vec<u64>> = reports.iter().filter_map(jog_worst_wait_us).collect();
+    let buses = waits.iter().map(Vec::len).max().unwrap_or(0);
+    let jog: Vec<serde_json::Value> = (0..buses)
+        .map(|bus| {
+            let v: Vec<u64> = waits.iter().filter_map(|w| w.get(bus).copied()).collect();
+            json!({"bus": bus, "samples": v.len(), "min_us": v.iter().min(), "max_us": v.iter().max(), "latest_us": v.last()})
+        })
+        .collect();
+    json!({
+        "schema": "control.bench_bringup_trend/1",
+        "run_count": reports.len(),
+        "passed_count": passed,
+        "failed_count": reports.len() - passed,
+        "pass_rate_pct": if reports.is_empty() { 0.0 } else { round1(passed as f64 / reports.len() as f64 * 100.0) },
+        "latest_verdict": latest,
+        "all_passed": passed == reports.len(),
+        "latest_passed": latest == "pass",
+        "stages": stages,
+        "jog_worst_wait_us": jog,
+        "exit_code": u8::from(passed != reports.len()),
+    })
+}
+
+/// A bench bring-up trend (control.bench_bringup_trend/1) as an operator summary: totals, one line per stage, one line per bus's jog waits, and the verdict.
+pub fn render_trend(t: &serde_json::Value) -> String {
+    let ms = |v: &serde_json::Value| {
+        v.as_f64()
+            .map_or("- ms".to_string(), |m| format!("{m:.1} ms"))
+    };
+    let mut out = format!(
+        "bench bring-up trend: {} runs, {} passed, {} failed, pass rate {:.1}%, latest {}\n",
+        t["run_count"],
+        t["passed_count"],
+        t["failed_count"],
+        t["pass_rate_pct"].as_f64().unwrap_or(0.0),
+        t["latest_verdict"].as_str().unwrap_or("?")
+    );
+    for s in t["stages"].as_array().into_iter().flatten() {
+        out += &format!(
+            "{:<12} pass {} fail {} skipped {}  median {} max {}\n",
+            s["stage"].as_str().unwrap_or("?"),
+            s["pass"],
+            s["fail"],
+            s["skipped"],
+            ms(&s["median_ms"]),
+            ms(&s["max_ms"])
+        );
+    }
+    for j in t["jog_worst_wait_us"].as_array().into_iter().flatten() {
+        out += &format!(
+            "jog worst wait bus {}: samples {}, min {} us, max {} us, latest {} us\n",
+            j["bus"], j["samples"], j["min_us"], j["max_us"], j["latest_us"]
+        );
+    }
+    out += if t["all_passed"] == true {
+        "ALL PASSED: every bring-up passed\n"
+    } else {
+        "FAILED RUNS: at least one bring-up did not pass\n"
+    };
+    out
+}

@@ -281,3 +281,76 @@ fn the_diff_regresses_when_a_stage_stops_passing_even_if_the_verdict_still_fails
         "{text}"
     );
 }
+
+#[test]
+fn the_trend_counts_runs_and_stages_and_summarizes_jog_waits_ignoring_older_reports() {
+    use quantum_control_core::bench::trend_reports;
+    let p1 = report("pass", "pass", Some("[525, 480]"));
+    let p2 = report("pass", "pass", Some("[540]"));
+    let t = trend_reports(&[p1.clone(), p2.clone()]);
+    assert_eq!(t["schema"], "control.bench_bringup_trend/1");
+    assert_eq!(
+        (
+            &t["run_count"],
+            &t["passed_count"],
+            &t["failed_count"],
+            &t["pass_rate_pct"],
+            &t["all_passed"],
+            &t["exit_code"]
+        ),
+        (
+            &serde_json::json!(2),
+            &serde_json::json!(2),
+            &serde_json::json!(0),
+            &serde_json::json!(100.0),
+            &serde_json::json!(true),
+            &serde_json::json!(0)
+        ),
+        "{t}"
+    );
+    let f = report("fail", "fail", Some("[6997, 558]"));
+    let legacy = report("fail", "fail", None);
+    let t = trend_reports(&[p1, f, legacy, p2]);
+    assert_eq!(
+        (
+            &t["run_count"],
+            &t["passed_count"],
+            &t["failed_count"],
+            &t["pass_rate_pct"],
+            &t["latest_verdict"],
+            &t["latest_passed"],
+            &t["all_passed"],
+            &t["exit_code"]
+        ),
+        (
+            &serde_json::json!(4),
+            &serde_json::json!(2),
+            &serde_json::json!(2),
+            &serde_json::json!(50.0),
+            &serde_json::json!("pass"),
+            &serde_json::json!(true),
+            &serde_json::json!(false),
+            &serde_json::json!(1)
+        ),
+        "{t}"
+    );
+    assert_eq!(
+        t["stages"][0],
+        serde_json::json!({"stage": "commission", "pass": 2, "fail": 2, "skipped": 0, "median_ms": 600.0, "max_ms": 600.0}),
+        "{t}"
+    );
+    assert_eq!(t["stages"][1]["skipped"], 2, "{t}");
+    assert_eq!(
+        t["jog_worst_wait_us"][0],
+        serde_json::json!({"bus": 0, "samples": 3, "min_us": 525, "max_us": 6997, "latest_us": 540}),
+        "{t}"
+    );
+    assert_eq!(
+        t["jog_worst_wait_us"][1],
+        serde_json::json!({"bus": 1, "samples": 2, "min_us": 480, "max_us": 558, "latest_us": 558}),
+        "{t}"
+    );
+    let legacy_only = trend_reports(&[report("fail", "fail", None)]);
+    assert_eq!(legacy_only["jog_worst_wait_us"], serde_json::json!([]));
+    assert_eq!(legacy_only["latest_passed"], false);
+}

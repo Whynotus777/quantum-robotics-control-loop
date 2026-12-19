@@ -477,3 +477,114 @@ fn the_diff_flag_compares_saved_reports_with_human_or_json_output_and_clean_exit
     assert_eq!(diff(&[&pass], &[]).1, Some(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --trend FILE... summarizes saved reports without a bus: human output by default and control.bench_bringup_trend/1 with --json; exit 0 when all passed, 1 when any failed, 2 with no files or missing or foreign input; older reports without jog_worst_wait_us add no jog samples.
+#[test]
+fn the_trend_flag_summarizes_saved_reports_with_human_or_json_output_and_clean_exit_codes() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_trend_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let write = |name: &str, json: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, json).unwrap();
+        p
+    };
+    let p1 = write(
+        "p1.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"ok","jog_worst_wait_us":[525,480]}]}"#,
+    );
+    let p2 = write(
+        "p2.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":610.0,"detail":"ok","jog_worst_wait_us":[540,470]}]}"#,
+    );
+    let fail = write(
+        "fail.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"commission","status":"fail","ms":650.5,"detail":"stopped","jog_worst_wait_us":[6997,558]}]}"#,
+    );
+    let legacy = write(
+        "legacy.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"commission","status":"fail","ms":600.1,"detail":"stopped"}]}"#,
+    );
+    let foreign = write("foreign.json", r#"{"schema":"control.commission/1"}"#);
+    let trend = |args: &[&std::path::Path], extra: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--trend")
+            .args(args)
+            .args(extra)
+            .output()
+            .expect("run bench_bringup --trend");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, code) = trend(&[&p1, &p2], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with(
+            "bench bring-up trend: 2 runs, 2 passed, 0 failed, pass rate 100.0%, latest pass\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("ALL PASSED: every bring-up passed\n"),
+        "{text}"
+    );
+    let (text, code) = trend(&[&p1, &fail, &legacy, &p2], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("jog worst wait bus 0: samples 3, min 525 us, max 6997 us, latest 540 us"),
+        "{text}"
+    );
+    assert!(
+        text.contains("jog worst wait bus 1: samples 3, min 470 us, max 558 us, latest 470 us"),
+        "{text}"
+    );
+    let (json, code) = trend(&[&p1, &fail, &legacy, &p2], &["--json"]);
+    let t: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(1));
+    assert_eq!(t["schema"], "control.bench_bringup_trend/1");
+    assert_eq!(
+        (
+            &t["run_count"],
+            &t["passed_count"],
+            &t["failed_count"],
+            &t["pass_rate_pct"],
+            &t["latest_verdict"],
+            &t["all_passed"],
+            &t["latest_passed"],
+            &t["exit_code"]
+        ),
+        (
+            &serde_json::json!(4),
+            &serde_json::json!(2),
+            &serde_json::json!(2),
+            &serde_json::json!(50.0),
+            &serde_json::json!("pass"),
+            &serde_json::json!(false),
+            &serde_json::json!(true),
+            &serde_json::json!(1)
+        ),
+        "{t}"
+    );
+    assert_eq!(t["stages"][0]["fail"], 2, "{t}");
+    assert_eq!(
+        t["jog_worst_wait_us"][0],
+        serde_json::json!({"bus": 0, "samples": 3, "min_us": 525, "max_us": 6997, "latest_us": 540}),
+        "{t}"
+    );
+    let (text, code) = trend(&[&legacy], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(!text.contains("jog worst wait"), "{text}");
+    assert_eq!(trend(&[], &[]).1, Some(2));
+    assert_eq!(trend(&[], &["--json"]).1, Some(2));
+    assert_eq!(trend(&[&p1, &foreign], &[]).1, Some(2));
+    assert_eq!(trend(&[&p1, &dir.join("missing.json")], &[]).1, Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

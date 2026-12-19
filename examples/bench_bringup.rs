@@ -71,10 +71,44 @@ fn main() {
         }
         std::process::exit(d["exit_code"].as_i64().unwrap_or(1) as i32);
     }
+    // bench_bringup --trend FILE [FILE...] [--json] summarizes saved control.bench_bringup/1 reports in the order given, without touching a bus.
+    if let Some(i) = args.iter().position(|a| a == "--trend") {
+        let files: Vec<&String> = args[i + 1..].iter().filter(|a| *a != "--json").collect();
+        let mut reports = Vec::new();
+        let mut errors = Vec::new();
+        for path in &files {
+            match std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {path}: {e}"))
+                .and_then(|t| {
+                    serde_json::from_str::<serde_json::Value>(&t)
+                        .map_err(|e| format!("{path} is not JSON: {e}"))
+                }) {
+                Ok(v) if v["schema"] == "control.bench_bringup/1" => reports.push(v),
+                Ok(_) => errors.push(format!("{path} is not a control.bench_bringup/1 report")),
+                Err(e) => errors.push(e),
+            }
+        }
+        if files.is_empty() {
+            errors.push("usage: bench_bringup --trend FILE [FILE...] [--json]".into());
+        }
+        if !errors.is_empty() {
+            for e in &errors {
+                eprintln!("bench_bringup: {e}");
+            }
+            std::process::exit(2);
+        }
+        let t = quantum_control_core::bench::trend_reports(&reports);
+        if args.iter().any(|a| a == "--json") {
+            println!("{t}");
+        } else {
+            print!("{}", quantum_control_core::bench::render_trend(&t));
+        }
+        std::process::exit(t["exit_code"].as_i64().unwrap_or(1) as i32);
+    }
     let (Some(ifaces), Some(layout), Some(target)) =
         (flag("--can"), flag("--layout"), flag("--target"))
     else {
-        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]] | bench_bringup --diff BEFORE AFTER [--json]");
+        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]] | bench_bringup --diff BEFORE AFTER [--json] | bench_bringup --trend FILE [FILE...] [--json]");
         std::process::exit(2);
     };
     let number =
