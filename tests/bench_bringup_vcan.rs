@@ -794,3 +794,79 @@ fn the_trend_flag_reads_directories_in_sorted_order_and_rejects_directories_with
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR renders each control.bench_bringup/1 report in the directory under a filename header, in sorted filename order, skipping unrelated files: exit 0 when all passed, 1 when any failed, 2 for a directory with no report; a single-file --summary FILE keeps its output without a header.
+#[test]
+fn the_summary_flag_renders_every_report_in_a_directory_in_sorted_order() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mixed = dir.join("mixed");
+    let allpass = dir.join("allpass");
+    let empty = dir.join("empty");
+    for d in [&mixed, &allpass, &empty] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let report = |verdict: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"d"}}]}}"#
+        )
+    };
+    std::fs::write(mixed.join("01-a.json"), report("pass")).unwrap();
+    std::fs::write(mixed.join("02-b.json"), report("fail")).unwrap();
+    std::fs::write(mixed.join("03-c.json"), report("pass")).unwrap();
+    std::fs::write(
+        mixed.join("trend.json"),
+        r#"{"schema":"control.bench_bringup_trend/1"}"#,
+    )
+    .unwrap();
+    std::fs::write(mixed.join("notes.txt"), "not json").unwrap();
+    std::fs::write(allpass.join("a.json"), report("pass")).unwrap();
+    std::fs::write(allpass.join("b.json"), report("pass")).unwrap();
+
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let summary = |path: &std::path::Path| {
+        let out = std::process::Command::new(&example)
+            .arg("--summary")
+            .arg(path)
+            .output()
+            .expect("run bench_bringup --summary");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let headers = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("== "))
+            .map(|p| p.rsplit('/').next().unwrap().to_string())
+            .collect()
+    };
+
+    let (text, code) = summary(&allpass);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(headers(&text), ["a.json", "b.json"], "{text}");
+    let (text, code) = summary(&mixed);
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(
+        headers(&text),
+        ["01-a.json", "02-b.json", "03-c.json"],
+        "{text}"
+    );
+    assert!(
+        text.contains("bench bring-up fail: stop reason none"),
+        "{text}"
+    );
+    assert_eq!(summary(&empty).1, Some(2));
+    let (text, code) = summary(&mixed.join("02-b.json"));
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        text,
+        "bench bring-up fail: stop reason none\ncommission   fail        600.0 ms  d\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

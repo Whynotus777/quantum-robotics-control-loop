@@ -10,6 +10,31 @@ use quantum_control_core::can::odrive_endpoints::BUNDLED_SPEC;
 use quantum_control_core::commission::Options;
 use quantum_control_core::trajectory::JointLimits;
 
+/// The control.bench_bringup/1 reports among a directory's .json files, in sorted filename order, each with its path; files that are not such reports are skipped.
+fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>, String> {
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {dir}: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    found.sort();
+    let reports: Vec<_> = found
+        .into_iter()
+        .filter_map(|f| {
+            std::fs::read_to_string(&f)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .filter(|v| v["schema"] == "control.bench_bringup/1")
+                .map(|v| (f, v))
+        })
+        .collect();
+    if reports.is_empty() {
+        return Err(format!("{dir} holds no control.bench_bringup/1 reports"));
+    }
+    Ok(reports)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| {
@@ -18,13 +43,30 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    // bench_bringup --summary FILE renders a saved control.bench_bringup/1 report and exits with its verdict, without touching a bus.
+    // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     if let Some(path) = args
         .iter()
         .position(|a| a == "--summary")
         .and_then(|i| args.get(i + 1))
         .filter(|_| !args.iter().any(|a| a == "--can"))
     {
+        if std::path::Path::new(path).is_dir() {
+            match reports_in(path) {
+                Ok(found) => {
+                    let mut failed = false;
+                    for (file, report) in &found {
+                        println!("== {}", file.display());
+                        print!("{}", quantum_control_core::bench::format_summary(report));
+                        failed |= report["verdict"] != "pass";
+                    }
+                    std::process::exit(i32::from(failed));
+                }
+                Err(e) => {
+                    eprintln!("bench_bringup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         let report = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
@@ -113,26 +155,9 @@ fn main() {
                 continue;
             }
             // A directory stands for its .json files in sorted filename order; those that are not control.bench_bringup/1 reports are skipped.
-            match std::fs::read_dir(path) {
-                Ok(entries) => {
-                    let mut found: Vec<std::path::PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
-                        .collect();
-                    found.sort();
-                    let before = reports.len();
-                    reports.extend(found.iter().filter_map(|f| {
-                        std::fs::read_to_string(f)
-                            .ok()
-                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                            .filter(|v| v["schema"] == "control.bench_bringup/1")
-                    }));
-                    if reports.len() == before {
-                        errors.push(format!("{path} holds no control.bench_bringup/1 reports"));
-                    }
-                }
-                Err(e) => errors.push(format!("cannot read {path}: {e}")),
+            match reports_in(path) {
+                Ok(found) => reports.extend(found.into_iter().map(|(_, v)| v)),
+                Err(e) => errors.push(e),
             }
         }
         if files.is_empty() {
