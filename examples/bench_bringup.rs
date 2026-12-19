@@ -316,6 +316,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // --reverse on --summary DIR or --trend DIR: reverse the displayed report order, after --sort and before --top for summaries; trend aggregates and deltas stay chronological, only CSV rows are reordered.
+    let reverse = args.iter().any(|a| a == "--reverse");
+    if reverse
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --reverse needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -393,6 +402,7 @@ fn main() {
                 && Some(*a) != exclude_value
                 && *a != "--first"
                 && Some(*a) != first_value
+                && *a != "--reverse"
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -464,6 +474,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if reverse && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --reverse needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
         if summary_last.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --last needs --summary DIR, not a single file");
             std::process::exit(2);
@@ -528,6 +544,9 @@ fn main() {
                             }
                             .then_with(|| fa.cmp(fb))
                         });
+                    }
+                    if reverse {
+                        found.reverse();
                     }
                     if let Some(n) = top {
                         found.truncate(n);
@@ -889,6 +908,7 @@ fn main() {
                     && Some(*a) != exclude_value
                     && *a != "--first"
                     && Some(*a) != first_value
+                    && *a != "--reverse"
             })
             .collect();
         let mut reports = Vec::new();
@@ -988,6 +1008,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if reverse && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --reverse needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));
@@ -1053,7 +1079,27 @@ fn main() {
             None => t,
         };
         if args.iter().any(|a| a == "--csv") {
-            emit(quantum_control_core::bench::trend_csv(&reports, &t, bus));
+            let csv = quantum_control_core::bench::trend_csv(&reports, &t, bus);
+            emit(if reverse {
+                let mut lines = csv.lines();
+                let mut groups: Vec<Vec<&str>> = Vec::new();
+                for line in lines.by_ref().skip(1) {
+                    match groups.last_mut() {
+                        Some(g) if g[0].split(',').next() == line.split(',').next() => g.push(line),
+                        _ => groups.push(vec![line]),
+                    }
+                }
+                let mut out = String::from("run,verdict,bus,jog_worst_wait_us,delta_us,slo\n");
+                for g in groups.iter().rev() {
+                    for line in g {
+                        out += line;
+                        out.push('\n');
+                    }
+                }
+                out
+            } else {
+                csv
+            });
         } else if args.iter().any(|a| a == "--json") {
             emit(format!("{t}\n"));
         } else {

@@ -5856,3 +5856,337 @@ fn the_first_flag_keeps_the_first_reports_after_match_and_exclude() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --reverse reverses the displayed report order after --sort and before --top, so --sort worst-wait --reverse --top N selects the N lowest-wait reports and plain --reverse lists newest first; --trend DIR --reverse keeps trend aggregates, deltas and exit codes chronological and only lists CSV rows newest run first, each run's bus rows kept together; works with --match, --exclude, --first/--last, --only-failed/--only-passed, --min-wait-us/--max-wait-us, --bus, --json, --csv, --out and --max-jog-wait-us; a single file, multi-file --trend, --diff, live --can, or standalone --reverse exits 2 with a message starting --reverse needs.
+#[test]
+fn the_reverse_flag_reverses_summary_order_and_trend_csv_rows() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_reverse_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // worst waits: 01 500, 02 900 (fail), 03 700, 04 200, 05 300, 06 800 (fail).
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "pass", "200,50"),
+        ("05-alpha.json", "pass", "300,50"),
+        ("06-Alpha.json", "fail", "800,100"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let summary_files = |args: &[&str]| -> (Vec<String>, Option<i32>) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, code) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        let names = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["file"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect();
+        (names, code)
+    };
+    let names = |want: &[&str]| want.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let summary_cases: &[(&[&str], &[&str], i32)] = &[
+        (
+            &["--summary", ".", "--reverse"],
+            &[
+                "06-Alpha.json",
+                "05-alpha.json",
+                "04-beta.json",
+                "03-alpha.json",
+                "02-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        // worst-wait order: 02 900, 06 800, 03 700, 01 500, 05 300, 04 200.
+        (
+            &["--summary", ".", "--sort", "worst-wait", "--reverse"],
+            &[
+                "04-beta.json",
+                "05-alpha.json",
+                "01-alpha.json",
+                "03-alpha.json",
+                "06-Alpha.json",
+                "02-beta.json",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            &["04-beta.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "name",
+                "--reverse",
+                "--top",
+                "1",
+            ],
+            &["06-Alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--reverse"],
+            &["05-alpha.json", "03-alpha.json", "01-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--exclude", "alpha", "--reverse"],
+            &["06-Alpha.json", "04-beta.json", "02-beta.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--first", "3", "--reverse"],
+            &["03-alpha.json", "02-beta.json", "01-alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--last", "3", "--reverse"],
+            &["06-Alpha.json", "05-alpha.json", "04-beta.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--only-failed", "--reverse"],
+            &["06-Alpha.json", "02-beta.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--only-passed", "--reverse"],
+            &[
+                "05-alpha.json",
+                "04-beta.json",
+                "03-alpha.json",
+                "01-alpha.json",
+            ],
+            0,
+        ),
+        (
+            &["--summary", ".", "--min-wait-us", "400", "--reverse"],
+            &[
+                "06-Alpha.json",
+                "03-alpha.json",
+                "02-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &["--summary", ".", "--max-wait-us", "500", "--reverse"],
+            &["05-alpha.json", "04-beta.json", "01-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--bus", "0", "--reverse"],
+            &[
+                "06-Alpha.json",
+                "05-alpha.json",
+                "04-beta.json",
+                "03-alpha.json",
+                "02-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &["--summary", ".", "--reverse", "--max-jog-wait-us", "600"],
+            &[
+                "06-Alpha.json",
+                "05-alpha.json",
+                "04-beta.json",
+                "03-alpha.json",
+                "02-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "nomatch", "--reverse"],
+            &[],
+            0,
+        ),
+    ];
+    for (args, want, code) in summary_cases {
+        let want = names(want);
+        let (got, c) = summary_files(args);
+        assert_eq!((got, c), (want.clone(), Some(*code)), "{args:?}");
+        let (text, _, tc) = run(args);
+        let order: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("== ./"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!((order, tc), (want.clone(), Some(*code)), "{args:?}");
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let mut rows: Vec<String> = Vec::new();
+        for r in csv.lines().skip(1) {
+            let f = r
+                .split(',')
+                .next()
+                .unwrap()
+                .trim_start_matches("./")
+                .to_string();
+            if rows.last() != Some(&f) {
+                rows.push(f);
+            }
+        }
+        assert_eq!((rows, cc), (want, Some(*code)), "{args:?}: {csv}");
+    }
+
+    // Trend: text and JSON are aggregates, so --reverse leaves them unchanged; CSV lists runs newest first.
+    for case in [
+        &["--trend", "."][..],
+        &["--trend", ".", "--match", "alpha"],
+        &["--trend", ".", "--exclude", "alpha"],
+        &["--trend", ".", "--first", "3"],
+        &["--trend", ".", "--last", "3"],
+        &["--trend", ".", "--only-failed"],
+        &["--trend", ".", "--only-passed"],
+        &["--trend", ".", "--min-wait-us", "400"],
+        &["--trend", ".", "--max-wait-us", "500"],
+        &["--trend", ".", "--bus", "0"],
+        &["--trend", ".", "--max-jog-wait-us", "600"],
+        &["--trend", ".", "--match", "nomatch"],
+    ] {
+        let mut rev = case.to_vec();
+        rev.push("--reverse");
+        for extra in [&[][..], &["--json"]] {
+            let mut a = case.to_vec();
+            a.extend(extra);
+            let plain = run(&a);
+            a.push("--reverse");
+            assert_eq!(run(&a), plain, "{a:?}");
+        }
+        let mut a = case.to_vec();
+        a.push("--csv");
+        let (csv, _, code) = run(&a);
+        a.push("--reverse");
+        let (rcsv, _, rcode) = run(&a);
+        assert_eq!(rcode, code, "{a:?}");
+        let mut groups: Vec<Vec<&str>> = Vec::new();
+        for line in csv.lines().skip(1) {
+            match groups.last_mut() {
+                Some(g) if g[0].split(',').next() == line.split(',').next() => g.push(line),
+                _ => groups.push(vec![line]),
+            }
+        }
+        let mut want = String::from("run,verdict,bus,jog_worst_wait_us,delta_us,slo\n");
+        for g in groups.iter().rev() {
+            for l in g {
+                want += l;
+                want.push('\n');
+            }
+        }
+        assert_eq!(rcsv, want, "{a:?}");
+    }
+    let (csv, _, _) = run(&["--trend", ".", "--csv", "--reverse"]);
+    let runs: Vec<&str> = csv
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').next().unwrap())
+        .collect();
+    assert_eq!(
+        runs,
+        ["6", "6", "5", "5", "4", "4", "3", "3", "2", "2", "1", "1"],
+        "{csv}"
+    );
+    // Deltas stay chronological: run 2 bus 0 is 300 - 500 = -200 even when listed after run 3.
+    assert!(csv.contains("\n2,fail,0,300,-200,"), "{csv}");
+
+    for case in [
+        &["--summary", ".", "--reverse"][..],
+        &[
+            "--summary",
+            ".",
+            "--json",
+            "--sort",
+            "worst-wait",
+            "--reverse",
+            "--top",
+            "2",
+        ],
+        &["--summary", ".", "--csv", "--reverse"],
+        &["--trend", ".", "--reverse"],
+        &["--trend", ".", "--json", "--reverse"],
+        &["--trend", ".", "--csv", "--reverse", "--bus", "0"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "x.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+
+    for bad in [
+        &["--summary", "01-alpha.json", "--reverse"][..],
+        &["--trend", "01-alpha.json", "--reverse"],
+        &["--trend", "01-alpha.json", "02-beta.json", "--reverse"],
+        &["--diff", ".", "--reverse"],
+        &["--can", "vcan0", "--reverse"],
+        &["--reverse"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--reverse needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
