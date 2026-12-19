@@ -286,6 +286,36 @@ fn main() {
         };
         name_match.is_none_or(has) && !name_exclude.is_some_and(has)
     };
+    // --first N on --summary DIR or --trend DIR: keep only the first N reports in sorted filename order, after --match and --exclude; the counterpart of --last N.
+    let first_at = args.iter().position(|a| a == "--first");
+    let first_value = first_at
+        .and_then(|b| args.get(b + 1))
+        .filter(|v| !v.starts_with("--"));
+    let first = match (first_at, first_value.map(String::as_str)) {
+        (None, _) => None,
+        (Some(_), _)
+            if !(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+                || args.iter().any(|a| a == "--can") =>
+        {
+            eprintln!("bench_bringup: --first needs --summary DIR or --trend DIR");
+            std::process::exit(2);
+        }
+        (Some(_), _) if args.iter().any(|a| a == "--last") => {
+            eprintln!("bench_bringup: --first cannot be used with --last");
+            std::process::exit(2);
+        }
+        (Some(_), Some(v)) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("bench_bringup: --first needs a positive integer of runs, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+        (Some(_), None) => {
+            eprintln!("bench_bringup: --first needs a positive integer of runs");
+            std::process::exit(2);
+        }
+    };
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -361,6 +391,8 @@ fn main() {
                 && Some(*a) != match_value
                 && *a != "--exclude"
                 && Some(*a) != exclude_value
+                && *a != "--first"
+                && Some(*a) != first_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -426,6 +458,12 @@ fn main() {
             eprintln!("bench_bringup: --sort needs --summary DIR, not a single file");
             std::process::exit(2);
         }
+        if first_at.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
         if summary_last.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --last needs --summary DIR, not a single file");
             std::process::exit(2);
@@ -436,6 +474,9 @@ fn main() {
                     found.retain(|(file, _)| name_matches(file));
                     if let Some(n) = summary_last {
                         found.drain(..found.len().saturating_sub(n));
+                    }
+                    if let Some(n) = first {
+                        found.truncate(n);
                     }
                     let all: Vec<serde_json::Value> =
                         found.iter().map(|(_, report)| report.clone()).collect();
@@ -846,6 +887,8 @@ fn main() {
                     && Some(*a) != match_value
                     && *a != "--exclude"
                     && Some(*a) != exclude_value
+                    && *a != "--first"
+                    && Some(*a) != first_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -939,9 +982,18 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));
+        }
+        if let Some(n) = first {
+            reports.truncate(n);
         }
         if only_failed {
             reports.retain(|r| {
