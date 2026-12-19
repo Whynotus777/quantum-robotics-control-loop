@@ -259,11 +259,32 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // --exclude SUBSTR on --summary DIR or --trend DIR: drop report files whose basename contains SUBSTR, alongside --match before --last and every later filter.
+    let exclude_at = args.iter().position(|a| a == "--exclude");
+    let exclude_value = exclude_at
+        .and_then(|b| args.get(b + 1))
+        .filter(|v| !v.starts_with("--"));
+    let name_exclude: Option<&str> = match (exclude_at, exclude_value.map(String::as_str)) {
+        (None, _) => None,
+        (Some(_), _)
+            if !(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+                || args.iter().any(|a| a == "--can") =>
+        {
+            eprintln!("bench_bringup: --exclude needs --summary DIR or --trend DIR");
+            std::process::exit(2);
+        }
+        (Some(_), Some(v)) if !v.is_empty() => Some(v),
+        _ => {
+            eprintln!("bench_bringup: --exclude needs a non-empty filename substring");
+            std::process::exit(2);
+        }
+    };
     let name_matches = |file: &std::path::Path| {
-        name_match.is_none_or(|m| {
+        let has = |m: &str| {
             file.file_name()
                 .is_some_and(|n| n.to_string_lossy().contains(m))
-        })
+        };
+        name_match.is_none_or(has) && !name_exclude.is_some_and(has)
     };
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
@@ -338,6 +359,8 @@ fn main() {
                 && Some(*a) != max_wait_value
                 && *a != "--match"
                 && Some(*a) != match_value
+                && *a != "--exclude"
+                && Some(*a) != exclude_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -371,6 +394,12 @@ fn main() {
         }
         if only_failed && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
+            std::process::exit(2);
+        }
+        if exclude_at.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --exclude needs --summary DIR or --trend DIR, not a single file"
+            );
             std::process::exit(2);
         }
         if match_at.is_some() && !std::path::Path::new(path).is_dir() {
@@ -815,6 +844,8 @@ fn main() {
                     && Some(*a) != max_wait_value
                     && *a != "--match"
                     && Some(*a) != match_value
+                    && *a != "--exclude"
+                    && Some(*a) != exclude_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -881,6 +912,12 @@ fn main() {
         if only_failed && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --only-failed needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if exclude_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --exclude needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
