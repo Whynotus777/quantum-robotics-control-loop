@@ -1198,12 +1198,21 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
     std::fs::create_dir_all(&dir).unwrap();
     let endpoints = dir.join("endpoints.json");
     std::fs::write(&endpoints, sim_flat_endpoints_json()).unwrap();
-    let mut example = std::env::current_exe().unwrap();
-    example.pop();
-    if example.ends_with("deps") {
-        example.pop();
+    // The vcan job builds the bench_bringup example, but a test binary can sit in a different target directory than the examples, so take the first candidate that exists.
+    let mut beside = std::env::current_exe().unwrap();
+    beside.pop();
+    if beside.ends_with("deps") {
+        beside.pop();
     }
-    let example = example.join("examples/bench_bringup");
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example = [
+        beside.join("examples/bench_bringup"),
+        manifest.join("target/release/examples/bench_bringup"),
+        manifest.join("target/debug/examples/bench_bringup"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .expect("the bench_bringup example is built");
     let live = |extra: &[&str]| {
         let out = std::process::Command::new(&example)
             .args([
