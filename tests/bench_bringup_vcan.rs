@@ -4911,3 +4911,305 @@ fn the_max_wait_flag_keeps_reports_at_or_below_the_wait() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --match SUBSTR and --trend DIR --match SUBSTR keep only report files whose basename contains SUBSTR (case-sensitive). Pipeline order: directory reports in sorted filename order, then --match, then --last N (the last N matching reports), then --only-failed/--only-passed, then --min-wait-us/--max-wait-us, then --sort, then --top; works with --bus, --json, --csv, --out and --max-jog-wait-us; no match gives an empty result and exit 0; an empty or missing value, a single file, multi-file --trend, --diff, live --can, or standalone --match exits 2 with a message starting --match needs.
+#[test]
+fn the_match_flag_keeps_reports_whose_filename_contains_the_substring() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_match_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // worst waits: 01 500, 02 900 (fail), 03 700, 04 200, 05 300, 06 800 (fail).
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "pass", "200,50"),
+        ("05-alpha.json", "pass", "300,50"),
+        ("06-Alpha.json", "fail", "800,100"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let summary_files = |args: &[&str]| -> (Vec<String>, Option<i32>) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, code) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        let names = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["file"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect();
+        (names, code)
+    };
+    let names = |want: &[&str]| want.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let summary_cases: &[(&[&str], &[&str], i32)] = &[
+        (
+            &["--summary", ".", "--match", "alpha"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        // case-sensitive: "Alpha" matches only 06.
+        (
+            &["--summary", ".", "--match", "Alpha"],
+            &["06-Alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "beta"],
+            &["02-beta.json", "04-beta.json"],
+            1,
+        ),
+        (&["--summary", ".", "--match", "nomatch"], &[], 0),
+        // --match before --last: matching are 01, 03, 05; the last 2 are 03 and 05.
+        (
+            &["--summary", ".", "--match", "alpha", "--last", "2"],
+            &["03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "a", "--only-failed"],
+            &["02-beta.json", "06-Alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--only-passed"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--min-wait-us", "400"],
+            &["01-alpha.json", "03-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--max-wait-us", "500"],
+            &["01-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "beta",
+                "--bus",
+                "0",
+                "--max-wait-us",
+                "250",
+            ],
+            &["04-beta.json"],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--sort",
+                "worst-wait",
+                "--top",
+                "2",
+            ],
+            &["03-alpha.json", "01-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "a", "--max-jog-wait-us", "600"],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+                "06-Alpha.json",
+            ],
+            1,
+        ),
+    ];
+    for (args, want, code) in summary_cases {
+        let want = names(want);
+        let (got, c) = summary_files(args);
+        assert_eq!((got, c), (want.clone(), Some(*code)), "{args:?}");
+        let (text, _, tc) = run(args);
+        let order: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("== ./"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!((order, tc), (want.clone(), Some(*code)), "{args:?}");
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let mut rows: Vec<String> = Vec::new();
+        for r in csv.lines().skip(1) {
+            let f = r
+                .split(',')
+                .next()
+                .unwrap()
+                .trim_start_matches("./")
+                .to_string();
+            if rows.last() != Some(&f) {
+                rows.push(f);
+            }
+        }
+        assert_eq!((rows, cc), (want, Some(*code)), "{args:?}: {csv}");
+    }
+
+    let trend_cases: &[(&[&str], u64, i32)] = &[
+        (&["--trend", ".", "--match", "alpha"], 3, 0),
+        (&["--trend", ".", "--match", "Alpha"], 1, 1),
+        (&["--trend", ".", "--match", "beta"], 2, 1),
+        (&["--trend", ".", "--match", "nomatch"], 0, 0),
+        (&["--trend", ".", "--match", "alpha", "--last", "2"], 2, 0),
+        (&["--trend", ".", "--match", "a", "--only-failed"], 2, 1),
+        (&["--trend", ".", "--match", "alpha", "--only-passed"], 3, 0),
+        (
+            &["--trend", ".", "--match", "alpha", "--min-wait-us", "400"],
+            2,
+            0,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha", "--max-wait-us", "500"],
+            2,
+            0,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "beta",
+                "--bus",
+                "vcan1",
+                "--min-wait-us",
+                "100",
+            ],
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "a", "--max-jog-wait-us", "600"],
+            6,
+            1,
+        ),
+    ];
+    for (args, kept, code) in trend_cases {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, c) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        assert_eq!(
+            (v["run_count"].as_u64(), c),
+            (Some(*kept), Some(*code)),
+            "{args:?}"
+        );
+        let (text, _, tc) = run(args);
+        assert_eq!(tc, Some(*code), "{args:?}");
+        assert!(
+            text.contains(&format!("bench bring-up trend: {kept} runs")),
+            "{args:?}: {text}"
+        );
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (_, _, cc) = run(&csv_args);
+        assert_eq!(cc, Some(*code), "{args:?}");
+    }
+    // --trend --match alpha --last 2 keeps 03 and 05 (worst 700 and 300), not 01.
+    let (csv, _, _) = run(&["--trend", ".", "--csv", "--match", "alpha", "--last", "2"]);
+    let waits: Vec<&str> = csv
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').nth(3).unwrap())
+        .collect();
+    assert_eq!(waits, ["700", "200", "300", "50"], "{csv}");
+
+    for case in [
+        &["--summary", ".", "--match", "alpha"][..],
+        &["--summary", ".", "--json", "--match", "nomatch"],
+        &[
+            "--summary",
+            ".",
+            "--csv",
+            "--match",
+            "alpha",
+            "--sort",
+            "worst-wait",
+        ],
+        &["--trend", ".", "--match", "beta"],
+        &["--trend", ".", "--json", "--match", "nomatch"],
+        &["--trend", ".", "--csv", "--match", "alpha", "--last", "1"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "x.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    let (json, _, code) = run(&["--summary", ".", "--json", "--match", "nomatch"]);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!((v["reports"].as_array().unwrap().len(), code), (0, Some(0)));
+
+    for bad in [
+        &["--summary", ".", "--match", ""][..],
+        &["--summary", ".", "--match"],
+        &["--trend", ".", "--match", ""],
+        &["--trend", ".", "--match"],
+        &["--summary", "01-alpha.json", "--match", "alpha"],
+        &["--trend", "01-alpha.json", "--match", "alpha"],
+        &["--trend", "01-alpha.json", "02-beta.json", "--match", "a"],
+        &["--diff", ".", "--match", "alpha"],
+        &["--can", "vcan0", "--match", "alpha"],
+        &["--match", "alpha"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--match needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

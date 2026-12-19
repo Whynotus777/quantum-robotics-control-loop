@@ -239,6 +239,32 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // --match SUBSTR on --summary DIR or --trend DIR: keep only report files whose basename contains SUBSTR, before --last and every later filter.
+    let match_at = args.iter().position(|a| a == "--match");
+    let match_value = match_at
+        .and_then(|b| args.get(b + 1))
+        .filter(|v| !v.starts_with("--"));
+    let name_match: Option<&str> = match (match_at, match_value.map(String::as_str)) {
+        (None, _) => None,
+        (Some(_), _)
+            if !(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+                || args.iter().any(|a| a == "--can") =>
+        {
+            eprintln!("bench_bringup: --match needs --summary DIR or --trend DIR");
+            std::process::exit(2);
+        }
+        (Some(_), Some(v)) if !v.is_empty() => Some(v),
+        _ => {
+            eprintln!("bench_bringup: --match needs a non-empty filename substring");
+            std::process::exit(2);
+        }
+    };
+    let name_matches = |file: &std::path::Path| {
+        name_match.is_none_or(|m| {
+            file.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains(m))
+        })
+    };
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -310,6 +336,8 @@ fn main() {
                 && Some(*a) != min_wait_value
                 && *a != "--max-wait-us"
                 && Some(*a) != max_wait_value
+                && *a != "--match"
+                && Some(*a) != match_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -345,6 +373,12 @@ fn main() {
             eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
             std::process::exit(2);
         }
+        if match_at.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --match needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
         if max_wait_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --max-wait-us needs --summary DIR or --trend DIR, not a single file"
@@ -370,6 +404,7 @@ fn main() {
         if std::path::Path::new(path).is_dir() {
             match reports_in(path) {
                 Ok(mut found) => {
+                    found.retain(|(file, _)| name_matches(file));
                     if let Some(n) = summary_last {
                         found.drain(..found.len().saturating_sub(n));
                     }
@@ -778,6 +813,8 @@ fn main() {
                     && Some(*a) != min_wait_value
                     && *a != "--max-wait-us"
                     && Some(*a) != max_wait_value
+                    && *a != "--match"
+                    && Some(*a) != match_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -798,7 +835,12 @@ fn main() {
             }
             // A directory stands for its .json files in sorted filename order; those that are not control.bench_bringup/1 reports are skipped.
             match reports_in(path) {
-                Ok(found) => reports.extend(found.into_iter().map(|(_, v)| v)),
+                Ok(found) => reports.extend(
+                    found
+                        .into_iter()
+                        .filter(|(f, _)| name_matches(f))
+                        .map(|(_, v)| v),
+                ),
                 Err(e) => errors.push(e),
             }
         }
@@ -839,6 +881,12 @@ fn main() {
         if only_failed && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --only-failed needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if match_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --match needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
