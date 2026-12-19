@@ -110,6 +110,14 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // --only-failed keeps only the failed or budget-breaching reports of an offline --summary DIR.
+    let only_failed = args.iter().any(|a| a == "--only-failed");
+    let offline_summary_dir =
+        args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can");
+    if only_failed && !offline_summary_dir {
+        eprintln!("bench_bringup: --only-failed needs --summary DIR");
+        std::process::exit(2);
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -171,6 +179,7 @@ fn main() {
                 && *a != "--out"
                 && *a != "--last"
                 && Some(*a) != summary_last_value
+                && *a != "--only-failed"
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -196,6 +205,10 @@ fn main() {
             Some(us) => quantum_control_core::bench::summary_jog_wait_budget_bus(report, us, bus),
             None => (false, String::new()),
         };
+        if only_failed && !std::path::Path::new(path).is_dir() {
+            eprintln!("bench_bringup: --only-failed needs --summary DIR, not a single file");
+            std::process::exit(2);
+        }
         if summary_last.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --last needs --summary DIR, not a single file");
             std::process::exit(2);
@@ -209,6 +222,11 @@ fn main() {
                     let all: Vec<serde_json::Value> =
                         found.iter().map(|(_, report)| report.clone()).collect();
                     let bus = select_bus(&all);
+                    if only_failed {
+                        found.retain(|(_, report)| {
+                            report["verdict"] != "pass" || slo(report, bus).0
+                        });
+                    }
                     let mut failed = false;
                     let mut text = String::new();
                     for (file, report) in &found {

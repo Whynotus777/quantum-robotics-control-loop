@@ -3125,3 +3125,137 @@ fn the_last_window_limits_directory_summaries_and_trends_to_the_latest_reports()
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --only-failed keeps only reports whose verdict failed or whose jog-wait budget (judged on the --bus selection) was breached, after --last N; text, --json and --csv (and --out) show only those, exit 1 when any remain and 0 with an empty summary when none do; --only-failed on a single file, with --trend or --diff, or on a live --can run exits 2.
+#[test]
+fn the_summary_only_failed_flag_keeps_failed_or_breaching_reports() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_only_failed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [
+        ("01.json", "pass", 500, 520),
+        ("02.json", "fail", 510, 530),
+        ("03.json", "pass", 520, 900),
+        ("04.json", "pass", 530, 540),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, _, code) = run(&["--summary", ".", "--only-failed"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        !text.contains("01.json") && text.contains("02.json") && !text.contains("03.json"),
+        "{text}"
+    );
+
+    let (json, _, code) = run(&[
+        "--summary",
+        ".",
+        "--json",
+        "--only-failed",
+        "--max-jog-wait-us",
+        "800",
+    ]);
+    let j: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(code, Some(1));
+    let files: Vec<&str> = j["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["./02.json", "./03.json"]);
+    assert_eq!(j["exit_code"], 1);
+
+    // --bus 0: bus 1's 900 does not count, so only the failed 02.json remains.
+    let header = "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n";
+    let (csv, _, code) = run(&[
+        "--summary",
+        ".",
+        "--csv",
+        "--only-failed",
+        "--max-jog-wait-us",
+        "800",
+        "--bus",
+        "0",
+    ]);
+    assert_eq!(code, Some(1));
+    assert_eq!(csv, format!("{header}./02.json,fail,completed,0,510,ok\n"));
+
+    // --last 2 keeps 03 and 04, both passing and within budget: empty outputs, exit 0.
+    let (text, _, code) = run(&[
+        "--summary",
+        ".",
+        "--only-failed",
+        "--last",
+        "2",
+        "--max-jog-wait-us",
+        "1000",
+    ]);
+    assert_eq!((text.as_str(), code), ("", Some(0)));
+    let (json, _, code) = run(&["--summary", ".", "--json", "--only-failed", "--last", "2"]);
+    let j: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(code, Some(0));
+    assert_eq!(j["reports"], serde_json::json!([]));
+    assert_eq!(j["exit_code"], 0);
+    let (csv, _, code) = run(&["--summary", ".", "--csv", "--only-failed", "--last", "1"]);
+    assert_eq!((csv.as_str(), code), (header, Some(0)));
+
+    for case in [
+        &["--summary", ".", "--only-failed"][..],
+        &["--summary", ".", "--json", "--only-failed", "--last", "2"],
+        &["--summary", ".", "--csv", "--only-failed", "--bus", "vcan1"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "f.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    for bad in [
+        &["--summary", "02.json", "--only-failed"][..],
+        &["--trend", ".", "--only-failed"],
+        &["--diff", ".", "--only-failed"],
+        &["--can", "vcan0", "--only-failed"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.contains("--only-failed needs --summary DIR"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
