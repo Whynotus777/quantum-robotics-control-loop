@@ -1016,3 +1016,49 @@ fn the_summary_csv_lists_each_bus_jog_wait_and_its_budget_status() {
     assert!(summary_csv(&[("a,b.json".to_string(), odd)], None)
         .contains("\n\"a,b.json\",pass,\"operator, \"\"stop\"\"\",0,500,\n"));
 }
+
+/// With --bus, the text, JSON and CSV summaries and the summary jog-wait budget show and judge only the selected bus, keeping its bus number, while a summary without --bus is unchanged.
+#[test]
+fn the_summary_bus_filter_keeps_only_the_selected_bus() {
+    use quantum_control_core::bench::{
+        format_summary, format_summary_bus, summary_csv, summary_csv_bus, summary_jog_wait_budget,
+        summary_jog_wait_budget_bus, summary_json, summary_json_bus,
+    };
+    let r = report("pass", "pass", Some("[500, 700]"));
+    assert_eq!(format_summary_bus(&r, None), format_summary(&r));
+    let text = format_summary_bus(&r, Some(1));
+    assert!(
+        text.contains("; jog worst wait bus 1 (us): [700]"),
+        "{text}"
+    );
+    assert!(!text.contains("500"), "{text}");
+    assert_eq!(
+        summary_json_bus(&r, Some(600), None),
+        summary_json(&r, Some(600))
+    );
+    let j = summary_json_bus(&r, Some(600), Some(0));
+    assert_eq!(
+        j["jog_worst_wait_us"],
+        serde_json::json!([{"bus": 0, "jog_worst_wait_us": 500}])
+    );
+    assert_eq!(j["breaching_buses"], serde_json::json!([]));
+    assert_eq!(j["exit_code"], 0);
+    let j1 = summary_json_bus(&r, Some(600), Some(1));
+    assert_eq!(
+        j1["breaching_buses"],
+        serde_json::json!([{"bus": 1, "wait_us": 700}])
+    );
+    assert_eq!(j1["exit_code"], 1);
+    assert_eq!(
+        summary_jog_wait_budget_bus(&r, 600, None),
+        summary_jog_wait_budget(&r, 600)
+    );
+    assert!(!summary_jog_wait_budget_bus(&r, 600, Some(0)).0);
+    assert!(summary_jog_wait_budget_bus(&r, 600, Some(1)).0);
+    let rows = vec![("01.json".to_string(), r.clone())];
+    assert_eq!(summary_csv_bus(&rows, None, None), summary_csv(&rows, None));
+    assert_eq!(
+        summary_csv_bus(&rows, Some(600), Some(1)),
+        "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n01.json,pass,,1,700,over_budget\n"
+    );
+}

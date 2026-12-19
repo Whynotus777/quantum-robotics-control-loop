@@ -79,8 +79,13 @@ fn main() {
             print!("{text}");
         }
     };
-    if args.iter().any(|a| a == "--bus") && !args.iter().any(|a| a == "--trend" || a == "--diff") {
-        eprintln!("bench_bringup: --bus needs --trend or --diff");
+    let offline_summary_bus =
+        args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can");
+    if args.iter().any(|a| a == "--bus")
+        && !offline_summary_bus
+        && !args.iter().any(|a| a == "--trend" || a == "--diff")
+    {
+        eprintln!("bench_bringup: --bus needs --summary, --trend or --diff");
         std::process::exit(2);
     }
     let flag = |name: &str| {
@@ -119,12 +124,24 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // --bus SEL: summarize only one bus, by index or by the interface name a report ties to it.
+    let summary_bus_at = summary_at.and(args.iter().position(|a| a == "--bus"));
+    let summary_bus_selector = match summary_bus_at.map(|b| args.get(b + 1)) {
+        None => None,
+        Some(Some(v)) if !v.starts_with("--") && !v.is_empty() => Some(v.clone()),
+        _ => {
+            eprintln!("bench_bringup: --bus needs a bus index or interface name");
+            std::process::exit(2);
+        }
+    };
     let budget_value = budget_at.and_then(|b| args.get(b + 1));
     if let Some(path) = summary_at.and_then(|i| {
         args[i + 1..].iter().find(|a| {
             *a != "--max-jog-wait-us"
                 && *a != "--json"
                 && *a != "--csv"
+                && *a != "--bus"
+                && Some(*a) != summary_bus_selector.as_ref()
                 && *a != "--out"
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
@@ -132,19 +149,37 @@ fn main() {
     }) {
         let as_json = args.iter().any(|a| a == "--json");
         let as_csv = args.iter().any(|a| a == "--csv");
-        let slo = |report: &serde_json::Value| match budget {
-            Some(us) => quantum_control_core::bench::summary_jog_wait_budget(report, us),
+        let select_bus = |reports: &[serde_json::Value]| {
+            summary_bus_selector.as_deref().map(|sel| {
+                quantum_control_core::bench::trend_bus_index(reports, sel)
+                    .filter(|b| {
+                        reports
+                            .iter()
+                            .filter_map(quantum_control_core::bench::jog_worst_wait_us)
+                            .any(|w| *b < w.len())
+                    })
+                    .unwrap_or_else(|| {
+                        eprintln!("bench_bringup: --bus {sel:?} matches no bus in these reports");
+                        std::process::exit(2);
+                    })
+            })
+        };
+        let slo = |report: &serde_json::Value, bus: Option<usize>| match budget {
+            Some(us) => quantum_control_core::bench::summary_jog_wait_budget_bus(report, us, bus),
             None => (false, String::new()),
         };
         if std::path::Path::new(path).is_dir() {
             match reports_in(path) {
                 Ok(found) => {
+                    let all: Vec<serde_json::Value> =
+                        found.iter().map(|(_, report)| report.clone()).collect();
+                    let bus = select_bus(&all);
                     let mut failed = false;
                     let mut text = String::new();
                     for (file, report) in &found {
                         text += &format!("== {}\n", file.display());
-                        text += &quantum_control_core::bench::format_summary(report);
-                        let (breached, lines) = slo(report);
+                        text += &quantum_control_core::bench::format_summary_bus(report, bus);
+                        let (breached, lines) = slo(report, bus);
                         text += &lines;
                         failed |= report["verdict"] != "pass" || breached;
                     }
@@ -152,8 +187,9 @@ fn main() {
                         let reports: Vec<serde_json::Value> = found
                             .iter()
                             .map(|(file, report)| {
-                                let mut s =
-                                    quantum_control_core::bench::summary_json(report, budget);
+                                let mut s = quantum_control_core::bench::summary_json_bus(
+                                    report, budget, bus,
+                                );
                                 s["file"] = serde_json::json!(file.display().to_string());
                                 s
                             })
@@ -171,7 +207,7 @@ fn main() {
                             .iter()
                             .map(|(file, report)| (file.display().to_string(), report.clone()))
                             .collect();
-                        text = quantum_control_core::bench::summary_csv(&named, budget);
+                        text = quantum_control_core::bench::summary_csv_bus(&named, budget, bus);
                     }
                     emit(text);
                     std::process::exit(i32::from(failed));
@@ -191,13 +227,18 @@ fn main() {
             eprintln!("bench_bringup: {path} is not a readable control.bench_bringup/1 report");
             std::process::exit(2);
         };
-        let (breached, lines) = slo(&report);
+        let bus = select_bus(std::slice::from_ref(&report));
+        let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
-            quantum_control_core::bench::summary_csv(&[(path.clone(), report.clone())], budget)
+            quantum_control_core::bench::summary_csv_bus(
+                &[(path.clone(), report.clone())],
+                budget,
+                bus,
+            )
         } else if as_json {
-            quantum_control_core::bench::summary_json(&report, budget).to_string() + "\n"
+            quantum_control_core::bench::summary_json_bus(&report, budget, bus).to_string() + "\n"
         } else {
-            quantum_control_core::bench::format_summary(&report) + &lines
+            quantum_control_core::bench::format_summary_bus(&report, bus) + &lines
         });
         std::process::exit(i32::from(report["verdict"] != "pass" || breached));
     }

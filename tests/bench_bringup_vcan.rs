@@ -1146,12 +1146,14 @@ fn the_trend_bus_filter_isolates_one_bus_across_outputs_and_gates() {
         assert_eq!(trend(bad).2, Some(2), "{bad:?}");
     }
     let out = std::process::Command::new(&example)
-        .args(["--bus", "0", "--summary", "01.json"])
+        .args(["--bus", "0", "01.json"])
         .current_dir(&dir)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--bus needs --trend"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--bus needs --summary, --trend or --diff")
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1249,12 +1251,14 @@ fn the_diff_bus_filter_isolates_one_bus_across_outputs_and_gates() {
         assert_eq!(diff(bad).2, Some(2), "{bad:?}");
     }
     let out = std::process::Command::new(&example)
-        .args(["--bus", "0", "--summary", "01.json"])
+        .args(["--bus", "0", "01.json"])
         .current_dir(&dir)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--bus needs --trend or --diff"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--bus needs --summary, --trend or --diff")
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2886,6 +2890,130 @@ fn the_summary_csv_flag_prints_per_bus_rows_keeps_exit_codes_and_writes_out() {
     assert!(
         text.starts_with("bench bring-up pass: stop reason completed"),
         "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// bench_bringup --summary FILE_OR_DIR --bus SEL (index or bus_ifaces name) shows only that bus in text, --json and --csv, the jog-wait budget judges only it, --out writes the same output, exit codes follow the verdict and the selected bus's breach, an unmatched or missing selector exits 2, and --bus on a live --can run exits 2.
+#[test]
+fn the_summary_bus_flag_filters_every_summary_format_and_the_budget() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_bus_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [("01.json", "pass", 500, 700), ("02.json", "fail", 450, 480)] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, _, code) = run(&["--summary", "01.json", "--bus", "vcan1"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        text.contains("; jog worst wait bus 1 (us): [700]"),
+        "{text}"
+    );
+    assert_eq!(text, run(&["--summary", "01.json", "--bus", "1"]).0);
+
+    let (json, _, code) = run(&[
+        "--summary",
+        "01.json",
+        "--json",
+        "--bus",
+        "0",
+        "--max-jog-wait-us",
+        "600",
+    ]);
+    let j: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(code, Some(0), "bus 0 is within budget");
+    assert_eq!(j["breaching_buses"], serde_json::json!([]));
+    assert_eq!(
+        run(&["--summary", "01.json", "--json", "--max-jog-wait-us", "600"]).2,
+        Some(1)
+    );
+    let (_, err, code) = run(&[
+        "--summary",
+        "01.json",
+        "--bus",
+        "vcan1",
+        "--max-jog-wait-us",
+        "600",
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(err.is_empty());
+
+    let header = "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n";
+    let (csv, _, code) = run(&["--summary", ".", "--csv", "--bus", "vcan1"]);
+    assert_eq!(code, Some(1), "02.json failed its verdict");
+    assert_eq!(
+        csv,
+        format!("{header}./01.json,pass,completed,1,700,\n./02.json,fail,completed,1,480,\n")
+    );
+    let (csv, _, code) = run(&["--summary", "02.json", "--csv", "--bus", "0"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(csv, format!("{header}02.json,fail,completed,0,450,\n"));
+
+    for case in [
+        &["--summary", "01.json", "--bus", "1"][..],
+        &["--summary", ".", "--json", "--bus", "vcan0"],
+        &[
+            "--summary",
+            ".",
+            "--csv",
+            "--bus",
+            "1",
+            "--max-jog-wait-us",
+            "600",
+        ],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "b.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    for bad in [
+        &["--summary", "01.json", "--bus", "vcan7"][..],
+        &["--summary", "01.json", "--bus", "5"],
+        &["--summary", "01.json", "--bus"],
+        &["--summary", "01.json", "--bus", "--json"],
+        &["--can", "vcan0", "--summary", "--bus", "0"],
+    ] {
+        assert_eq!(run(bad).2, Some(2), "{bad:?}");
+    }
+    let (_, err, _) = run(&["--can", "vcan0", "--summary", "--bus", "0"]);
+    assert!(
+        err.contains("--bus needs --summary, --trend or --diff"),
+        "{err}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

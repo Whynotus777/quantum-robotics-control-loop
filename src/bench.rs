@@ -191,6 +191,11 @@ pub fn jog_worst_wait_us(report: &serde_json::Value) -> Option<Vec<u64>> {
 
 /// A control.bench_bringup/1 report as an operator summary: the verdict and stop reason, then one line per stage with its status, time and detail, with the commission stage's jog_worst_wait_us per bus when the report has it (older reports simply lack that part).
 pub fn format_summary(report: &serde_json::Value) -> String {
+    format_summary_bus(report, None)
+}
+
+/// format_summary showing only bus 'bus' of the commission jog worst waits when 'bus' is Some.
+pub fn format_summary_bus(report: &serde_json::Value, bus: Option<usize>) -> String {
     let stop = report["stop_reason"].as_str().unwrap_or("none");
     let mut out = format!(
         "bench bring-up {}: stop reason {stop}\n",
@@ -207,8 +212,16 @@ pub fn format_summary(report: &serde_json::Value) -> String {
             s["detail"].as_str().unwrap_or("")
         );
         if let ("commission", Some(w)) = (name, &waits) {
-            let w: Vec<String> = w.iter().map(u64::to_string).collect();
-            out += &format!("; jog worst wait per bus (us): [{}]", w.join(", "));
+            let w: Vec<String> = w
+                .iter()
+                .enumerate()
+                .filter(|(b, _)| bus.is_none_or(|k| k == *b))
+                .map(|(_, w)| w.to_string())
+                .collect();
+            out += &match bus {
+                Some(b) => format!("; jog worst wait bus {b} (us): [{}]", w.join(", ")),
+                None => format!("; jog worst wait per bus (us): [{}]", w.join(", ")),
+            };
         }
         out += "\n";
     }
@@ -217,10 +230,20 @@ pub fn format_summary(report: &serde_json::Value) -> String {
 
 /// The jog-wait budget verdict for one control.bench_bringup/1 summary: whether any bus's jog_worst_wait_us is over 'budget_us', and the lines a summary prints for it (one SLO BREACH line per bus over budget, else one line saying the budget was met). A report without jog_worst_wait_us cannot breach.
 pub fn summary_jog_wait_budget(report: &serde_json::Value, budget_us: u64) -> (bool, String) {
+    summary_jog_wait_budget_bus(report, budget_us, None)
+}
+
+/// summary_jog_wait_budget judging only bus 'bus' when it is Some.
+pub fn summary_jog_wait_budget_bus(
+    report: &serde_json::Value,
+    budget_us: u64,
+    bus: Option<usize>,
+) -> (bool, String) {
     let over: Vec<(usize, u64)> = jog_worst_wait_us(report)
         .unwrap_or_default()
         .into_iter()
         .enumerate()
+        .filter(|(b, _)| bus.is_none_or(|k| k == *b))
         .filter(|(_, w)| *w > budget_us)
         .collect();
     let lines = if over.is_empty() {
@@ -239,6 +262,15 @@ pub fn summary_jog_wait_budget(report: &serde_json::Value, budget_us: u64) -> (b
 
 /// One control.bench_bringup/1 report as a structured summary (control.bench_bringup_summary/1): verdict, stop reason, the stages with status, ms and detail, jog_worst_wait_us and bus_ifaces when the report has them, and exit_code (1 unless the verdict is pass). With a jog-wait budget it adds max_jog_wait_budget_us, slo_breached and breaching_buses ({bus, wait_us} for each bus over budget), and a breach sets exit_code 1.
 pub fn summary_json(report: &serde_json::Value, budget_us: Option<u64>) -> serde_json::Value {
+    summary_json_bus(report, budget_us, None)
+}
+
+/// summary_json keeping only bus 'bus' in jog_worst_wait_us and breaching_buses when 'bus' is Some; bus numbers are unchanged.
+pub fn summary_json_bus(
+    report: &serde_json::Value,
+    budget_us: Option<u64>,
+    bus: Option<usize>,
+) -> serde_json::Value {
     use serde_json::json;
     let passed = report["verdict"] == "pass";
     let mut s = json!({
@@ -252,7 +284,16 @@ pub fn summary_json(report: &serde_json::Value, budget_us: Option<u64>) -> serde
     });
     let waits = jog_worst_wait_us(report);
     if let Some(w) = &waits {
-        s["jog_worst_wait_us"] = json!(w);
+        let kept: Vec<serde_json::Value> = w
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| bus.is_none_or(|k| k == *b))
+            .map(|(b, w)| match bus {
+                Some(_) => json!({"bus": b, "jog_worst_wait_us": w}),
+                None => json!(w),
+            })
+            .collect();
+        s["jog_worst_wait_us"] = json!(kept);
     }
     if let Some(names) = report["bus_ifaces"].as_array() {
         s["bus_ifaces"] = json!(names);
@@ -262,6 +303,7 @@ pub fn summary_json(report: &serde_json::Value, budget_us: Option<u64>) -> serde
             .unwrap_or_default()
             .into_iter()
             .enumerate()
+            .filter(|(b, _)| bus.is_none_or(|k| k == *b))
             .filter(|(_, w)| *w > budget)
             .map(|(bus, w)| json!({"bus": bus, "wait_us": w}))
             .collect();
@@ -275,6 +317,15 @@ pub fn summary_json(report: &serde_json::Value, budget_us: Option<u64>) -> serde
 
 /// Offline --summary reports as CSV, one row per bus in jog_worst_wait_us (one row with empty bus columns when the report has none): the report's file, verdict and stop reason, then bus and its jog_worst_wait_us; slo is empty without a budget, else ok or over_budget for that bus. Cells are RFC 4180 escaped.
 pub fn summary_csv(reports: &[(String, serde_json::Value)], budget_us: Option<u64>) -> String {
+    summary_csv_bus(reports, budget_us, None)
+}
+
+/// summary_csv keeping only bus 'bus' when it is Some.
+pub fn summary_csv_bus(
+    reports: &[(String, serde_json::Value)],
+    budget_us: Option<u64>,
+    bus: Option<usize>,
+) -> String {
     let cell = |s: &str| {
         if s.contains([',', '"', '\n', '\r']) {
             format!("\"{}\"", s.replace('"', "\"\""))
@@ -294,7 +345,11 @@ pub fn summary_csv(reports: &[(String, serde_json::Value)], budget_us: Option<u6
             out += &format!("{head},,,{}\n", if budget_us.is_some() { "ok" } else { "" });
             continue;
         };
-        for (bus, w) in waits.iter().enumerate() {
+        for (bus, w) in waits
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| bus.is_none_or(|k| k == *b))
+        {
             let slo = match budget_us {
                 None => "",
                 Some(b) if *w > b => "over_budget",
