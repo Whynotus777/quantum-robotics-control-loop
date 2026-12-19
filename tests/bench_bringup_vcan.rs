@@ -986,3 +986,85 @@ fn the_diff_flag_compares_the_latest_reports_of_directories() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --diff ... --max-jog-wait-us US exits 1 when the later report's jog wait is over US even if the diff did not regress (human and --json, files or a directory), 0 when within budget, and 2 for a missing, zero or non-numeric budget; without the flag the diff output is unchanged.
+#[test]
+fn the_diff_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_diff_slo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = |verdict: &str, wait: u64| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"d","jog_worst_wait_us":[{wait}]}}]}}"#
+        )
+    };
+    std::fs::write(dir.join("01-slow.json"), report("fail", 6997)).unwrap();
+    std::fs::write(dir.join("02-quick.json"), report("pass", 540)).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let diff = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--diff")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --diff");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, code) = diff(&["01-slow.json", "02-quick.json"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("SLO"), "{text}");
+    let (text, code) = diff(&["01-slow.json", "02-quick.json", "--max-jog-wait-us", "500"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("NOT REGRESSED")
+            && text.contains("SLO BREACH: bus 0 jog worst wait 540 us is over the budget 500 us"),
+        "{text}"
+    );
+    let (text, code) = diff(&["--max-jog-wait-us", "540", "01-slow.json", "02-quick.json"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("jog wait SLO met: no bus exceeded 540 us"),
+        "{text}"
+    );
+    let (json, code) = diff(&[
+        "01-slow.json",
+        "02-quick.json",
+        "--json",
+        "--max-jog-wait-us",
+        "500",
+    ]);
+    let d: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(
+        (
+            &d["schema"],
+            &d["slo_breached"],
+            &d["max_jog_wait_budget_us"]
+        ),
+        (
+            &serde_json::json!("control.bench_bringup_diff/1"),
+            &serde_json::json!(true),
+            &serde_json::json!(500)
+        ),
+        "{d}"
+    );
+    let (_, code) = diff(&[".", "--max-jog-wait-us", "500"]);
+    assert_eq!(code, Some(1));
+    for bad in [
+        &["01-slow.json", "02-quick.json", "--max-jog-wait-us", "0"][..],
+        &["01-slow.json", "02-quick.json", "--max-jog-wait-us", "x"],
+        &["01-slow.json", "02-quick.json", "--max-jog-wait-us"],
+    ] {
+        assert_eq!(diff(bad).1, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

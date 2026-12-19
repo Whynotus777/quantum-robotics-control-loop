@@ -415,3 +415,56 @@ fn the_jog_wait_budget_marks_breaching_buses_and_fails_an_otherwise_passing_tren
         "{legacy}"
     );
 }
+
+/// The diff jog-wait budget judges the later report's per-bus jog_worst_wait_us: a later wait over the budget fails a diff that did not regress, a wait at the budget passes, and a later report without jog waits cannot breach.
+#[test]
+fn the_diff_jog_wait_budget_fails_a_later_report_over_budget_even_when_nothing_regressed() {
+    use quantum_control_core::bench::{apply_diff_jog_wait_budget, diff_reports, render_diff};
+    let slow = report("fail", "fail", Some("[6997]"));
+    let quick = report("pass", "pass", Some("[540]"));
+    let legacy = report("pass", "pass", None);
+    let diff = |b: &serde_json::Value, a: &serde_json::Value, us| {
+        apply_diff_jog_wait_budget(diff_reports(b, a), a, us)
+    };
+    let breached = diff(&slow, &quick, 500);
+    assert_eq!(breached["regressed"], false);
+    assert_eq!(
+        (
+            &breached["slo_breached"],
+            &breached["breaching_buses"],
+            &breached["exit_code"]
+        ),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!([{"bus": 0, "after_us": 540}]),
+            &serde_json::json!(1)
+        ),
+        "{breached}"
+    );
+    assert!(render_diff(&breached)
+        .ends_with("SLO BREACH: bus 0 jog worst wait 540 us is over the budget 500 us\n"));
+    let met = diff(&slow, &quick, 540);
+    assert_eq!(
+        (&met["slo_breached"], &met["exit_code"]),
+        (&serde_json::json!(false), &serde_json::json!(0)),
+        "{met}"
+    );
+    assert!(render_diff(&met).ends_with("jog wait SLO met: no bus exceeded 540 us\n"));
+    let older = diff(&quick, &legacy, 1);
+    assert_eq!(
+        (&older["slo_breached"], &older["exit_code"]),
+        (&serde_json::json!(false), &serde_json::json!(0)),
+        "{older}"
+    );
+    let regressed = diff(&quick, &slow, 10000);
+    assert_eq!(
+        (&regressed["slo_breached"], &regressed["exit_code"]),
+        (&serde_json::json!(false), &serde_json::json!(1)),
+        "{regressed}"
+    );
+    let plain = diff_reports(&slow, &quick);
+    assert!(
+        plain.get("slo_breached").is_none() && !render_diff(&plain).contains("SLO"),
+        "{plain}"
+    );
+}

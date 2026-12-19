@@ -282,7 +282,43 @@ pub fn render_diff(d: &serde_json::Value) -> String {
     } else {
         "NOT REGRESSED: nothing that passed before fails now\n"
     };
+    for b in d["breaching_buses"].as_array().into_iter().flatten() {
+        out += &format!(
+            "SLO BREACH: bus {} jog worst wait {} us is over the budget {} us\n",
+            b["bus"], b["after_us"], d["max_jog_wait_budget_us"]
+        );
+    }
+    if let Some(budget) = d["max_jog_wait_budget_us"]
+        .as_u64()
+        .filter(|_| d["slo_breached"] == false)
+    {
+        out += &format!("jog wait SLO met: no bus exceeded {budget} us\n");
+    }
     out
+}
+
+/// Checks the later report of a bench bring-up diff (control.bench_bringup_diff/1) against a jog-wait budget: adds max_jog_wait_budget_us, slo_breached and breaching_buses (each bus of 'after' whose jog_worst_wait_us is over the budget, with that wait), and sets exit_code 1 when a bus breaches, even if nothing regressed. A later report without jog_worst_wait_us cannot breach.
+pub fn apply_diff_jog_wait_budget(
+    mut d: serde_json::Value,
+    after: &serde_json::Value,
+    budget_us: u64,
+) -> serde_json::Value {
+    use serde_json::json;
+    let breaching: Vec<serde_json::Value> = jog_worst_wait_us(after)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| **w > budget_us)
+        .map(|(bus, w)| json!({"bus": bus, "after_us": w}))
+        .collect();
+    let breached = !breaching.is_empty();
+    if breached {
+        d["exit_code"] = json!(1);
+    }
+    d["max_jog_wait_budget_us"] = json!(budget_us);
+    d["slo_breached"] = json!(breached);
+    d["breaching_buses"] = json!(breaching);
+    d
 }
 
 /// Summarizes saved control.bench_bringup/1 reports offline, in the order given (the last is the latest): run counts and pass rate, each stage's pass, fail and skipped counts with its median and max duration over the runs that reached it, and per bus the jog_worst_wait_us samples, min, max and latest over the runs that recorded it (older reports without it are ignored).

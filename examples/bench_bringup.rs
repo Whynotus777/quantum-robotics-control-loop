@@ -96,7 +96,29 @@ fn main() {
             }
             Ok(v)
         };
-        let operands: Vec<&String> = args[i + 1..].iter().filter(|a| *a != "--json").collect();
+        // --max-jog-wait-us US: a positive budget on the later report's jog waits; its value is not an operand.
+        let budget_at = args.iter().position(|a| a == "--max-jog-wait-us");
+        let budget = match budget_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+                Ok(us) if us > 0 => Some(us),
+                _ => {
+                    eprintln!("bench_bringup: --max-jog-wait-us needs a positive integer of microseconds, got {v:?}");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                eprintln!(
+                    "bench_bringup: --max-jog-wait-us needs a positive integer of microseconds"
+                );
+                std::process::exit(2);
+            }
+        };
+        let budget_value = budget_at.and_then(|b| args.get(b + 1));
+        let operands: Vec<&String> = args[i + 1..]
+            .iter()
+            .filter(|a| *a != "--json" && *a != "--max-jog-wait-us" && Some(*a) != budget_value)
+            .collect();
         // --diff DIR compares the second-latest report in DIR with its latest.
         if let [dir] = operands[..] {
             let pair = if std::path::Path::new(dir).is_dir() {
@@ -114,6 +136,12 @@ fn main() {
             match pair {
                 Ok((before, after)) => {
                     let d = quantum_control_core::bench::diff_reports(&before, &after);
+                    let d = match budget {
+                        Some(us) => {
+                            quantum_control_core::bench::apply_diff_jog_wait_budget(d, &after, us)
+                        }
+                        None => d,
+                    };
                     if args.iter().any(|a| a == "--json") {
                         println!("{d}");
                     } else {
@@ -145,6 +173,10 @@ fn main() {
             std::process::exit(2);
         };
         let d = quantum_control_core::bench::diff_reports(before, after);
+        let d = match budget {
+            Some(us) => quantum_control_core::bench::apply_diff_jog_wait_budget(d, after, us),
+            None => d,
+        };
         if args.iter().any(|a| a == "--json") {
             println!("{d}");
         } else {
