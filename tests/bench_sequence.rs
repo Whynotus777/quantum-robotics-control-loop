@@ -193,3 +193,91 @@ home         skipped       0.0 ms  an earlier stage did not pass\n"
         "bench bring-up fail: stop reason none\ncommission   fail        600.1 ms  bus 0: jog stopped (DeadlineMisses)\n"
     );
 }
+
+fn report(verdict: &str, commission: &str, waits: Option<&str>) -> serde_json::Value {
+    let waits = waits.map_or(String::new(), |w| format!(r#", "jog_worst_wait_us": {w}"#));
+    let home = if commission == "pass" {
+        "pass"
+    } else {
+        "skipped"
+    };
+    serde_json::from_str(&format!(
+        r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{commission}","ms":600.0,"detail":"d"{waits}}},{{"stage":"home","status":"{home}","ms":300.0,"detail":"d"}}]}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_diff_names_each_verdict_transition_and_regresses_only_when_something_that_passed_fails() {
+    use quantum_control_core::bench::diff_reports;
+    let (pass, fail) = (
+        report("pass", "pass", Some("[525, 480]")),
+        report("fail", "fail", Some("[6997, 558]")),
+    );
+    let d = diff_reports(&pass, &fail);
+    assert_eq!(d["schema"], "control.bench_bringup_diff/1");
+    assert_eq!(
+        (&d["transition"], &d["regressed"], &d["exit_code"]),
+        (
+            &serde_json::json!("regressed"),
+            &serde_json::json!(true),
+            &serde_json::json!(1)
+        ),
+        "{d}"
+    );
+    assert_eq!(d["stages"][0]["change"], "regressed");
+    assert_eq!(
+        d["stages"][1]["change"], "regressed",
+        "a stage skipped after an earlier failure no longer passes"
+    );
+    assert_eq!(
+        d["jog_worst_wait_us_delta"][0],
+        serde_json::json!({"bus": 0, "before": 525, "after": 6997, "delta": 6472})
+    );
+    let d = diff_reports(&fail, &pass);
+    assert_eq!(
+        (&d["transition"], &d["exit_code"]),
+        (&serde_json::json!("improved"), &serde_json::json!(0)),
+        "{d}"
+    );
+    let d = diff_reports(&pass, &pass);
+    assert_eq!(
+        (&d["transition"], &d["exit_code"]),
+        (&serde_json::json!("unchanged_pass"), &serde_json::json!(0)),
+        "{d}"
+    );
+    let d = diff_reports(&fail, &fail);
+    assert_eq!(
+        (&d["transition"], &d["exit_code"]),
+        (&serde_json::json!("unchanged_fail"), &serde_json::json!(0)),
+        "{d}"
+    );
+}
+
+#[test]
+fn the_diff_regresses_when_a_stage_stops_passing_even_if_the_verdict_still_fails_and_skips_waits_missing_from_either_report(
+) {
+    use quantum_control_core::bench::{diff_reports, render_diff};
+    let before = report("fail", "pass", Some("[525]"));
+    let after = report("fail", "fail", None);
+    let d = diff_reports(&before, &after);
+    assert_eq!(d["transition"], "unchanged_fail");
+    assert_eq!(
+        (&d["regressed"], &d["exit_code"]),
+        (&serde_json::json!(true), &serde_json::json!(1)),
+        "{d}"
+    );
+    assert_eq!(d["jog_worst_wait_us_delta"], serde_json::json!([]));
+    let legacy = diff_reports(&report("fail", "fail", None), &report("pass", "pass", None));
+    assert_eq!(legacy["jog_worst_wait_us_delta"], serde_json::json!([]));
+    let text = render_diff(&legacy);
+    assert!(
+        text.starts_with("bench bring-up diff: fail -> pass (improved)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("jog worst wait"), "{text}");
+    assert!(
+        text.ends_with("NOT REGRESSED: nothing that passed before fails now\n"),
+        "{text}"
+    );
+}

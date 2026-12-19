@@ -195,3 +195,92 @@ pub fn format_summary(report: &serde_json::Value) -> String {
     }
     out
 }
+
+/// Compares two control.bench_bringup/1 reports offline: the verdict transition, each stage's status transition and duration delta, and per-bus jog_worst_wait_us deltas for buses present in both (empty when either report predates the field). 'regressed' is true when a passing run now fails or a stage that passed before no longer passes.
+pub fn diff_reports(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    let pass = |r: &serde_json::Value| r["verdict"] == "pass";
+    let transition = match (pass(before), pass(after)) {
+        (true, false) => "regressed",
+        (false, true) => "improved",
+        (true, true) => "unchanged_pass",
+        (false, false) => "unchanged_fail",
+    };
+    let stages_of = |r: &serde_json::Value| r["stages"].as_array().cloned().unwrap_or_default();
+    let (sb, sa) = (stages_of(before), stages_of(after));
+    let mut stages = Vec::new();
+    let mut stage_regressed = false;
+    for b in &sb {
+        let Some(a) = sa.iter().find(|a| a["stage"] == b["stage"]) else {
+            continue;
+        };
+        let (pb, pa) = (b["status"] == "pass", a["status"] == "pass");
+        stage_regressed |= pb && !pa;
+        stages.push(json!({
+            "stage": b["stage"],
+            "before": b["status"],
+            "after": a["status"],
+            "change": if pb && !pa { "regressed" } else if !pb && pa { "improved" } else { "unchanged" },
+            "ms_delta": ((a["ms"].as_f64().unwrap_or(0.0) - b["ms"].as_f64().unwrap_or(0.0)) * 10.0).round() / 10.0,
+        }));
+    }
+    let jog_worst_wait_us_delta: Vec<serde_json::Value> = match (jog_worst_wait_us(before), jog_worst_wait_us(after)) {
+        (Some(wb), Some(wa)) => wb
+            .iter()
+            .zip(&wa)
+            .enumerate()
+            .map(|(bus, (b, a))| json!({"bus": bus, "before": b, "after": a, "delta": *a as i64 - *b as i64}))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let regressed = transition == "regressed" || stage_regressed;
+    json!({
+        "schema": "control.bench_bringup_diff/1",
+        "transition": transition,
+        "before_verdict": before["verdict"],
+        "after_verdict": after["verdict"],
+        "regressed": regressed,
+        "stages": stages,
+        "jog_worst_wait_us_delta": jog_worst_wait_us_delta,
+        "exit_code": u8::from(regressed),
+    })
+}
+
+/// A bench bring-up diff (control.bench_bringup_diff/1) as an operator summary: the verdict transition, one line per stage whose status changed or that took a different time, the jog wait deltas, and the verdict.
+pub fn render_diff(d: &serde_json::Value) -> String {
+    let mut out = format!(
+        "bench bring-up diff: {} -> {} ({})\n",
+        d["before_verdict"].as_str().unwrap_or("?"),
+        d["after_verdict"].as_str().unwrap_or("?"),
+        d["transition"].as_str().unwrap_or("?")
+    );
+    for s in d["stages"].as_array().into_iter().flatten() {
+        out += &format!(
+            "{:<12} {} -> {} ({}) {:+.1} ms\n",
+            s["stage"].as_str().unwrap_or("?"),
+            s["before"].as_str().unwrap_or("?"),
+            s["after"].as_str().unwrap_or("?"),
+            s["change"].as_str().unwrap_or("?"),
+            s["ms_delta"].as_f64().unwrap_or(0.0)
+        );
+    }
+    for w in d["jog_worst_wait_us_delta"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        out += &format!(
+            "jog worst wait bus {}: {} -> {} us ({:+})\n",
+            w["bus"],
+            w["before"],
+            w["after"],
+            w["delta"].as_i64().unwrap_or(0)
+        );
+    }
+    out += if d["regressed"] == true {
+        "REGRESSED: the later bring-up is worse\n"
+    } else {
+        "NOT REGRESSED: nothing that passed before fails now\n"
+    };
+    out
+}

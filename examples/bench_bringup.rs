@@ -37,10 +37,44 @@ fn main() {
         print!("{}", quantum_control_core::bench::format_summary(&report));
         std::process::exit(i32::from(report["verdict"] != "pass"));
     }
+    // bench_bringup --diff BEFORE AFTER [--json] compares two saved control.bench_bringup/1 reports without touching a bus.
+    if let Some(i) = args.iter().position(|a| a == "--diff") {
+        let read = |path: &String| -> Result<serde_json::Value, String> {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let v: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("{path} is not JSON: {e}"))?;
+            if v["schema"] != "control.bench_bringup/1" {
+                return Err(format!("{path} is not a control.bench_bringup/1 report"));
+            }
+            Ok(v)
+        };
+        let (Some(before), Some(after)) = (args.get(i + 1), args.get(i + 2)) else {
+            eprintln!("usage: bench_bringup --diff BEFORE AFTER [--json]");
+            std::process::exit(2);
+        };
+        let (before, after) = (read(before), read(after));
+        let (Ok(before), Ok(after)) = (&before, &after) else {
+            for e in [before.as_ref().err(), after.as_ref().err()]
+                .into_iter()
+                .flatten()
+            {
+                eprintln!("bench_bringup: {e}");
+            }
+            std::process::exit(2);
+        };
+        let d = quantum_control_core::bench::diff_reports(before, after);
+        if args.iter().any(|a| a == "--json") {
+            println!("{d}");
+        } else {
+            print!("{}", quantum_control_core::bench::render_diff(&d));
+        }
+        std::process::exit(d["exit_code"].as_i64().unwrap_or(1) as i32);
+    }
     let (Some(ifaces), Some(layout), Some(target)) =
         (flag("--can"), flag("--layout"), flag("--target"))
     else {
-        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]]");
+        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]] | bench_bringup --diff BEFORE AFTER [--json]");
         std::process::exit(2);
     };
     let number =

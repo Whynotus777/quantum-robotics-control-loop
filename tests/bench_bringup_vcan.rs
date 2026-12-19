@@ -384,3 +384,96 @@ fn the_summary_flag_renders_saved_reports_and_exits_with_their_verdict() {
     assert_eq!(code, Some(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --diff BEFORE AFTER compares two saved reports without a bus: human output by default and control.bench_bringup_diff/1 with --json; exit 0 when improved or unchanged, 1 when regressed, 2 on missing or foreign input; older reports without jog_worst_wait_us give no jog deltas.
+#[test]
+fn the_diff_flag_compares_saved_reports_with_human_or_json_output_and_clean_exit_codes() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_diff_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let write = |name: &str, json: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, json).unwrap();
+        p
+    };
+    let pass = write(
+        "pass.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"ok","jog_worst_wait_us":[525,480]}]}"#,
+    );
+    let fail = write(
+        "fail.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"commission","status":"fail","ms":650.5,"detail":"stopped","jog_worst_wait_us":[6997,558]}]}"#,
+    );
+    let legacy = write(
+        "legacy.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stages":[{"stage":"commission","status":"fail","ms":600.1,"detail":"stopped"}]}"#,
+    );
+    let foreign = write("foreign.json", r#"{"schema":"control.commission/1"}"#);
+    let diff = |args: &[&std::path::Path], extra: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--diff")
+            .args(args)
+            .args(extra)
+            .output()
+            .expect("run bench_bringup --diff");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, code) = diff(&[&pass, &fail], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.starts_with("bench bring-up diff: pass -> fail (regressed)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("jog worst wait bus 0: 525 -> 6997 us (+6472)"),
+        "{text}"
+    );
+    let (json, code) = diff(&[&pass, &fail], &["--json"]);
+    let d: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(1));
+    assert_eq!(d["schema"], "control.bench_bringup_diff/1");
+    assert_eq!(
+        (
+            &d["transition"],
+            &d["before_verdict"],
+            &d["after_verdict"],
+            &d["regressed"],
+            &d["exit_code"]
+        ),
+        (
+            &serde_json::json!("regressed"),
+            &serde_json::json!("pass"),
+            &serde_json::json!("fail"),
+            &serde_json::json!(true),
+            &serde_json::json!(1)
+        ),
+        "{d}"
+    );
+    assert_eq!(d["stages"][0]["ms_delta"], 50.5, "{d}");
+    assert_eq!(d["jog_worst_wait_us_delta"][1]["delta"], 78, "{d}");
+    let (json, code) = diff(&[&fail, &pass], &["--json"]);
+    assert_eq!(code, Some(0), "{json}");
+    assert!(json.contains(r#""transition":"improved""#), "{json}");
+    assert_eq!(diff(&[&pass, &pass], &[]).1, Some(0));
+    let (text, code) = diff(&[&fail, &legacy], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with("bench bring-up diff: fail -> fail (unchanged_fail)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("jog worst wait"), "{text}");
+    assert_eq!(diff(&[&pass, &legacy], &["--json"]).1, Some(1));
+    assert_eq!(diff(&[&pass, &foreign], &[]).1, Some(2));
+    assert_eq!(diff(&[&pass, &dir.join("missing.json")], &[]).1, Some(2));
+    assert_eq!(diff(&[&pass], &[]).1, Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
