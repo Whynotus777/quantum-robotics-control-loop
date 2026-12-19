@@ -2416,17 +2416,268 @@ fn the_out_flag_writes_trend_and_diff_output_atomically_and_keeps_exit_codes() {
             "--out needs a file path",
         ),
         (
-            &["--out", "o.txt", "--summary", "01.json"],
-            "--out needs --trend or --diff",
+            &["--out", "o.txt", "01.json"],
+            "--out needs --summary, --trend or --diff",
         ),
         (
             &["--can", "vcan0", "--out", "o.txt"],
-            "--out needs --trend or --diff",
+            "--out needs --summary, --trend or --diff",
         ),
     ] {
         let (_, err, code) = run(bad);
         assert_eq!(code, Some(2), "{bad:?}: {err}");
         assert!(err.contains(msg), "{bad:?}: {err}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// bench_bringup --summary FILE_OR_DIR --out PATH writes exactly the summary stdout (including the jog-wait budget lines) to PATH atomically, overwriting an older file, keeps the exit code (1 on a failed verdict or budget breach, with the file still written), fails with exit 2 when PATH's directory is missing, and --out with a live --can run is still rejected.
+#[test]
+fn the_summary_out_flag_writes_the_summary_atomically_and_keeps_exit_codes() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_out_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w) in [("01.json", "pass", 500), ("02.json", "fail", 700)] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let cases: [(&[&str], Option<i32>); 5] = [
+        (&["--summary", "01.json"], Some(0)),
+        (&["--summary", "02.json"], Some(1)),
+        (&["--summary", "."], Some(1)),
+        (
+            &["--summary", "01.json", "--max-jog-wait-us", "600"],
+            Some(0),
+        ),
+        (
+            &["--summary", "01.json", "--max-jog-wait-us", "400"],
+            Some(1),
+        ),
+    ];
+    for (i, (case, want)) in cases.iter().enumerate() {
+        let (stdout, err, code) = run(case);
+        assert_eq!((code, err.as_str()), (*want, ""), "{case:?}");
+        assert!(!stdout.is_empty());
+        let name = format!("s{i}.txt");
+        std::fs::write(
+            dir.join(&name),
+            "stale content that must be replaced entirely\n",
+        )
+        .unwrap();
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", name.as_str()]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&name)).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+        // --out before the report path is not mistaken for the report.
+        let mut before = vec!["--summary", "--out", name.as_str()];
+        before.extend(&case[1..]);
+        assert_eq!(
+            run(&before),
+            (String::new(), String::new(), code),
+            "{before:?}"
+        );
+    }
+    let leftovers = std::fs::read_dir(&dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!leftovers);
+    let (_, err, code) = run(&["--summary", "01.json", "--out", "missing/s.txt"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("does not exist"), "{err}");
+    for bad in [
+        &["--summary", "01.json", "--out"][..],
+        &["--summary", "01.json", "--out", ""],
+        &["--can", "vcan0", "--summary", "--out", "s.txt"],
+    ] {
+        assert_eq!(run(bad).2, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A live passing bench_bringup saves real reports; --trend and --diff --out PATH on them, with and without --bus <vcan interface>, write files identical to the stdout output and keep its exit code, leaving no temporary file.
+#[test]
+#[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
+fn live_passing_reports_trend_and_diff_out_files_match_stdout_including_bus_by_name() {
+    let spawn = || {
+        let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
+        SimOdrive::spawn(
+            bus,
+            [1, 2, 3],
+            shared_plant::<3>(0.02, 0.05),
+            SimOdriveConfig {
+                version: ([4, 4, 58], GOOD, 0),
+                index_search: Some(Duration::from_millis(300)),
+                index_at_rad: Some(INDEX_AT_RAD),
+                heartbeat_period: Duration::from_millis(20),
+                estimate_period: Duration::from_millis(5),
+                watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
+                tracking: Some(Tracking {
+                    bandwidth_hz: 20.0,
+                    torque_limit_nm: 5.0,
+                    velocity_limit_rad_s: 6.0,
+                }),
+                ..SimOdriveConfig::default()
+            },
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_live_out_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoints = dir.join("endpoints.json");
+    std::fs::write(&endpoints, sim_flat_endpoints_json()).unwrap();
+    let layout = dir.join("rig.layout");
+    let mut text =
+        String::from("layout 2\nloop_hz 1000\ndetection fast1k\nbus 0 classic 1000000\n");
+    for i in 0..3 {
+        text += &format!("joint {i} odrive id={} mode=torque bus=0 hz=250 kp=40 kd=2 torque=3 home=index home_timeout=1\n", i + 1);
+    }
+    std::fs::write(&layout, text).unwrap();
+    let mut beside = std::env::current_exe().unwrap();
+    beside.pop();
+    if beside.ends_with("deps") {
+        beside.pop();
+    }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example = [
+        beside.join("examples/bench_bringup"),
+        manifest.join("target/release/examples/bench_bringup"),
+        manifest.join("target/debug/examples/bench_bringup"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .expect("the bench_bringup example is built");
+    for name in ["01.json", "02.json"] {
+        let _sim = spawn();
+        let out = std::process::Command::new(&example)
+            .args([
+                "--can",
+                &ifname(),
+                "--layout",
+                layout.to_str().unwrap(),
+                "--target",
+                "0.8,-0.4,0.5",
+                "--yes",
+                "--feedback",
+                "0x29,0x49,0x69",
+                "--endpoints",
+            ])
+            .arg(&endpoints)
+            .args(["--timing", "report"])
+            .output()
+            .expect("run bench_bringup");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let report: serde_json::Value =
+            serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+        assert_eq!(report["verdict"], "pass", "{stdout}");
+        std::fs::write(dir.join(name), stdout.trim()).unwrap();
+    }
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup offline");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let iface = ifname();
+    let cases: [&[&str]; 6] = [
+        &["--trend", "01.json", "02.json"],
+        &[
+            "--trend",
+            "01.json",
+            "02.json",
+            "--json",
+            "--bus",
+            iface.as_str(),
+        ],
+        &[
+            "--trend",
+            "01.json",
+            "02.json",
+            "--csv",
+            "--bus",
+            iface.as_str(),
+        ],
+        &["--diff", "01.json", "02.json"],
+        &[
+            "--diff",
+            "01.json",
+            "02.json",
+            "--json",
+            "--bus",
+            iface.as_str(),
+        ],
+        &[
+            "--diff",
+            "01.json",
+            "02.json",
+            "--csv",
+            "--bus",
+            iface.as_str(),
+        ],
+    ];
+    for (i, case) in cases.iter().enumerate() {
+        let (stdout, err, code) = cli(case);
+        assert_eq!(
+            (code, err.as_str()),
+            (Some(0), ""),
+            "{case:?}: {stdout} {err}"
+        );
+        assert!(!stdout.is_empty());
+        let name = format!("out{i}.txt");
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", name.as_str()]);
+        let (out_stdout, err, out_code) = cli(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&name)).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    let leftovers = std::fs::read_dir(&dir)
+        .unwrap()
+        .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!leftovers);
     std::fs::remove_dir_all(&dir).unwrap();
 }
