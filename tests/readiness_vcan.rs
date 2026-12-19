@@ -10,7 +10,7 @@ use quantum_control_core::commission::{Options, SocketSite};
 use quantum_control_core::readiness::{check, render, safe_to_run, Config, Row, Verdict};
 use quantum_control_core::sim::shared_plant;
 
-/// The checklist over vcan; 'stop_after' makes the drive sim go quiet that long into the listen.
+/// The checklist over vcan; 'stop_after' makes the drive sim go quiet after that much simulated drive time.
 fn rig(stop_after: Option<(Duration, &[usize])>) -> Vec<Row> {
     let ifc = std::env::var("CAN_IF").unwrap_or_else(|_| "vcan0".into());
     let bus = SocketBus::open(&ifc, &[RxFilter { id: 0, mask: 0 }]).expect("open drive side");
@@ -38,23 +38,36 @@ fn rig(stop_after: Option<(Duration, &[usize])>) -> Vec<Row> {
         ..Config::default()
     };
     let drives = &drives;
+    // 'stop_after' counts simulated drive time, not wall time: the drives go quiet once they have sent as many estimates as 'after' holds at the 10 ms estimate period, however late the sim thread is scheduled.
+    let quiet_after = stop_after.map(|(after, dying)| {
+        let per_axis = after.as_millis() / SimOdriveConfig::default().estimate_period.as_millis();
+        (u64::try_from(per_axis).unwrap() * 3, dying)
+    });
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = &done;
     let rows = std::thread::scope(|s| {
-        if let Some((after, dying)) = stop_after {
+        if let Some((estimates, dying)) = quiet_after {
             s.spawn(move || {
-                std::thread::sleep(after);
+                while drives.stats().estimates_sent < estimates
+                    && !done.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 dying.iter().for_each(|&a| {
                     drives.mute_heartbeats(a, true);
                     drives.mute_estimates(a, true);
                 });
             });
         }
-        check(
+        let rows = check(
             &SocketSite(ifc.clone()),
             &layout,
             &cfg,
             &Options::default(),
             &ifc,
-        )
+        );
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        rows
     });
     println!(
         "--- readiness over {ifc}, drive sim {} ---\n{}",
