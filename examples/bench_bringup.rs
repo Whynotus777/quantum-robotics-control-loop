@@ -118,6 +118,16 @@ fn main() {
         eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR");
         std::process::exit(2);
     }
+    // --only-passed keeps only the passing reports (verdict pass and, with a budget, no breach) of an offline --summary DIR or --trend DIR.
+    let only_passed = args.iter().any(|a| a == "--only-passed");
+    if only_passed && only_failed {
+        eprintln!("bench_bringup: --only-passed cannot be used with --only-failed");
+        std::process::exit(2);
+    }
+    if only_passed && !offline_summary_dir && !args.iter().any(|a| a == "--trend") {
+        eprintln!("bench_bringup: --only-passed needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
     // --sort name|worst-wait on --summary DIR: name keeps sorted filename order; worst-wait orders kept reports by their highest jog worst wait, descending.
     let sort_at = args.iter().position(|a| a == "--sort");
     let sort_value = sort_at
@@ -257,6 +267,7 @@ fn main() {
                 && *a != "--last"
                 && Some(*a) != summary_last_value
                 && *a != "--only-failed"
+                && *a != "--only-passed"
                 && *a != "--sort"
                 && Some(*a) != sort_value
                 && *a != "--top"
@@ -288,6 +299,12 @@ fn main() {
             Some(us) => quantum_control_core::bench::summary_jog_wait_budget_bus(report, us, bus),
             None => (false, String::new()),
         };
+        if only_passed && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --only-passed needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
         if only_failed && !std::path::Path::new(path).is_dir() {
             eprintln!("bench_bringup: --only-failed needs --summary DIR or --trend DIR, not a single file");
             std::process::exit(2);
@@ -320,6 +337,11 @@ fn main() {
                     if only_failed {
                         found.retain(|(_, report)| {
                             report["verdict"] != "pass" || slo(report, bus).0
+                        });
+                    }
+                    if only_passed {
+                        found.retain(|(_, report)| {
+                            report["verdict"] == "pass" && !slo(report, bus).0
                         });
                     }
                     if let Some(min) = min_wait {
@@ -699,6 +721,7 @@ fn main() {
                     && *a != "--out"
                     && Some(*a) != out_path.as_ref()
                     && *a != "--only-failed"
+                    && *a != "--only-passed"
                     && *a != "--min-wait-us"
                     && Some(*a) != min_wait_value
             })
@@ -753,6 +776,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if only_passed && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --only-passed needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         if only_failed && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --only-failed needs --summary DIR or --trend DIR, not single files"
@@ -773,6 +802,14 @@ fn main() {
             reports.retain(|r| {
                 r["verdict"] != "pass"
                     || budget.is_some_and(|b| {
+                        quantum_control_core::bench::summary_jog_wait_budget_bus(r, b, bus).0
+                    })
+            });
+        }
+        if only_passed {
+            reports.retain(|r| {
+                r["verdict"] == "pass"
+                    && !budget.is_some_and(|b| {
                         quantum_control_core::bench::summary_jog_wait_budget_bus(r, b, bus).0
                     })
             });

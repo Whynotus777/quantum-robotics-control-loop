@@ -4210,3 +4210,323 @@ fn the_trend_min_wait_flag_keeps_reports_at_or_above_the_wait() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --only-passed and --trend DIR --only-passed keep only passing reports (verdict pass and, with --max-jog-wait-us, no breach on the --bus selection), after --last and before --min-wait-us, --sort and --top, in text, --json, --csv and --out; an all-failed directory gives an empty result and exit 0; --only-passed with --only-failed exits 2 saying so; a single file, multi-file --trend, --diff, live --can, or standalone --only-passed exits 2 with a message starting --only-passed needs.
+#[test]
+fn the_only_passed_flag_keeps_passing_reports_in_summaries_and_trends() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_only_passed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let failed_dir = base.join("failed");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&failed_dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        let waits = if waits.is_empty() {
+            String::new()
+        } else {
+            format!(r#","jog_worst_wait_us":[{waits}]"#)
+        };
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine"{waits}}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // worst waits: 01 500, 02 900 (fail), 03 700, 04 none, 05 300.
+    let fixtures = [
+        ("01.json", "pass", "500,100"),
+        ("02.json", "fail", "300,900"),
+        ("03.json", "pass", "700,200"),
+        ("04.json", "pass", ""),
+        ("05.json", "pass", "300,50"),
+    ];
+    for (name, verdict, waits) in fixtures {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+        std::fs::write(failed_dir.join(name), report("fail", waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+    let summary_files = |args: &[&str]| -> (Vec<String>, Option<i32>) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, code) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        let names = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["file"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect();
+        (names, code)
+    };
+    let trend_runs = |args: &[&str]| -> (u64, Option<i32>) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, code) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        (v["run_count"].as_u64().unwrap(), code)
+    };
+    let names = |want: &[&str]| want.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    let summary_cases: &[(&[&str], &[&str])] = &[
+        (
+            &["--summary", ".", "--only-passed"],
+            &["01.json", "03.json", "04.json", "05.json"],
+        ),
+        // budget 600: 03 breaches (700), 02 failed.
+        (
+            &[
+                "--summary",
+                ".",
+                "--only-passed",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            &["01.json", "04.json", "05.json"],
+        ),
+        // --bus 0: 03's bus 0 wait is 700 > 600, 02 failed.
+        (
+            &[
+                "--summary",
+                ".",
+                "--only-passed",
+                "--max-jog-wait-us",
+                "600",
+                "--bus",
+                "0",
+            ],
+            &["01.json", "04.json", "05.json"],
+        ),
+        // --bus vcan1: 02 failed; 03 bus 1 is 200.
+        (
+            &[
+                "--summary",
+                ".",
+                "--only-passed",
+                "--max-jog-wait-us",
+                "600",
+                "--bus",
+                "vcan1",
+            ],
+            &["01.json", "03.json", "04.json", "05.json"],
+        ),
+        // --last 3 keeps 03..05.
+        (
+            &["--summary", ".", "--last", "3", "--only-passed"],
+            &["03.json", "04.json", "05.json"],
+        ),
+        (
+            &["--summary", ".", "--only-passed", "--min-wait-us", "400"],
+            &["01.json", "03.json"],
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--only-passed",
+                "--sort",
+                "worst-wait",
+                "--top",
+                "2",
+            ],
+            &["03.json", "01.json"],
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--only-passed",
+                "--sort",
+                "name",
+                "--top",
+                "1",
+            ],
+            &["01.json"],
+        ),
+    ];
+    for (args, want) in summary_cases {
+        let (got, code) = summary_files(args);
+        assert_eq!((got, code), (names(want), Some(0)), "{args:?}");
+        let (text, _, tc) = run(args);
+        let order: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("== ./"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!((order, tc), (names(want), Some(0)), "{args:?}");
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let mut rows: Vec<String> = Vec::new();
+        for r in csv.lines().skip(1) {
+            let f = r
+                .split(',')
+                .next()
+                .unwrap()
+                .trim_start_matches("./")
+                .to_string();
+            if rows.last() != Some(&f) {
+                rows.push(f);
+            }
+        }
+        assert_eq!((rows, cc), (names(want), Some(0)), "{args:?}: {csv}");
+    }
+
+    let trend_cases: &[(&[&str], u64)] = &[
+        (&["--trend", ".", "--only-passed"], 4),
+        (
+            &["--trend", ".", "--only-passed", "--max-jog-wait-us", "600"],
+            3,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--only-passed",
+                "--max-jog-wait-us",
+                "600",
+                "--bus",
+                "vcan1",
+            ],
+            4,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--only-passed",
+                "--max-jog-wait-us",
+                "600",
+                "--bus",
+                "0",
+            ],
+            3,
+        ),
+        (&["--trend", ".", "--last", "2", "--only-passed"], 2),
+        (
+            &["--trend", ".", "--only-passed", "--min-wait-us", "400"],
+            2,
+        ),
+        (&["--trend", ".", "--only-passed", "--min-wait-us", "0"], 3),
+    ];
+    for (args, kept) in trend_cases {
+        assert_eq!(trend_runs(args), (*kept, Some(0)), "{args:?}");
+        let (text, _, tc) = run(args);
+        assert_eq!(tc, Some(0), "{args:?}");
+        assert!(
+            text.contains(&format!("bench bring-up trend: {kept} runs")),
+            "{args:?}: {text}"
+        );
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let runs: std::collections::BTreeSet<&str> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').next().unwrap())
+            .collect();
+        assert_eq!((runs.len() as u64, cc), (*kept, Some(0)), "{args:?}: {csv}");
+    }
+
+    // --out matches stdout in every format.
+    for case in [
+        &["--summary", ".", "--only-passed"][..],
+        &[
+            "--summary",
+            ".",
+            "--json",
+            "--only-passed",
+            "--sort",
+            "worst-wait",
+        ],
+        &["--summary", ".", "--csv", "--only-passed", "--top", "2"],
+        &["--trend", ".", "--only-passed"],
+        &["--trend", ".", "--json", "--only-passed", "--last", "3"],
+        &["--trend", ".", "--csv", "--only-passed", "--bus", "0"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "p.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("p.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+
+    // An all-failed directory gives an empty result and exit 0.
+    let (json, _, code) = run_in(&failed_dir, &["--summary", ".", "--json", "--only-passed"]);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!((v["reports"].as_array().unwrap().len(), code), (0, Some(0)));
+    let (csv, _, code) = run_in(&failed_dir, &["--summary", ".", "--csv", "--only-passed"]);
+    assert_eq!((csv.lines().count(), code), (1, Some(0)), "{csv}");
+    let (json, _, code) = run_in(&failed_dir, &["--trend", ".", "--json", "--only-passed"]);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!((v["run_count"].as_u64(), code), (Some(0), Some(0)));
+    let (csv, _, code) = run_in(&failed_dir, &["--trend", ".", "--csv", "--only-passed"]);
+    assert_eq!(
+        (csv, code),
+        (
+            "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n".to_string(),
+            Some(0)
+        )
+    );
+
+    for both in [
+        &["--summary", ".", "--only-passed", "--only-failed"][..],
+        &["--trend", ".", "--only-failed", "--only-passed"],
+    ] {
+        let (_, err, code) = run(both);
+        assert_eq!(code, Some(2), "{both:?}: {err}");
+        assert!(
+            err.contains("--only-passed cannot be used with --only-failed"),
+            "{both:?}: {err}"
+        );
+    }
+    for bad in [
+        &["--summary", "01.json", "--only-passed"][..],
+        &["--trend", "01.json", "--only-passed"],
+        &["--trend", "01.json", "02.json", "--only-passed"],
+        &["--diff", ".", "--only-passed"],
+        &["--can", "vcan0", "--only-passed"],
+        &["--only-passed"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--only-passed needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
