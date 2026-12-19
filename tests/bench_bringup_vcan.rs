@@ -6190,3 +6190,198 @@ fn the_reverse_flag_reverses_summary_order_and_trend_csv_rows() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --fail-on-empty and --trend DIR --fail-on-empty exit 1 when no report survives filtering (--match, --exclude, --only-failed, --only-passed, --min-wait-us, --max-wait-us) or the directory holds no reports, while still producing the normal empty text, JSON, CSV and --out output; with survivors the normal exit code is unchanged (0 on pass, 1 on failure or --max-jog-wait-us breach); a single file, multi-file --trend, --diff, live --can, or standalone --fail-on-empty exits 2 with a message starting --fail-on-empty needs.
+#[test]
+fn the_fail_on_empty_flag_exits_one_when_no_report_survives() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_fail_on_empty_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+
+    // Empty results: same output as without the flag, but exit 1 instead of 0.
+    let empty_cases: &[&[&str]] = &[
+        &["--summary", ".", "--match", "nomatch"],
+        &["--summary", ".", "--exclude", ".json"],
+        &["--summary", ".", "--only-failed", "--max-wait-us", "1"],
+        &["--summary", ".", "--only-passed", "--min-wait-us", "5000"],
+        &["--summary", ".", "--min-wait-us", "5000"],
+        &["--summary", ".", "--max-wait-us", "1"],
+        &["--trend", ".", "--match", "nomatch"],
+        &["--trend", ".", "--exclude", ".json"],
+        &["--trend", ".", "--only-failed", "--max-wait-us", "1"],
+        &["--trend", ".", "--only-passed", "--min-wait-us", "5000"],
+        &["--trend", ".", "--min-wait-us", "5000"],
+        &["--trend", ".", "--max-wait-us", "1"],
+    ];
+    for case in empty_cases {
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = case.to_vec();
+            a.extend(extra);
+            let (plain, _, code) = run(&a);
+            a.push("--fail-on-empty");
+            let (foe, err, foe_code) = run(&a);
+            assert_eq!(
+                (foe, err.as_str(), foe_code),
+                (plain.clone(), "", Some(1)),
+                "{a:?} (was {code:?})"
+            );
+            a.extend(["--out", "x.txt"]);
+            let (out_stdout, err, out_code) = run(&a);
+            assert_eq!(
+                (out_stdout.as_str(), err.as_str(), out_code),
+                ("", "", Some(1)),
+                "{a:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("x.txt")).unwrap(),
+                plain,
+                "{a:?}"
+            );
+        }
+    }
+    // A directory holding no reports exits 2 normally; with --fail-on-empty it prints the empty result and exits 1.
+    for case in [
+        &["--summary", "."][..],
+        &["--summary", ".", "--json"],
+        &["--summary", ".", "--csv"],
+        &["--trend", "."],
+        &["--trend", ".", "--json"],
+        &["--trend", ".", "--csv"],
+    ] {
+        let (_, _, code) = run_in(&empty, case);
+        assert_eq!(code, Some(2), "{case:?}");
+        let mut a = case.to_vec();
+        a.push("--fail-on-empty");
+        let (stdout, err, code) = run_in(&empty, &a);
+        assert_eq!((err.as_str(), code), ("", Some(1)), "{a:?}");
+        let _ = stdout;
+    }
+
+    // Survivors: exit code unchanged.
+    for (case, code) in [
+        (&["--summary", ".", "--match", "alpha"][..], 0),
+        (&["--summary", "."], 1),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            1,
+        ),
+        (&["--summary", ".", "--only-failed"], 1),
+        (&["--trend", ".", "--match", "alpha"], 0),
+        (&["--trend", "."], 1),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--first",
+                "1",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "1",
+                "--bus",
+                "0",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--exclude",
+                "beta",
+                "--last",
+                "2",
+                "--only-passed",
+            ],
+            0,
+        ),
+    ] {
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = case.to_vec();
+            a.extend(extra);
+            let plain = run(&a);
+            assert_eq!(plain.2, Some(code), "{a:?}");
+            a.push("--fail-on-empty");
+            assert_eq!(run(&a), plain, "{a:?}");
+        }
+    }
+
+    for bad in [
+        &["--summary", "01-alpha.json", "--fail-on-empty"][..],
+        &["--trend", "01-alpha.json", "--fail-on-empty"],
+        &[
+            "--trend",
+            "01-alpha.json",
+            "02-beta.json",
+            "--fail-on-empty",
+        ],
+        &["--diff", ".", "--fail-on-empty"],
+        &["--can", "vcan0", "--fail-on-empty"],
+        &["--fail-on-empty"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--fail-on-empty needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

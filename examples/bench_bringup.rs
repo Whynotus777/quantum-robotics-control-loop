@@ -325,6 +325,15 @@ fn main() {
         eprintln!("bench_bringup: --reverse needs --summary DIR or --trend DIR");
         std::process::exit(2);
     }
+    // --fail-on-empty on --summary DIR or --trend DIR: exit 1 when no report survives filtering (or the directory holds none), keeping the normal empty output.
+    let fail_on_empty = args.iter().any(|a| a == "--fail-on-empty");
+    if fail_on_empty
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --fail-on-empty needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -403,6 +412,7 @@ fn main() {
                 && *a != "--first"
                 && Some(*a) != first_value
                 && *a != "--reverse"
+                && *a != "--fail-on-empty"
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -474,6 +484,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if fail_on_empty && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --fail-on-empty needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
         if reverse && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --reverse needs --summary DIR or --trend DIR, not a single file"
@@ -485,7 +501,13 @@ fn main() {
             std::process::exit(2);
         }
         if std::path::Path::new(path).is_dir() {
-            match reports_in(path) {
+            match reports_in(path).or_else(|e| {
+                if fail_on_empty && e.ends_with("holds no control.bench_bringup/1 reports") {
+                    Ok(Vec::new())
+                } else {
+                    Err(e)
+                }
+            }) {
                 Ok(mut found) => {
                     found.retain(|(file, _)| name_matches(file));
                     if let Some(n) = summary_last {
@@ -587,7 +609,7 @@ fn main() {
                         text = quantum_control_core::bench::summary_csv_bus(&named, budget, bus);
                     }
                     emit(text);
-                    std::process::exit(i32::from(failed));
+                    std::process::exit(i32::from(failed || (fail_on_empty && found.is_empty())));
                 }
                 Err(e) => {
                     eprintln!("bench_bringup: {e}");
@@ -909,6 +931,7 @@ fn main() {
                     && *a != "--first"
                     && Some(*a) != first_value
                     && *a != "--reverse"
+                    && *a != "--fail-on-empty"
             })
             .collect();
         let mut reports = Vec::new();
@@ -928,7 +951,13 @@ fn main() {
                 continue;
             }
             // A directory stands for its .json files in sorted filename order; those that are not control.bench_bringup/1 reports are skipped.
-            match reports_in(path) {
+            match reports_in(path).or_else(|e| {
+                if fail_on_empty && e.ends_with("holds no control.bench_bringup/1 reports") {
+                    Ok(Vec::new())
+                } else {
+                    Err(e)
+                }
+            }) {
                 Ok(found) => reports.extend(
                     found
                         .into_iter()
@@ -1005,6 +1034,12 @@ fn main() {
         if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if fail_on_empty && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --fail-on-empty needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
@@ -1105,7 +1140,12 @@ fn main() {
         } else {
             emit(quantum_control_core::bench::render_trend(&t));
         }
-        std::process::exit(t["exit_code"].as_i64().unwrap_or(1) as i32);
+        let code = t["exit_code"].as_i64().unwrap_or(1) as i32;
+        std::process::exit(if fail_on_empty && reports.is_empty() {
+            1
+        } else {
+            code
+        });
     }
     let (Some(ifaces), Some(layout), Some(target)) =
         (flag("--can"), flag("--layout"), flag("--target"))
