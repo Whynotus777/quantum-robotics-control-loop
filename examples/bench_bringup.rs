@@ -167,7 +167,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // --min-wait-us US on --summary DIR: keep only reports whose worst jog wait (on the --bus selection) is at least US, after --last and --only-failed, before --sort and --top.
+    // --min-wait-us US on --summary DIR or --trend DIR: keep only reports whose worst jog wait (on the --bus selection) is at least US, after --last and --only-failed, before --sort and --top.
     let min_wait_at = args.iter().position(|a| a == "--min-wait-us");
     let min_wait_value = min_wait_at
         .and_then(|b| args.get(b + 1))
@@ -175,9 +175,10 @@ fn main() {
     let min_wait = match (min_wait_at, min_wait_value.map(String::as_str)) {
         (None, _) => None,
         (Some(_), _)
-            if !args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--can") =>
+            if !(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+                || args.iter().any(|a| a == "--can") =>
         {
-            eprintln!("bench_bringup: --min-wait-us needs --summary DIR");
+            eprintln!("bench_bringup: --min-wait-us needs --summary DIR or --trend DIR");
             std::process::exit(2);
         }
         (Some(_), Some(v)) => match v.parse::<u64>() {
@@ -698,6 +699,8 @@ fn main() {
                     && *a != "--out"
                     && Some(*a) != out_path.as_ref()
                     && *a != "--only-failed"
+                    && *a != "--min-wait-us"
+                    && Some(*a) != min_wait_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -756,6 +759,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if min_wait_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --min-wait-us needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));
@@ -766,6 +775,16 @@ fn main() {
                     || budget.is_some_and(|b| {
                         quantum_control_core::bench::summary_jog_wait_budget_bus(r, b, bus).0
                     })
+            });
+        }
+        if let Some(min) = min_wait {
+            reports.retain(|r| {
+                quantum_control_core::bench::jog_worst_wait_us(r)
+                    .and_then(|waits| match bus {
+                        Some(b) => waits.get(b).copied(),
+                        None => waits.into_iter().max(),
+                    })
+                    .is_some_and(|w| w >= min)
             });
         }
         let t = quantum_control_core::bench::trend_reports(&reports);

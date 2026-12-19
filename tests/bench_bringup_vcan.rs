@@ -4020,10 +4020,185 @@ fn the_summary_min_wait_flag_keeps_reports_at_or_above_the_wait() {
         &["--summary", ".", "--min-wait-us", "-1"],
         &["--summary", ".", "--min-wait-us", "lots"],
         &["--summary", "01.json", "--min-wait-us", "1"],
-        &["--trend", ".", "--min-wait-us", "1"],
+        &["--trend", "01.json", "--min-wait-us", "1"],
         &["--diff", ".", "--min-wait-us", "1"],
         &["--can", "vcan0", "--min-wait-us", "1"],
         &["--min-wait-us", "1"],
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--min-wait-us needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// bench_bringup --trend DIR --min-wait-us US keeps only reports whose worst jog wait (on the --bus selection) is at least US, after --last and --only-failed, in text, --json, --csv and --out, with --max-jog-wait-us; 0 drops only reports with no jog waits; a threshold nothing meets gives an empty trend and exit 0; a single-file --trend exits 2 with a message starting --min-wait-us needs.
+#[test]
+fn the_trend_min_wait_flag_keeps_reports_at_or_above_the_wait() {
+    let dir =
+        std::env::temp_dir().join(format!("qrcl_bench_trend_min_wait_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        let waits = if waits.is_empty() {
+            String::new()
+        } else {
+            format!(r#","jog_worst_wait_us":[{waits}]"#)
+        };
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine"{waits}}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // worst waits: 01 500, 02 900, 03 700, 04 none, 05 300.
+    for (name, verdict, waits) in [
+        ("01.json", "pass", "500,100"),
+        ("02.json", "fail", "300,900"),
+        ("03.json", "pass", "700,200"),
+        ("04.json", "pass", ""),
+        ("05.json", "pass", "300,50"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    // (args, kept runs, exit code, CSV jog waits in row order)
+    let cases: &[(&[&str], u64, i32, &[u64])] = &[
+        (
+            &["--trend", ".", "--min-wait-us", "500"],
+            3,
+            1,
+            &[500, 100, 300, 900, 700, 200],
+        ),
+        (
+            &["--trend", ".", "--min-wait-us", "0"],
+            4,
+            1,
+            &[500, 100, 300, 900, 700, 200, 300, 50],
+        ),
+        (&["--trend", ".", "--min-wait-us", "5000"], 0, 0, &[]),
+        // --bus 0: 01 500, 02 300, 03 700, 05 300.
+        (
+            &["--trend", ".", "--bus", "0", "--min-wait-us", "500"],
+            2,
+            0,
+            &[500, 700],
+        ),
+        (
+            &["--trend", ".", "--bus", "vcan1", "--min-wait-us", "150"],
+            2,
+            1,
+            &[900, 200],
+        ),
+        // --last 3 keeps 03..05; 04 has no waits.
+        (
+            &["--trend", ".", "--last", "3", "--min-wait-us", "301"],
+            1,
+            0,
+            &[700, 200],
+        ),
+        (
+            &["--trend", ".", "--only-failed", "--min-wait-us", "100"],
+            1,
+            1,
+            &[300, 900],
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--only-failed",
+                "--min-wait-us",
+                "100",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            2,
+            1,
+            &[300, 900, 700, 200],
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--min-wait-us",
+                "400",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            3,
+            1,
+            &[500, 100, 300, 900, 700, 200],
+        ),
+    ];
+    for (args, kept, code, waits) in cases {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (json, err, c) = run(&a);
+        let v: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json} {err}"));
+        assert_eq!(
+            (v["run_count"].as_u64(), c),
+            (Some(*kept), Some(*code)),
+            "{args:?}"
+        );
+        let (text, _, tc) = run(args);
+        assert_eq!(tc, Some(*code), "{args:?}");
+        assert!(
+            text.contains(&format!("bench bring-up trend: {kept} runs")),
+            "{args:?}: {text}"
+        );
+        let mut csv_args = args.to_vec();
+        csv_args.push("--csv");
+        let (csv, _, cc) = run(&csv_args);
+        let got: Vec<u64> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').nth(3).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!((got, cc), (waits.to_vec(), Some(*code)), "{args:?}: {csv}");
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = args.to_vec();
+            a.extend(extra);
+            let (stdout, _, c) = run(&a);
+            a.extend(["--out", "m.txt"]);
+            let (out_stdout, err, out_code) = run(&a);
+            assert_eq!(
+                (out_stdout.as_str(), err.as_str(), out_code),
+                ("", "", c),
+                "{a:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("m.txt")).unwrap(),
+                stdout,
+                "{a:?}"
+            );
+        }
+    }
+    for bad in [
+        &["--trend", "01.json", "--min-wait-us", "1"][..],
+        &["--trend", "01.json", "02.json", "--min-wait-us", "1"],
+        &["--trend", ".", "--min-wait-us", "-1"],
+        &["--trend", ".", "--min-wait-us"],
     ] {
         let (_, err, code) = run(bad);
         assert_eq!(code, Some(2), "{bad:?}: {err}");
