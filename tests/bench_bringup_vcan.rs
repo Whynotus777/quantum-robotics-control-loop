@@ -7493,3 +7493,412 @@ fn the_max_failed_flag_tolerates_up_to_n_failed_reports() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn the_max_fail_rate_flag_tolerates_a_failed_share_up_to_pct() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_max_fail_rate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // 5 reports, 2 failed (40%).
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "fail", "200,50"),
+        ("05-alpha.json", "pass", "400,80"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+
+    // (case, extra budget flags, exit code without them, exit code with them); output must be identical.
+    let cases: &[(&[&str], &[&str], i32, i32)] = &[
+        // 0% failed: a 0% budget holds.
+        (
+            &["--summary", ".", "--match", "alpha"],
+            &["--max-fail-rate", "0"],
+            0,
+            0,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha"],
+            &["--max-fail-rate", "0"],
+            0,
+            0,
+        ),
+        // 1 of 4 failed = 25%.
+        (
+            &["--summary", ".", "--exclude", "04-beta"],
+            &["--max-fail-rate", "25"],
+            1,
+            0,
+        ),
+        (
+            &["--summary", ".", "--exclude", "04-beta"],
+            &["--max-fail-rate", "24.999"],
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--exclude", "04-beta"],
+            &["--max-fail-rate", "0"],
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--exclude", "04-beta"],
+            &["--max-fail-rate", "25"],
+            1,
+            0,
+        ),
+        (
+            &["--trend", ".", "--exclude", "04-beta"],
+            &["--max-fail-rate", "24.9"],
+            1,
+            1,
+        ),
+        // 2 of 5 failed = 40%.
+        (&["--summary", "."], &["--max-fail-rate", "40"], 1, 0),
+        (&["--summary", "."], &["--max-fail-rate", "39.99"], 1, 1),
+        (&["--summary", "."], &["--max-fail-rate", "100"], 1, 0),
+        (&["--trend", "."], &["--max-fail-rate", "40"], 1, 0),
+        (&["--trend", "."], &["--max-fail-rate", "39.9"], 1, 1),
+        (&["--trend", "."], &["--max-fail-rate", "100"], 1, 0),
+        // 2 of 4 failed = 50%.
+        (
+            &["--summary", ".", "--last", "4"],
+            &["--max-fail-rate", "50"],
+            1,
+            0,
+        ),
+        (
+            &["--summary", ".", "--last", "4"],
+            &["--max-fail-rate", "49.9"],
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--first", "4"],
+            &["--max-fail-rate", "50"],
+            1,
+            0,
+        ),
+        (
+            &["--trend", ".", "--first", "4"],
+            &["--max-fail-rate", "49.9"],
+            1,
+            1,
+        ),
+        // Filters, slices and sorts.
+        (
+            &["--summary", ".", "--match", "a", "--exclude", "alpha"],
+            &["--max-fail-rate", "100"],
+            1,
+            0,
+        ),
+        (
+            &["--summary", ".", "--only-failed"],
+            &["--max-fail-rate", "100"],
+            1,
+            0,
+        ),
+        (
+            &["--summary", ".", "--only-failed"],
+            &["--max-fail-rate", "99"],
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--only-passed"],
+            &["--max-fail-rate", "0"],
+            0,
+            0,
+        ),
+        (
+            &["--summary", ".", "--min-wait-us", "300"],
+            &["--max-fail-rate", "33.3"],
+            1,
+            0,
+        ),
+        (
+            &["--summary", ".", "--max-wait-us", "500"],
+            &["--max-fail-rate", "33.34"],
+            1,
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--bus",
+                "0",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "3",
+            ],
+            &["--max-fail-rate", "66.67"],
+            1,
+            0,
+        ),
+        (
+            &["--trend", ".", "--only-failed"],
+            &["--max-fail-rate", "100"],
+            1,
+            0,
+        ),
+        (
+            &["--trend", ".", "--min-wait-us", "300", "--bus", "1"],
+            &["--max-fail-rate", "100"],
+            1,
+            0,
+        ),
+        (
+            &["--trend", ".", "--reverse"],
+            &["--max-fail-rate", "40"],
+            1,
+            0,
+        ),
+        // With --max-failed both budgets must hold.
+        (
+            &["--summary", "."],
+            &["--max-fail-rate", "50", "--max-failed", "1"],
+            1,
+            1,
+        ),
+        (
+            &["--summary", "."],
+            &["--max-fail-rate", "30", "--max-failed", "2"],
+            1,
+            1,
+        ),
+        (
+            &["--summary", "."],
+            &["--max-fail-rate", "40", "--max-failed", "2"],
+            1,
+            0,
+        ),
+        (
+            &["--trend", "."],
+            &["--max-fail-rate", "50", "--max-failed", "1"],
+            1,
+            1,
+        ),
+        (
+            &["--trend", "."],
+            &["--max-fail-rate", "30", "--max-failed", "2"],
+            1,
+            1,
+        ),
+        (
+            &["--trend", "."],
+            &["--max-fail-rate", "40", "--max-failed", "2"],
+            1,
+            0,
+        ),
+        // Nothing survives: the rate does not fire on its own, and --fail-on-empty / --min-reports still do.
+        (
+            &["--summary", ".", "--match", "nomatch"],
+            &["--max-fail-rate", "0"],
+            0,
+            0,
+        ),
+        (
+            &["--trend", ".", "--match", "nomatch"],
+            &["--max-fail-rate", "0"],
+            0,
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "nomatch", "--fail-on-empty"],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "nomatch", "--fail-on-empty"],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--min-reports", "4"],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha", "--min-reports", "4"],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        // --max-jog-wait-us breaches still exit 1.
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-delta-us",
+                "0",
+            ],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--exclude",
+                "02-beta",
+                "--max-jog-wait-delta-us",
+                "0",
+            ],
+            &["--max-fail-rate", "100"],
+            1,
+            1,
+        ),
+    ];
+    for (case, budget, plain_expect, rate_expect) in cases {
+        for extra in [&[][..], &["--json"], &["--csv"], &["--csv", "--no-header"]] {
+            let mut a = case.to_vec();
+            a.retain(|x| !(extra.contains(&"--csv") && *x == "--csv"));
+            a.extend(extra);
+            let (plain, plain_err, plain_code) = run(&a);
+            assert_eq!(plain_code, Some(*plain_expect), "{a:?}");
+            let mut m = a.clone();
+            m.extend(*budget);
+            let (mout, merr, mcode) = run(&m);
+            assert_eq!(
+                (mout, merr, mcode),
+                (plain.clone(), plain_err.clone(), Some(*rate_expect)),
+                "{m:?}"
+            );
+            let mut o = m.clone();
+            o.extend(["--out", "r.txt"]);
+            let (oout, _, ocode) = run(&o);
+            assert_eq!((oout.len(), ocode), (0, Some(*rate_expect)), "{o:?}");
+            assert_eq!(std::fs::read(dir.join("r.txt")).unwrap(), plain, "{o:?}");
+            m.push("--quiet");
+            let (qout, qerr, qcode) = run(&m);
+            assert_eq!(
+                (qout.len(), qerr, qcode),
+                (0, plain_err, Some(*rate_expect)),
+                "{m:?}"
+            );
+        }
+    }
+
+    // An empty directory: exit 2 as before without the empty gates; exit 1 with them.
+    for case in [&["--summary", "."][..], &["--trend", "."]] {
+        let mut m = case.to_vec();
+        m.extend(["--max-fail-rate", "0"]);
+        let (out, err, code) = run_in(&empty, &m);
+        assert_eq!((out, code), (Vec::new(), Some(2)), "{m:?}");
+        assert!(
+            err.contains("holds no control.bench_bringup/1 reports"),
+            "{m:?}: {err}"
+        );
+        for gate in [&["--fail-on-empty"][..], &["--min-reports", "1"]] {
+            let mut g = m.clone();
+            g.extend(gate);
+            let (gout, _, gcode) = run_in(&empty, &g);
+            let mut plain = case.to_vec();
+            plain.extend(gate);
+            assert_eq!((gout, gcode), (run_in(&empty, &plain).0, Some(1)), "{g:?}");
+        }
+    }
+
+    for bad in [
+        &["--summary", ".", "--max-fail-rate", "-1"][..],
+        &["--summary", ".", "--max-fail-rate", "100.1"],
+        &["--summary", ".", "--max-fail-rate", "NaN"],
+        &["--summary", ".", "--max-fail-rate", "inf"],
+        &["--summary", ".", "--max-fail-rate", "abc"],
+        &["--summary", ".", "--max-fail-rate"],
+        &["--trend", ".", "--max-fail-rate", "--json"],
+        &["--summary", "01-alpha.json", "--max-fail-rate", "50"],
+        &["--trend", "01-alpha.json", "--max-fail-rate", "50"],
+        &[
+            "--trend",
+            "01-alpha.json",
+            "02-beta.json",
+            "--max-fail-rate",
+            "50",
+        ],
+        &[
+            "--diff",
+            "01-alpha.json",
+            "02-beta.json",
+            "--max-fail-rate",
+            "50",
+        ],
+        &["--can", "vcan0", "--max-fail-rate", "50"],
+        &["--max-fail-rate", "50"],
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--max-fail-rate needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
