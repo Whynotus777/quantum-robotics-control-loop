@@ -29,7 +29,7 @@ impl Site for Mem {
     }
 }
 
-/// The checklist over the in-memory sim: 'mute_feedback' silences the encoder stream from the start, 'stop_after' silences every frame that long into the listen, 'error' puts an Axis_Error word on every axis.
+/// The checklist over the in-memory sim: 'mute_feedback' silences the encoder stream from the start, 'stop_after' silences every frame after that much simulated drive time, 'error' puts an Axis_Error word on every axis.
 fn rig_with(
     rtr: bool,
     mute_feedback: bool,
@@ -38,11 +38,20 @@ fn rig_with(
     error: u32,
 ) -> Vec<Row> {
     let hub = MemHub::new();
+    // With its feedback muted a drive sends only 100 ms heartbeats, so where the listen ends falls 0-100 ms after the last one; a heartbeat every 10 ms keeps that inside the 50 ms frame gap, and a heartbeat the sim sends late by more than that still reads as silence.
+    let sim = SimOdriveConfig {
+        heartbeat_period: if mute_feedback {
+            Duration::from_millis(10)
+        } else {
+            SimOdriveConfig::default().heartbeat_period
+        },
+        ..SimOdriveConfig::default()
+    };
     let drives = SimOdrive::spawn(
         hub.endpoint(),
         [1, 2, 3],
         shared_plant::<3>(0.02, 0.05),
-        SimOdriveConfig::default(),
+        sim,
     );
     if mute_feedback {
         (0..3).for_each(|a| drives.mute_estimates(a, true));
@@ -71,17 +80,30 @@ fn rig_with(
         ..Options::default()
     };
     let drives = &drives;
+    // 'stop_after' counts simulated drive time, not wall time: the drives go quiet once they have sent as many estimates as 'after' holds at the 10 ms estimate period, however late the sim thread or this thread is scheduled.
+    let quiet_after = stop_after.map(|(after, dying)| {
+        let per_axis = after.as_millis() / SimOdriveConfig::default().estimate_period.as_millis();
+        (u64::try_from(per_axis).unwrap() * 3, dying)
+    });
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = &done;
     let rows = std::thread::scope(|s| {
-        if let Some((after, dying)) = stop_after {
+        if let Some((estimates, dying)) = quiet_after {
             s.spawn(move || {
-                std::thread::sleep(after);
+                while drives.stats().estimates_sent < estimates
+                    && !done.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 dying.iter().for_each(|&a| {
                     drives.mute_heartbeats(a, true);
                     drives.mute_estimates(a, true);
                 });
             });
         }
-        check(&Mem(hub), &layout, &cfg, &opts, "mem")
+        let rows = check(&Mem(hub), &layout, &cfg, &opts, "mem");
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        rows
     });
     print!("{}", render(&rows));
     rows

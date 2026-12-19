@@ -947,6 +947,13 @@ fn the_diff_flag_compares_the_latest_reports_of_directories() {
         "{err}"
     );
     assert_eq!(diff(&[&dir.join("missing")], &[]).2, Some(2));
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    let (_, err, code) = diff(&[&dir.join("empty")], &[]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("holds no control.bench_bringup/1 reports"),
+        "{err}"
+    );
     assert_eq!(diff(&[&improved.join("01-a.json")], &[]).2, Some(2));
 
     let (json, _, code) = diff(&[&regressed, &improved], &["--json"]);
