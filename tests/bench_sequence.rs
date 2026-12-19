@@ -953,3 +953,41 @@ fn write_atomic_replaces_the_file_and_refuses_a_missing_parent_directory() {
     assert!(!dir.join("nope").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// summary_json renders one report as control.bench_bringup_summary/1 with its verdict, stop reason, stages, jog waits and bus_ifaces when present, exits 1 unless the verdict is pass, and with a budget adds the budget, slo_breached and each breaching bus, a breach setting exit_code 1.
+#[test]
+fn the_summary_json_carries_the_report_fields_and_the_jog_wait_budget_status() {
+    use quantum_control_core::bench::summary_json;
+    let pass = report("pass", "pass", Some("[500, 700]"));
+    let s = summary_json(&pass, None);
+    assert_eq!(s["schema"], "control.bench_bringup_summary/1");
+    assert_eq!(s["verdict"], "pass");
+    assert_eq!(s["jog_worst_wait_us"], serde_json::json!([500, 700]));
+    assert_eq!(s["stages"][0]["stage"], "commission");
+    assert_eq!(s["exit_code"], 0);
+    assert!(s.get("bus_ifaces").is_none() && s.get("max_jog_wait_budget_us").is_none());
+    let met = summary_json(&pass, Some(700));
+    assert_eq!(
+        (
+            &met["slo_breached"],
+            &met["breaching_buses"],
+            &met["exit_code"]
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        )
+    );
+    let breached = summary_json(&pass, Some(600));
+    assert_eq!(breached["max_jog_wait_budget_us"], 600);
+    assert_eq!(
+        breached["breaching_buses"],
+        serde_json::json!([{"bus": 1, "wait_us": 700}])
+    );
+    assert_eq!(breached["exit_code"], 1);
+    let failed = summary_json(&report("fail", "fail", None), Some(600));
+    assert_eq!(failed["exit_code"], 1);
+    assert_eq!(failed["slo_breached"], false);
+    assert!(failed.get("jog_worst_wait_us").is_none());
+}

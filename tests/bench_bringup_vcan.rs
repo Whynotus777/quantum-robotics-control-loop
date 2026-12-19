@@ -2681,3 +2681,104 @@ fn live_passing_reports_trend_and_diff_out_files_match_stdout_including_bus_by_n
     assert!(!leftovers);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary FILE_OR_DIR --json prints control.bench_bringup_summary/1 (a directory: control.bench_bringup_summaries/1 with one entry per report, each naming its file), includes the jog-wait budget status, keeps the text summary's exit code (1 on a failed verdict or breach), writes the same JSON atomically with --out PATH, and --json on a live --can run exits 2.
+#[test]
+fn the_summary_json_flag_prints_structured_summaries_keeps_exit_codes_and_writes_out() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_json_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w) in [("01.json", "pass", 500), ("02.json", "fail", 700)] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w}]}}],"bus_ifaces":["vcan0"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let parse = |s: &str| {
+        serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|e| panic!("{e}: {s}"))
+    };
+    let (json, err, code) = run(&["--summary", "01.json", "--json"]);
+    let s = parse(&json);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(s["schema"], "control.bench_bringup_summary/1");
+    assert_eq!(s["bus_ifaces"], serde_json::json!(["vcan0"]));
+    assert_eq!(s["jog_worst_wait_us"], serde_json::json!([500]));
+    assert_eq!(s["exit_code"], 0);
+    let (_, _, code) = run(&["--summary", "02.json", "--json"]);
+    assert_eq!(code, Some(1));
+    let (json, _, code) = run(&["--summary", "01.json", "--json", "--max-jog-wait-us", "400"]);
+    let s = parse(&json);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        s["breaching_buses"],
+        serde_json::json!([{"bus": 0, "wait_us": 500}])
+    );
+    assert_eq!(
+        run(&["--summary", "01.json", "--json", "--max-jog-wait-us", "500"]).2,
+        Some(0)
+    );
+
+    let (json, _, code) = run(&["--summary", ".", "--json"]);
+    let d = parse(&json);
+    assert_eq!(code, Some(1));
+    assert_eq!(d["schema"], "control.bench_bringup_summaries/1");
+    assert_eq!(d["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(d["reports"][0]["file"], "./01.json");
+    assert_eq!(d["reports"][1]["verdict"], "fail");
+    assert_eq!(d["exit_code"], 1);
+
+    for case in [
+        &["--summary", "01.json", "--json"][..],
+        &["--summary", ".", "--json"],
+        &["--summary", "01.json", "--json", "--max-jog-wait-us", "400"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "j.json"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("j.json")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    let (_, err, code) = run(&["--summary", "01.json", "--json", "--out", "missing/j.json"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("does not exist"), "{err}");
+    let (_, err, code) = run(&["--can", "vcan0", "--summary", "--json"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("--json needs an offline --summary"), "{err}");
+    // Without --json the text summary is unchanged.
+    let (text, _, _) = run(&["--summary", "01.json"]);
+    assert!(
+        text.starts_with("bench bring-up pass: stop reason completed"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

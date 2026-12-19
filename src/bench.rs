@@ -237,6 +237,42 @@ pub fn summary_jog_wait_budget(report: &serde_json::Value, budget_us: u64) -> (b
     (!over.is_empty(), lines)
 }
 
+/// One control.bench_bringup/1 report as a structured summary (control.bench_bringup_summary/1): verdict, stop reason, the stages with status, ms and detail, jog_worst_wait_us and bus_ifaces when the report has them, and exit_code (1 unless the verdict is pass). With a jog-wait budget it adds max_jog_wait_budget_us, slo_breached and breaching_buses ({bus, wait_us} for each bus over budget), and a breach sets exit_code 1.
+pub fn summary_json(report: &serde_json::Value, budget_us: Option<u64>) -> serde_json::Value {
+    use serde_json::json;
+    let passed = report["verdict"] == "pass";
+    let mut s = json!({
+        "schema": "control.bench_bringup_summary/1",
+        "verdict": report["verdict"],
+        "stop_reason": report["stop_reason"],
+        "stages": report["stages"].as_array().into_iter().flatten().map(|st| json!({
+            "stage": st["stage"], "status": st["status"], "ms": st["ms"], "detail": st["detail"],
+        })).collect::<Vec<_>>(),
+        "exit_code": u8::from(!passed),
+    });
+    let waits = jog_worst_wait_us(report);
+    if let Some(w) = &waits {
+        s["jog_worst_wait_us"] = json!(w);
+    }
+    if let Some(names) = report["bus_ifaces"].as_array() {
+        s["bus_ifaces"] = json!(names);
+    }
+    if let Some(budget) = budget_us {
+        let over: Vec<serde_json::Value> = waits
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, w)| *w > budget)
+            .map(|(bus, w)| json!({"bus": bus, "wait_us": w}))
+            .collect();
+        s["exit_code"] = json!(u8::from(!passed || !over.is_empty()));
+        s["max_jog_wait_budget_us"] = json!(budget);
+        s["slo_breached"] = json!(!over.is_empty());
+        s["breaching_buses"] = json!(over);
+    }
+    s
+}
+
 /// Compares two control.bench_bringup/1 reports offline: the verdict transition, each stage's status transition and duration delta, and per-bus jog_worst_wait_us deltas for buses present in both (empty when either report predates the field). 'regressed' is true when a passing run now fails or a stage that passed before no longer passes.
 pub fn diff_reports(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
     use serde_json::json;

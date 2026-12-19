@@ -87,6 +87,13 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    if args
+        .iter()
+        .any(|a| a == "--json" && args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --json needs an offline --summary, --trend or --diff");
+        std::process::exit(2);
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -119,6 +126,7 @@ fn main() {
                 && Some(*a) != out_path.as_ref()
         })
     }) {
+        let as_json = args.iter().any(|a| a == "--json");
         let slo = |report: &serde_json::Value| match budget {
             Some(us) => quantum_control_core::bench::summary_jog_wait_budget(report, us),
             None => (false, String::new()),
@@ -134,6 +142,24 @@ fn main() {
                         let (breached, lines) = slo(report);
                         text += &lines;
                         failed |= report["verdict"] != "pass" || breached;
+                    }
+                    if as_json {
+                        let reports: Vec<serde_json::Value> = found
+                            .iter()
+                            .map(|(file, report)| {
+                                let mut s =
+                                    quantum_control_core::bench::summary_json(report, budget);
+                                s["file"] = serde_json::json!(file.display().to_string());
+                                s
+                            })
+                            .collect();
+                        text = serde_json::json!({
+                            "schema": "control.bench_bringup_summaries/1",
+                            "reports": reports,
+                            "exit_code": u8::from(failed),
+                        })
+                        .to_string()
+                            + "\n";
                     }
                     emit(text);
                     std::process::exit(i32::from(failed));
@@ -154,7 +180,11 @@ fn main() {
             std::process::exit(2);
         };
         let (breached, lines) = slo(&report);
-        emit(quantum_control_core::bench::format_summary(&report) + &lines);
+        emit(if as_json {
+            quantum_control_core::bench::summary_json(&report, budget).to_string() + "\n"
+        } else {
+            quantum_control_core::bench::format_summary(&report) + &lines
+        });
         std::process::exit(i32::from(report["verdict"] != "pass" || breached));
     }
     // bench_bringup --diff BEFORE AFTER [--json] compares two saved control.bench_bringup/1 reports (a directory stands for its latest), and --diff DIR compares the second-latest report in DIR with its latest, without touching a bus.
