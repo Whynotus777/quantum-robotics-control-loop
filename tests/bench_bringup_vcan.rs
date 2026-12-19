@@ -588,3 +588,106 @@ fn the_trend_flag_summarizes_saved_reports_with_human_or_json_output_and_clean_e
     assert_eq!(trend(&[&p1, &dir.join("missing.json")], &[]).1, Some(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --trend ... --max-jog-wait-us US gates every bus's recorded jog wait max: met exits 0, a breach exits 1 even when all runs passed and names the bus in human output and JSON, older reports without jog waits do not breach, and a missing, zero or non-numeric budget exits 2.
+#[test]
+fn the_trend_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_slo_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let write = |name: &str, json: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, json).unwrap();
+        p
+    };
+    let p1 = write(
+        "p1.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"ok","jog_worst_wait_us":[525,480]}]}"#,
+    );
+    let p2 = write(
+        "p2.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":610.0,"detail":"ok","jog_worst_wait_us":[540,470]}]}"#,
+    );
+    let legacy = write(
+        "legacy.json",
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.1,"detail":"ok"}]}"#,
+    );
+    let trend = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--trend")
+            .arg(&p1)
+            .arg(&p2)
+            .args(args)
+            .output()
+            .expect("run bench_bringup --trend");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, code) = trend(&["--max-jog-wait-us", "540"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("jog wait SLO met: no bus exceeded 540 us"),
+        "{text}"
+    );
+    let (text, code) = trend(&["--max-jog-wait-us", "500"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("SLO BREACH: bus 0 jog worst wait max 540 us is over the budget 500 us"),
+        "{text}"
+    );
+    assert!(!text.contains("bus 1 jog worst wait max"), "{text}");
+    let (json, code) = trend(&["--max-jog-wait-us", "500", "--json"]);
+    let t: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        (
+            &t["max_jog_wait_budget_us"],
+            &t["slo_breached"],
+            &t["breaching_buses"],
+            &t["all_passed"],
+            &t["exit_code"]
+        ),
+        (
+            &serde_json::json!(500),
+            &serde_json::json!(true),
+            &serde_json::json!([{"bus": 0, "max_us": 540}]),
+            &serde_json::json!(true),
+            &serde_json::json!(1)
+        ),
+        "{t}"
+    );
+    let (json, _) = trend(&["--json"]);
+    assert!(
+        !json.contains("slo_breached"),
+        "default JSON stays unchanged: {json}"
+    );
+    let out = std::process::Command::new(&example)
+        .args(["--trend"])
+        .arg(&legacy)
+        .args(["--max-jog-wait-us", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    for bad in [
+        vec!["--max-jog-wait-us", "0"],
+        vec!["--max-jog-wait-us", "abc"],
+        vec!["--max-jog-wait-us", "-3"],
+        vec!["--max-jog-wait-us"],
+    ] {
+        assert_eq!(trend(&bad).1, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -383,10 +383,42 @@ pub fn render_trend(t: &serde_json::Value) -> String {
             j["bus"], j["samples"], j["min_us"], j["max_us"], j["latest_us"]
         );
     }
+    for b in t["breaching_buses"].as_array().into_iter().flatten() {
+        out += &format!(
+            "SLO BREACH: bus {} jog worst wait max {} us is over the budget {} us\n",
+            b["bus"], b["max_us"], t["max_jog_wait_budget_us"]
+        );
+    }
+    if let Some(budget) = t["max_jog_wait_budget_us"]
+        .as_u64()
+        .filter(|_| t["slo_breached"] == false)
+    {
+        out += &format!("jog wait SLO met: no bus exceeded {budget} us\n");
+    }
     out += if t["all_passed"] == true {
         "ALL PASSED: every bring-up passed\n"
     } else {
         "FAILED RUNS: at least one bring-up did not pass\n"
     };
     out
+}
+
+/// Checks a bench bring-up trend (control.bench_bringup_trend/1) against a jog-wait budget: adds max_jog_wait_budget_us, slo_breached and breaching_buses (each bus whose max_us is over the budget, with that max), and sets exit_code 1 when a bus breaches, even if every run passed. Buses that never recorded jog_worst_wait_us cannot breach.
+pub fn apply_jog_wait_budget(mut t: serde_json::Value, budget_us: u64) -> serde_json::Value {
+    use serde_json::json;
+    let breaching: Vec<serde_json::Value> = t["jog_worst_wait_us"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|j| j["max_us"].as_u64().is_some_and(|m| m > budget_us))
+        .map(|j| json!({"bus": j["bus"], "max_us": j["max_us"]}))
+        .collect();
+    let breached = !breaching.is_empty();
+    if breached {
+        t["exit_code"] = json!(1);
+    }
+    t["max_jog_wait_budget_us"] = json!(budget_us);
+    t["slo_breached"] = json!(breached);
+    t["breaching_buses"] = json!(breaching);
+    t
 }

@@ -73,7 +73,29 @@ fn main() {
     }
     // bench_bringup --trend FILE [FILE...] [--json] summarizes saved control.bench_bringup/1 reports in the order given, without touching a bus.
     if let Some(i) = args.iter().position(|a| a == "--trend") {
-        let files: Vec<&String> = args[i + 1..].iter().filter(|a| *a != "--json").collect();
+        // --max-jog-wait-us US: a positive budget; its value is not a report file.
+        let budget_at = args.iter().position(|a| a == "--max-jog-wait-us");
+        let budget = match budget_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+                Ok(us) if us > 0 => Some(us),
+                _ => {
+                    eprintln!("bench_bringup: --max-jog-wait-us needs a positive integer of microseconds, got {v:?}");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                eprintln!(
+                    "bench_bringup: --max-jog-wait-us needs a positive integer of microseconds"
+                );
+                std::process::exit(2);
+            }
+        };
+        let budget_value = budget_at.and_then(|b| args.get(b + 1));
+        let files: Vec<&String> = args[i + 1..]
+            .iter()
+            .filter(|a| *a != "--json" && *a != "--max-jog-wait-us" && Some(*a) != budget_value)
+            .collect();
         let mut reports = Vec::new();
         let mut errors = Vec::new();
         for path in &files {
@@ -98,6 +120,10 @@ fn main() {
             std::process::exit(2);
         }
         let t = quantum_control_core::bench::trend_reports(&reports);
+        let t = match budget {
+            Some(us) => quantum_control_core::bench::apply_jog_wait_budget(t, us),
+            None => t,
+        };
         if args.iter().any(|a| a == "--json") {
             println!("{t}");
         } else {
@@ -108,7 +134,7 @@ fn main() {
     let (Some(ifaces), Some(layout), Some(target)) =
         (flag("--can"), flag("--layout"), flag("--target"))
     else {
-        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]] | bench_bringup --diff BEFORE AFTER [--json] | bench_bringup --trend FILE [FILE...] [--json]");
+        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]] | bench_bringup --diff BEFORE AFTER [--json] | bench_bringup --trend FILE [FILE...] [--json] [--max-jog-wait-us US]");
         std::process::exit(2);
     };
     let number =
