@@ -169,3 +169,29 @@ pub fn jog_worst_wait_us(report: &serde_json::Value) -> Option<Vec<u64>> {
         .map(serde_json::Value::as_u64)
         .collect()
 }
+
+/// A control.bench_bringup/1 report as an operator summary: the verdict and stop reason, then one line per stage with its status, time and detail, with the commission stage's jog_worst_wait_us per bus when the report has it (older reports simply lack that part).
+pub fn format_summary(report: &serde_json::Value) -> String {
+    let stop = report["stop_reason"].as_str().unwrap_or("none");
+    let mut out = format!(
+        "bench bring-up {}: stop reason {stop}\n",
+        report["verdict"].as_str().unwrap_or("fail")
+    );
+    let waits = jog_worst_wait_us(report);
+    for s in report["stages"].as_array().into_iter().flatten() {
+        let name = s["stage"].as_str().unwrap_or("?");
+        out += &format!(
+            "{:<12} {:<8} {:>8.1} ms  {}",
+            name,
+            s["status"].as_str().unwrap_or("?"),
+            s["ms"].as_f64().unwrap_or(0.0),
+            s["detail"].as_str().unwrap_or("")
+        );
+        if let ("commission", Some(w)) = (name, &waits) {
+            let w: Vec<String> = w.iter().map(u64::to_string).collect();
+            out += &format!("; jog worst wait per bus (us): [{}]", w.join(", "));
+        }
+        out += "\n";
+    }
+    out
+}

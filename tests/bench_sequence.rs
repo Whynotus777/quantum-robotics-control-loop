@@ -143,3 +143,53 @@ fn the_reader_gives_the_commission_jog_worst_waits_and_none_for_older_or_foreign
     let commission: serde_json::Value = serde_json::from_str(r#"{"schema":"control.commission/1","stages":[{"stage":"commission","jog_worst_wait_us":[1]}]}"#).unwrap();
     assert_eq!(jog_worst_wait_us(&commission), None);
 }
+
+fn summary_of(json: &str) -> String {
+    quantum_control_core::bench::format_summary(&serde_json::from_str(json).unwrap())
+}
+
+#[test]
+fn the_summary_of_a_passing_report_lists_every_stage_and_the_commission_jog_waits() {
+    let mut seq = Sequence::new();
+    for name in ["bench_check", "commission"] {
+        seq.stage(name, || Ok("fine".into()));
+    }
+    seq.set_jog_worst_wait_us(vec![525, 480]);
+    for name in ["home", "move", "safe_stop"] {
+        seq.stage(name, || Ok("fine".into()));
+    }
+    seq.set_stop_reason("completed");
+    let text =
+        quantum_control_core::bench::format_summary(&serde_json::from_str(&seq.to_json()).unwrap());
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines[0], "bench bring-up pass: stop reason completed");
+    assert!(lines[2].starts_with("commission   pass"), "{text}");
+    assert!(
+        lines[2].ends_with("fine; jog worst wait per bus (us): [525, 480]"),
+        "{text}"
+    );
+    assert_eq!(text.matches("jog worst wait").count(), 1, "{text}");
+}
+
+#[test]
+fn the_summary_of_a_failed_commission_shows_its_reason_the_skipped_stages_and_legacy_reports_without_waits(
+) {
+    let failed = summary_of(
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stop_reason":null,"stages":[{"stage":"bench_check","status":"pass","ms":10.0,"detail":"fine"},{"stage":"commission","status":"fail","ms":600.1,"detail":"bus 0: jog stopped (DeadlineMisses)","jog_worst_wait_us":[6997]},{"stage":"home","status":"skipped","ms":0.0,"detail":"an earlier stage did not pass"}]}"#,
+    );
+    assert_eq!(
+        failed,
+        "bench bring-up fail: stop reason none\n\
+bench_check  pass         10.0 ms  fine\n\
+commission   fail        600.1 ms  bus 0: jog stopped (DeadlineMisses); jog worst wait per bus (us): [6997]\n\
+home         skipped       0.0 ms  an earlier stage did not pass\n"
+    );
+    let legacy = summary_of(
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","stop_reason":null,"stages":[{"stage":"commission","status":"fail","ms":600.1,"detail":"bus 0: jog stopped (DeadlineMisses)"}]}"#,
+    );
+    assert_eq!(
+        legacy,
+        "bench bring-up fail: stop reason none\ncommission   fail        600.1 ms  bus 0: jog stopped (DeadlineMisses)\n"
+    );
+}

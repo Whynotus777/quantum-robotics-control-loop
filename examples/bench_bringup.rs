@@ -18,10 +18,29 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // bench_bringup --summary FILE renders a saved control.bench_bringup/1 report and exits with its verdict, without touching a bus.
+    if let Some(path) = args
+        .iter()
+        .position(|a| a == "--summary")
+        .and_then(|i| args.get(i + 1))
+        .filter(|_| !args.iter().any(|a| a == "--can"))
+    {
+        let report = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
+            .ok()
+            .filter(|r| r["schema"] == "control.bench_bringup/1");
+        let Some(report) = report else {
+            eprintln!("bench_bringup: {path} is not a readable control.bench_bringup/1 report");
+            std::process::exit(2);
+        };
+        print!("{}", quantum_control_core::bench::format_summary(&report));
+        std::process::exit(i32::from(report["verdict"] != "pass"));
+    }
     let (Some(ifaces), Some(layout), Some(target)) =
         (flag("--can"), flag("--layout"), flag("--target"))
     else {
-        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first]");
+        eprintln!("usage: bench_bringup --can IFACE[,IFACE...] --layout FILE --target R1,R2,R3 [--feedback 0x29,...[;0x701,...]] [--vmax V] [--amax A] [--jmax J] [--yes] [--timing enforce|report] [--endpoints FILE|bundled] [--nm-per-amp KT] [--search-first] [--summary [FILE]]");
         std::process::exit(2);
     };
     let number =
@@ -110,6 +129,12 @@ fn main() {
             .and_then(Result::ok)
             .is_some_and(|l| l.trim() == "yes")
     });
-    println!("{}", seq.to_json());
+    let json = seq.to_json();
+    if args.iter().any(|a| a == "--summary") {
+        // The summary goes to stderr so stdout stays the JSON report that scripts and CI parse.
+        let report = serde_json::from_str(&json).expect("the report is JSON");
+        eprint!("{}", quantum_control_core::bench::format_summary(&report));
+    }
+    println!("{json}");
     std::process::exit(i32::from(!seq.passed()));
 }

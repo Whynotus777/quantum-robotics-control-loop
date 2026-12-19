@@ -331,3 +331,56 @@ fn a_search_from_a_random_power_up_position_reports_the_true_distance_to_the_ind
         );
     }
 }
+
+/// bench_bringup --summary FILE renders a saved report as an operator summary without a bus: a pass exits 0, a failed commission shows its jog waits, skipped stages are listed, and a report written before jog_worst_wait_us existed renders without them.
+#[test]
+fn the_summary_flag_renders_saved_reports_and_exits_with_their_verdict() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The example sits beside the deps directory of this test binary, in whichever profile built it.
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let render = |name: &str, json: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, json).unwrap();
+        let out = std::process::Command::new(&example)
+            .arg("--summary")
+            .arg(&path)
+            .output()
+            .expect("run bench_bringup --summary");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let pass = r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"bench_check","status":"pass","ms":10.0,"detail":"fine"},{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: pass","jog_worst_wait_us":[525,480]}]}"#;
+    let (text, code) = render("pass.json", pass);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with("bench bring-up pass: stop reason completed\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("jog worst wait per bus (us): [525, 480]"),
+        "{text}"
+    );
+    let failed = r#"{"schema":"control.bench_bringup/1","verdict":"fail","stop_reason":null,"stages":[{"stage":"commission","status":"fail","ms":600.1,"detail":"bus 0: jog stopped (DeadlineMisses)","jog_worst_wait_us":[6997]},{"stage":"home","status":"skipped","ms":0.0,"detail":"an earlier stage did not pass"}]}"#;
+    let (text, code) = render("failed.json", failed);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("jog stopped (DeadlineMisses); jog worst wait per bus (us): [6997]"),
+        "{text}"
+    );
+    assert!(text.contains("home         skipped"), "{text}");
+    let legacy = r#"{"schema":"control.bench_bringup/1","verdict":"fail","stop_reason":null,"stages":[{"stage":"commission","status":"fail","ms":600.1,"detail":"bus 0: jog stopped (DeadlineMisses)"}]}"#;
+    let (text, code) = render("legacy.json", legacy);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(!text.contains("jog worst wait"), "{text}");
+    let (_, code) = render("other.json", r#"{"schema":"control.commission/1"}"#);
+    assert_eq!(code, Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
