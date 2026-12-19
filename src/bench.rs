@@ -880,3 +880,35 @@ pub fn filter_diff_bus(mut d: serde_json::Value, bus: usize) -> serde_json::Valu
     d["exit_code"] = json!(u8::from(breached));
     d
 }
+
+/// Writes 'text' to 'path' atomically: a sibling temporary file in the same directory is written and synced, then renamed over 'path', so a reader never sees a partial file. Fails if the parent directory does not exist.
+pub fn write_atomic(path: &str, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let target = std::path::Path::new(path);
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    if !dir.is_dir() {
+        return Err(format!(
+            "--out {path}: the directory {} does not exist",
+            dir.display()
+        ));
+    }
+    let name = target
+        .file_name()
+        .ok_or_else(|| format!("--out {path} is not a file path"))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    write()
+        .and_then(|()| std::fs::rename(&tmp, target))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot write --out {path}: {e}")
+        })
+}

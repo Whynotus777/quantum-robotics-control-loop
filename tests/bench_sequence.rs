@@ -925,3 +925,31 @@ fn the_diff_csv_lists_each_bus_delta_and_its_slo_breaches() {
          pass,pass,unchanged_pass,,,,\n"
     );
 }
+
+/// write_atomic replaces a file's contents completely, leaves no temporary sibling behind, overwrites an existing file, and fails without creating anything when the parent directory does not exist.
+#[test]
+fn write_atomic_replaces_the_file_and_refuses_a_missing_parent_directory() {
+    use quantum_control_core::bench::write_atomic;
+    let dir = std::env::temp_dir().join(format!("qrcl_write_atomic_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.txt");
+    let p = path.to_str().unwrap();
+    write_atomic(p, "first,longer content\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "first,longer content\n"
+    );
+    write_atomic(p, "second\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["out.txt"]);
+    let missing = dir.join("nope").join("out.txt");
+    let err = write_atomic(missing.to_str().unwrap(), "x").unwrap_err();
+    assert!(err.contains("does not exist"), "{err}");
+    assert!(!dir.join("nope").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

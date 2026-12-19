@@ -48,6 +48,30 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // --out PATH writes the --trend or --diff output (text, --json or --csv) to PATH atomically instead of stdout.
+    let out_at = args.iter().position(|a| a == "--out");
+    let out_path = match out_at.map(|o| args.get(o + 1)) {
+        None => None,
+        Some(Some(v)) if !v.starts_with("--") && !v.is_empty() => Some(v.clone()),
+        _ => {
+            eprintln!("bench_bringup: --out needs a file path");
+            std::process::exit(2);
+        }
+    };
+    if out_path.is_some() && !args.iter().any(|a| a == "--trend" || a == "--diff") {
+        eprintln!("bench_bringup: --out needs --trend or --diff");
+        std::process::exit(2);
+    }
+    let emit = |text: String| {
+        if let Some(path) = &out_path {
+            if let Err(e) = quantum_control_core::bench::write_atomic(path, &text) {
+                eprintln!("bench_bringup: {e}");
+                std::process::exit(2);
+            }
+        } else {
+            print!("{text}");
+        }
+    };
     if args.iter().any(|a| a == "--bus") && !args.iter().any(|a| a == "--trend" || a == "--diff") {
         eprintln!("bench_bringup: --bus needs --trend or --diff");
         std::process::exit(2);
@@ -197,6 +221,8 @@ fn main() {
                     && Some(*a) != delta_value
                     && *a != "--bus"
                     && *a != "--csv"
+                    && *a != "--out"
+                    && Some(*a) != out_path.as_ref()
                     && Some(*a) != bus_selector.as_ref()
             })
             .collect();
@@ -247,11 +273,11 @@ fn main() {
                         None => d,
                     };
                     if args.iter().any(|a| a == "--csv") {
-                        print!("{}", quantum_control_core::bench::diff_csv(&d));
+                        emit(quantum_control_core::bench::diff_csv(&d));
                     } else if args.iter().any(|a| a == "--json") {
-                        println!("{d}");
+                        emit(format!("{d}\n"));
                     } else {
-                        print!("{}", quantum_control_core::bench::render_diff(&d));
+                        emit(quantum_control_core::bench::render_diff(&d));
                     }
                     std::process::exit(d["exit_code"].as_i64().unwrap_or(1) as i32);
                 }
@@ -292,11 +318,11 @@ fn main() {
             None => d,
         };
         if args.iter().any(|a| a == "--csv") {
-            print!("{}", quantum_control_core::bench::diff_csv(&d));
+            emit(quantum_control_core::bench::diff_csv(&d));
         } else if args.iter().any(|a| a == "--json") {
-            println!("{d}");
+            emit(format!("{d}\n"));
         } else {
-            print!("{}", quantum_control_core::bench::render_diff(&d));
+            emit(quantum_control_core::bench::render_diff(&d));
         }
         std::process::exit(d["exit_code"].as_i64().unwrap_or(1) as i32);
     }
@@ -397,6 +423,8 @@ fn main() {
                     && Some(*a) != delta_value
                     && Some(*a) != drift_value
                     && Some(*a) != last_value
+                    && *a != "--out"
+                    && Some(*a) != out_path.as_ref()
             })
             .collect();
         let mut reports = Vec::new();
@@ -469,14 +497,11 @@ fn main() {
             None => t,
         };
         if args.iter().any(|a| a == "--csv") {
-            print!(
-                "{}",
-                quantum_control_core::bench::trend_csv(&reports, &t, bus)
-            );
+            emit(quantum_control_core::bench::trend_csv(&reports, &t, bus));
         } else if args.iter().any(|a| a == "--json") {
-            println!("{t}");
+            emit(format!("{t}\n"));
         } else {
-            print!("{}", quantum_control_core::bench::render_trend(&t));
+            emit(quantum_control_core::bench::render_trend(&t));
         }
         std::process::exit(t["exit_code"].as_i64().unwrap_or(1) as i32);
     }

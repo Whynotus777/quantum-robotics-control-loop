@@ -2311,3 +2311,122 @@ fn the_diff_csv_flag_prints_per_bus_rows_keeps_exit_codes_and_rejects_bad_combos
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --trend/--diff --out PATH writes exactly the stdout output (text, --json or --csv, after --bus, --last and the SLO gates) to PATH atomically, overwriting an older file and leaving no temporary file, keeps the exit code (1 on an SLO breach or regression, with the file still written), fails with exit 2 when PATH's directory is missing, and rejects --out without a path, with an empty path, or outside --trend/--diff.
+#[test]
+fn the_out_flag_writes_trend_and_diff_output_atomically_and_keeps_exit_codes() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_out_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [
+        ("01.json", "pass", 500, 400),
+        ("02.json", "pass", 520, 700),
+        ("03.json", "fail", 520, 700),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let file = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let cases: [&[&str]; 8] = [
+        &["--trend", ".", "--last", "2"],
+        &["--trend", ".", "--json", "--bus", "vcan1"],
+        &["--trend", ".", "--csv"],
+        &["--trend", ".", "--max-jog-wait-us", "600"],
+        &["--diff", "01.json", "02.json"],
+        &["--diff", ".", "--json", "--bus", "1"],
+        &[
+            "--diff",
+            "01.json",
+            "02.json",
+            "--csv",
+            "--max-jog-wait-delta-us",
+            "100",
+        ],
+        &["--diff", "02.json", "03.json", "--csv"],
+    ];
+    let mut codes = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let (stdout, err, code) = run(case);
+        assert!(err.is_empty(), "{case:?}: {err}");
+        let name = format!("o{i}.txt");
+        std::fs::write(
+            dir.join(&name),
+            "stale content that must be replaced entirely\n",
+        )
+        .unwrap();
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", name.as_str()]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(out_stdout, "", "{case:?} wrote to stdout with --out");
+        assert_eq!((out_code, err.as_str()), (code, ""), "{case:?}");
+        assert_eq!(file(&name), stdout, "{case:?}");
+        codes.push(code);
+    }
+    assert_eq!(
+        codes,
+        [
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(1)
+        ],
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    let (_, err, code) = run(&["--trend", ".", "--out", "missing/o.txt"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("does not exist"), "{err}");
+    assert!(!dir.join("missing").exists());
+    for (bad, msg) in [
+        (&["--trend", ".", "--out"][..], "--out needs a file path"),
+        (
+            &["--diff", "01.json", "02.json", "--out", ""],
+            "--out needs a file path",
+        ),
+        (
+            &["--out", "o.txt", "--summary", "01.json"],
+            "--out needs --trend or --diff",
+        ),
+        (
+            &["--can", "vcan0", "--out", "o.txt"],
+            "--out needs --trend or --diff",
+        ),
+    ] {
+        let (_, err, code) = run(bad);
+        assert_eq!(code, Some(2), "{bad:?}: {err}");
+        assert!(err.contains(msg), "{bad:?}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
