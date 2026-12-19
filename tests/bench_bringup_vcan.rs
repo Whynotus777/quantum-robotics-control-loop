@@ -6385,3 +6385,184 @@ fn the_fail_on_empty_flag_exits_one_when_no_report_survives() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// bench_bringup --summary DIR --quiet and --trend DIR --quiet print nothing to stdout in text, --json and --csv while keeping the exit code of the same run without --quiet (0 on pass, 1 on failure, --max-jog-wait-us breach, or --fail-on-empty with no survivors); --quiet --out PATH writes the normal report byte-for-byte and keeps stdout empty; it composes with --match, --exclude, --first, --last, --only-failed, --only-passed, --min-wait-us, --max-wait-us, --bus, --sort, --reverse and --top; stderr errors are unchanged; a single file, multi-file --trend, --diff, live --can, or standalone --quiet exits 2 with a message starting --quiet needs.
+#[test]
+fn the_quiet_flag_silences_stdout_and_keeps_exit_codes() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_quiet_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "pass", "200,50"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+
+    let cases: &[(&[&str], i32)] = &[
+        (&["--summary", ".", "--match", "alpha"], 0),
+        (&["--summary", "."], 1),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "nomatch", "--fail-on-empty"],
+            1,
+        ),
+        (&["--trend", ".", "--match", "alpha"], 0),
+        (&["--trend", "."], 1),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "nomatch", "--fail-on-empty"],
+            1,
+        ),
+        (&["--summary", ".", "--match", "a", "--exclude", "beta"], 0),
+        (&["--summary", ".", "--first", "1"], 0),
+        (&["--summary", ".", "--last", "2", "--only-failed"], 0),
+        (
+            &["--summary", ".", "--only-passed", "--min-wait-us", "300"],
+            0,
+        ),
+        (&["--summary", ".", "--max-wait-us", "250", "--bus", "0"], 0),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--exclude",
+                "alpha",
+                "--first",
+                "1",
+                "--bus",
+                "vcan1",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--last",
+                "3",
+                "--only-passed",
+                "--max-wait-us",
+                "600",
+            ],
+            0,
+        ),
+        (
+            &["--trend", ".", "--min-wait-us", "100", "--only-failed"],
+            1,
+        ),
+    ];
+    for (case, code) in cases {
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = case.to_vec();
+            a.extend(extra);
+            let (plain, plain_err, plain_code) = run(&a);
+            assert_eq!(plain_code, Some(*code), "{a:?}");
+            let mut q = a.clone();
+            q.push("--quiet");
+            let (qout, qerr, qcode) = run(&q);
+            assert_eq!(
+                (qout.len(), qerr, qcode),
+                (0, plain_err.clone(), Some(*code)),
+                "{q:?}"
+            );
+            q.extend(["--out", "q.txt"]);
+            let (qout, qerr, qcode) = run(&q);
+            assert_eq!(
+                (qout.len(), qerr, qcode),
+                (0, plain_err, Some(*code)),
+                "{q:?}"
+            );
+            assert_eq!(std::fs::read(dir.join("q.txt")).unwrap(), plain, "{q:?}");
+        }
+    }
+    // --fail-on-empty on a directory holding no reports: quiet still exits 1 and prints nothing.
+    for case in [
+        &["--summary", ".", "--fail-on-empty"][..],
+        &["--trend", ".", "--fail-on-empty"],
+    ] {
+        let mut q = case.to_vec();
+        q.push("--quiet");
+        let (qout, _, qcode) = run_in(&empty, &q);
+        assert_eq!((qout.len(), qcode), (0, Some(1)), "{q:?}");
+    }
+
+    for bad in [
+        &["--summary", "01-alpha.json", "--quiet"][..],
+        &["--trend", "01-alpha.json", "--quiet"],
+        &["--trend", "01-alpha.json", "02-beta.json", "--quiet"],
+        &["--diff", ".", "--quiet"],
+        &["--can", "vcan0", "--quiet"],
+        &["--quiet"],
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--quiet needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

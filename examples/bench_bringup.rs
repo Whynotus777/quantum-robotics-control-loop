@@ -69,13 +69,22 @@ fn main() {
         eprintln!("bench_bringup: --out needs --summary, --trend or --diff");
         std::process::exit(2);
     }
+    // --quiet on --summary DIR or --trend DIR: print nothing to stdout; --out still writes the normal report, and exit codes and stderr are unchanged.
+    let quiet = args.iter().any(|a| a == "--quiet");
+    if quiet
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --quiet needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
     let emit = |text: String| {
         if let Some(path) = &out_path {
             if let Err(e) = quantum_control_core::bench::write_atomic(path, &text) {
                 eprintln!("bench_bringup: {e}");
                 std::process::exit(2);
             }
-        } else {
+        } else if !quiet {
             print!("{text}");
         }
     };
@@ -413,6 +422,7 @@ fn main() {
                 && Some(*a) != first_value
                 && *a != "--reverse"
                 && *a != "--fail-on-empty"
+                && *a != "--quiet"
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -481,6 +491,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if quiet && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --quiet needs --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -932,6 +948,7 @@ fn main() {
                     && Some(*a) != first_value
                     && *a != "--reverse"
                     && *a != "--fail-on-empty"
+                    && *a != "--quiet"
             })
             .collect();
         let mut reports = Vec::new();
@@ -1034,6 +1051,12 @@ fn main() {
         if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if quiet && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --quiet needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
