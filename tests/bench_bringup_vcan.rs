@@ -787,6 +787,102 @@ fn the_trend_jog_wait_delta_budget_exits_one_on_a_jump_and_two_on_an_invalid_bud
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// bench_bringup --trend ... --max-jog-wait-drift-us US exits 1 when a bus's jog wait rose by more than US from its first recording run to its latest even if every run passed and no single step exceeds a delta budget (human and --json, a directory), 0 when the rise is within US, and 2 for a missing or non-numeric budget; it combines with --max-jog-wait-us and --max-jog-wait-delta-us, and without the flag the trend output is unchanged.
+#[test]
+fn the_trend_jog_wait_drift_budget_exits_one_on_creep_and_two_on_an_invalid_budget() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_trend_drift_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, wait) in [("01.json", 500), ("02.json", 560), ("03.json", 620)] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"ok","jog_worst_wait_us":[{wait}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let trend = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(["--trend", "."])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --trend");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (text, code) = trend(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("drift"), "{text}");
+    let (text, code) = trend(&[
+        "--max-jog-wait-drift-us",
+        "100",
+        "--max-jog-wait-delta-us",
+        "100",
+    ]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("ALL PASSED")
+            && text.contains("jog wait delta met")
+            && text.contains("JOG WAIT DRIFT: bus 0 jog worst wait rose +120 us from run 1 (500 us) to run 3 (620 us), over the drift budget 100 us"),
+        "{text}"
+    );
+    let (text, code) = trend(&["--max-jog-wait-drift-us", "120"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("jog wait drift met: no bus rose by more than 120 us from its first recording run to its latest"),
+        "{text}"
+    );
+    let (json, code) = trend(&["--json", "--max-jog-wait-drift-us", "0"]);
+    let t: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(
+        (&t["jog_wait_drift_breached"], &t["drift_breaching_buses"]),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!([{"bus": 0, "first_run": 1, "first_us": 500, "latest_run": 3, "latest_us": 620, "drift_us": 120}])
+        ),
+        "{t}"
+    );
+    let (json, _) = trend(&["--json"]);
+    assert!(
+        !json.contains("drift"),
+        "default JSON stays unchanged: {json}"
+    );
+    assert_eq!(
+        trend(&[
+            "--max-jog-wait-drift-us",
+            "120",
+            "--max-jog-wait-us",
+            "1000"
+        ])
+        .1,
+        Some(0)
+    );
+    assert_eq!(
+        trend(&["--max-jog-wait-drift-us", "120", "--max-jog-wait-us", "600"]).1,
+        Some(1)
+    );
+    for bad in [
+        &["--max-jog-wait-drift-us", "x"][..],
+        &["--max-jog-wait-drift-us", "-1"],
+        &["--max-jog-wait-drift-us"],
+    ] {
+        assert_eq!(trend(bad).1, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// bench_bringup --trend accepts directories: their .json files are taken in sorted filename order, unrelated .json and non-.json files are skipped, a directory mixes with explicit files and with --max-jog-wait-us and --json, an explicit bad file still exits 2, and a directory with no control.bench_bringup/1 report exits 2.
 #[test]
 fn the_trend_flag_reads_directories_in_sorted_order_and_rejects_directories_without_reports() {

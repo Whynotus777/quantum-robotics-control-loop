@@ -283,14 +283,33 @@ fn main() {
             }
         };
         let delta_value = delta_at.and_then(|b| args.get(b + 1));
+        // --max-jog-wait-drift-us US: how much a bus's jog wait may rise from its first recording run to its latest; 0 allows no rise.
+        let drift_at = args.iter().position(|a| a == "--max-jog-wait-drift-us");
+        let drift_budget = match drift_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") => match v.parse::<u64>() {
+                Ok(us) => Some(us),
+                _ => {
+                    eprintln!("bench_bringup: --max-jog-wait-drift-us needs a non-negative integer of microseconds, got {v:?}");
+                    std::process::exit(2);
+                }
+            },
+            Some(_) => {
+                eprintln!("bench_bringup: --max-jog-wait-drift-us needs a non-negative integer of microseconds");
+                std::process::exit(2);
+            }
+        };
+        let drift_value = drift_at.and_then(|b| args.get(b + 1));
         let files: Vec<&String> = args[i + 1..]
             .iter()
             .filter(|a| {
                 *a != "--json"
                     && *a != "--max-jog-wait-us"
                     && *a != "--max-jog-wait-delta-us"
+                    && *a != "--max-jog-wait-drift-us"
                     && Some(*a) != budget_value
                     && Some(*a) != delta_value
+                    && Some(*a) != drift_value
             })
             .collect();
         let mut reports = Vec::new();
@@ -331,6 +350,10 @@ fn main() {
         };
         let t = match delta_budget {
             Some(us) => quantum_control_core::bench::apply_trend_jog_wait_delta(t, us, &reports),
+            None => t,
+        };
+        let t = match drift_budget {
+            Some(us) => quantum_control_core::bench::apply_trend_jog_wait_drift(t, us, &reports),
             None => t,
         };
         if args.iter().any(|a| a == "--json") {

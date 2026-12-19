@@ -486,6 +486,20 @@ pub fn render_trend(t: &serde_json::Value) -> String {
             "jog wait delta met: no bus rose by more than {budget} us between consecutive runs\n"
         );
     }
+    for b in t["drift_breaching_buses"].as_array().into_iter().flatten() {
+        out += &format!(
+            "JOG WAIT DRIFT: bus {} jog worst wait rose +{} us from run {} ({} us) to run {} ({} us), over the drift budget {} us\n",
+            b["bus"], b["drift_us"], b["first_run"], b["first_us"], b["latest_run"], b["latest_us"], t["max_jog_wait_drift_budget_us"]
+        );
+    }
+    if let Some(budget) = t["max_jog_wait_drift_budget_us"]
+        .as_u64()
+        .filter(|_| t["jog_wait_drift_breached"] == false)
+    {
+        out += &format!(
+            "jog wait drift met: no bus rose by more than {budget} us from its first recording run to its latest\n"
+        );
+    }
     out += if t["all_passed"] == true {
         "ALL PASSED: every bring-up passed\n"
     } else {
@@ -581,5 +595,38 @@ pub fn apply_trend_jog_wait_delta(
     t["max_jog_wait_delta_budget_us"] = json!(budget_us);
     t["jog_wait_delta_breached"] = json!(breached);
     t["delta_breaching_jumps"] = json!(jumps);
+    t
+}
+
+/// Checks a bench bring-up trend (control.bench_bringup_trend/1) for cumulative jog-wait drift: adds max_jog_wait_drift_budget_us, jog_wait_drift_breached and drift_breaching_buses (each bus whose jog_worst_wait_us rose by more than 'budget_us' from its first recording run to its latest, with both runs as 1-based positions, both waits and the rise), and sets exit_code 1 when a bus breaches, even if every run passed. A bus recorded by fewer than two runs cannot drift.
+pub fn apply_trend_jog_wait_drift(
+    mut t: serde_json::Value,
+    budget_us: u64,
+    reports: &[serde_json::Value],
+) -> serde_json::Value {
+    use serde_json::json;
+    let recorded: Vec<(usize, Vec<u64>)> = reports
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| jog_worst_wait_us(r).map(|w| (i + 1, w)))
+        .collect();
+    let mut breaching = Vec::new();
+    if let (Some((first_run, first)), Some((latest_run, latest))) = (
+        recorded.first(),
+        recorded.last().filter(|_| recorded.len() > 1),
+    ) {
+        for (bus, (a, b)) in first.iter().zip(latest).enumerate() {
+            if b > a && b - a > budget_us {
+                breaching.push(json!({"bus": bus, "first_run": first_run, "first_us": a, "latest_run": latest_run, "latest_us": b, "drift_us": b - a}));
+            }
+        }
+    }
+    let breached = !breaching.is_empty();
+    if breached {
+        t["exit_code"] = json!(1);
+    }
+    t["max_jog_wait_drift_budget_us"] = json!(budget_us);
+    t["jog_wait_drift_breached"] = json!(breached);
+    t["drift_breaching_buses"] = json!(breaching);
     t
 }

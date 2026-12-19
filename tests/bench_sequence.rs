@@ -609,3 +609,60 @@ fn the_trend_jog_wait_delta_budget_fails_a_jump_between_consecutive_runs() {
         .get("max_jog_wait_delta_budget_us")
         .is_none());
 }
+
+/// The trend jog-wait drift budget judges each bus's rise in jog_worst_wait_us from its first recording run to its latest: small per-step rises that accumulate past the budget fail a trend whose runs all passed, a rise at the budget or a fall passes, runs without jog waits at either end are skipped, and a trend without the flag has none of the drift fields.
+#[test]
+fn the_trend_jog_wait_drift_budget_fails_creep_from_the_first_run_to_the_latest() {
+    use quantum_control_core::bench::{apply_trend_jog_wait_drift, render_trend, trend_reports};
+    let runs = [
+        report("pass", "pass", None),
+        report("pass", "pass", Some("[500, 400]")),
+        report("pass", "pass", Some("[560, 380]")),
+        report("pass", "pass", Some("[620, 390]")),
+        report("pass", "pass", None),
+    ];
+    let drift = |us| apply_trend_jog_wait_drift(trend_reports(&runs), us, &runs);
+    let crept = drift(100);
+    assert_eq!(crept["all_passed"], true);
+    assert_eq!(
+        (
+            &crept["jog_wait_drift_breached"],
+            &crept["drift_breaching_buses"],
+            &crept["exit_code"]
+        ),
+        (
+            &serde_json::json!(true),
+            &serde_json::json!([{"bus": 0, "first_run": 2, "first_us": 500, "latest_run": 4, "latest_us": 620, "drift_us": 120}]),
+            &serde_json::json!(1)
+        ),
+        "{crept}"
+    );
+    assert!(render_trend(&crept).contains(
+        "JOG WAIT DRIFT: bus 0 jog worst wait rose +120 us from run 2 (500 us) to run 4 (620 us), over the drift budget 100 us\n"
+    ));
+    let met = drift(120);
+    assert_eq!(
+        (
+            &met["jog_wait_drift_breached"],
+            &met["drift_breaching_buses"],
+            &met["exit_code"]
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        ),
+        "{met}"
+    );
+    assert!(render_trend(&met).contains(
+        "jog wait drift met: no bus rose by more than 120 us from its first recording run to its latest\n"
+    ));
+    let single = [report("pass", "pass", Some("[500]"))];
+    assert_eq!(
+        apply_trend_jog_wait_drift(trend_reports(&single), 0, &single)["exit_code"],
+        0
+    );
+    assert!(trend_reports(&runs)
+        .get("max_jog_wait_drift_budget_us")
+        .is_none());
+}
