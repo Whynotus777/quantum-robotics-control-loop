@@ -1041,12 +1041,12 @@ fn the_trend_csv_flag_prints_rows_keeps_slo_exit_codes_and_rejects_bad_combos() 
     assert_eq!(code, Some(2));
     assert!(err.contains("--json and --csv cannot be combined"), "{err}");
     let out = std::process::Command::new(&example)
-        .args(["--csv", "--summary", "01.json"])
+        .args(["--csv", "01.json"])
         .current_dir(&dir)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--csv needs --trend"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--csv needs --summary, --trend or --diff"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2298,7 +2298,7 @@ fn the_diff_csv_flag_prints_per_bus_rows_keeps_exit_codes_and_rejects_bad_combos
     }
     assert!(run(&["--csv", "01.json"])
         .1
-        .contains("--csv needs --trend or --diff"));
+        .contains("--csv needs --summary, --trend or --diff"));
     let (text, _, _) = run(&files);
     assert!(
         text.starts_with("bench bring-up diff: pass -> pass"),
@@ -2775,6 +2775,111 @@ fn the_summary_json_flag_prints_structured_summaries_keeps_exit_codes_and_writes
     assert_eq!(code, Some(2));
     assert!(err.contains("--json needs an offline --summary"), "{err}");
     // Without --json the text summary is unchanged.
+    let (text, _, _) = run(&["--summary", "01.json"]);
+    assert!(
+        text.starts_with("bench bring-up pass: stop reason completed"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// bench_bringup --summary FILE_OR_DIR --csv prints one row per bus (a directory prefixes each report's path), marks over_budget buses when --max-jog-wait-us is given, keeps the text summary's exit code (1 on a failed verdict or breach), writes the same CSV atomically with --out PATH, and rejects --json with --csv and --csv on a live --can run with exit 2.
+#[test]
+fn the_summary_csv_flag_prints_per_bus_rows_keeps_exit_codes_and_writes_out() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_summary_csv_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [("01.json", "pass", 500, 700), ("02.json", "fail", 450, 480)] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let header = "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n";
+    let (csv, err, code) = run(&["--summary", "01.json", "--csv"]);
+    assert_eq!((err.as_str(), code), ("", Some(0)));
+    assert_eq!(
+        csv,
+        format!("{header}01.json,pass,completed,0,500,\n01.json,pass,completed,1,700,\n")
+    );
+    let (csv, _, code) = run(&["--summary", "01.json", "--csv", "--max-jog-wait-us", "600"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        csv,
+        format!(
+            "{header}01.json,pass,completed,0,500,ok\n01.json,pass,completed,1,700,over_budget\n"
+        )
+    );
+    assert_eq!(
+        run(&["--summary", "01.json", "--csv", "--max-jog-wait-us", "700"]).2,
+        Some(0)
+    );
+    let (csv, _, code) = run(&["--summary", "02.json", "--csv"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        csv,
+        format!("{header}02.json,fail,completed,0,450,\n02.json,fail,completed,1,480,\n")
+    );
+    let (csv, _, code) = run(&["--summary", ".", "--csv"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        csv,
+        format!(
+            "{header}./01.json,pass,completed,0,500,\n./01.json,pass,completed,1,700,\n./02.json,fail,completed,0,450,\n./02.json,fail,completed,1,480,\n"
+        )
+    );
+    for case in [
+        &["--summary", "01.json", "--csv"][..],
+        &["--summary", ".", "--csv"],
+        &["--summary", "01.json", "--csv", "--max-jog-wait-us", "600"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "s.csv"]);
+        std::fs::write(dir.join("s.csv"), "stale\n").unwrap();
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("s.csv")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    let (_, err, code) = run(&["--summary", "01.json", "--csv", "--out", "missing/s.csv"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("does not exist"), "{err}");
+    for bad in [
+        &["--summary", "01.json", "--csv", "--json"][..],
+        &["--can", "vcan0", "--summary", "--csv"],
+        &["--can", "vcan0", "--csv"],
+    ] {
+        assert_eq!(run(bad).2, Some(2), "{bad:?}");
+    }
     let (text, _, _) = run(&["--summary", "01.json"]);
     assert!(
         text.starts_with("bench bring-up pass: stop reason completed"),

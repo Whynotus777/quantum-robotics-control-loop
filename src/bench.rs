@@ -273,6 +273,39 @@ pub fn summary_json(report: &serde_json::Value, budget_us: Option<u64>) -> serde
     s
 }
 
+/// Offline --summary reports as CSV, one row per bus in jog_worst_wait_us (one row with empty bus columns when the report has none): the report's file, verdict and stop reason, then bus and its jog_worst_wait_us; slo is empty without a budget, else ok or over_budget for that bus. Cells are RFC 4180 escaped.
+pub fn summary_csv(reports: &[(String, serde_json::Value)], budget_us: Option<u64>) -> String {
+    let cell = |s: &str| {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    let mut out = String::from("file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n");
+    for (file, r) in reports {
+        let head = [
+            cell(file),
+            cell(r["verdict"].as_str().unwrap_or("")),
+            cell(r["stop_reason"].as_str().unwrap_or("")),
+        ]
+        .join(",");
+        let Some(waits) = jog_worst_wait_us(r) else {
+            out += &format!("{head},,,{}\n", if budget_us.is_some() { "ok" } else { "" });
+            continue;
+        };
+        for (bus, w) in waits.iter().enumerate() {
+            let slo = match budget_us {
+                None => "",
+                Some(b) if *w > b => "over_budget",
+                Some(_) => "ok",
+            };
+            out += &format!("{head},{bus},{w},{slo}\n");
+        }
+    }
+    out
+}
+
 /// Compares two control.bench_bringup/1 reports offline: the verdict transition, each stage's status transition and duration delta, and per-bus jog_worst_wait_us deltas for buses present in both (empty when either report predates the field). 'regressed' is true when a passing run now fails or a stage that passed before no longer passes.
 pub fn diff_reports(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
     use serde_json::json;

@@ -991,3 +991,28 @@ fn the_summary_json_carries_the_report_fields_and_the_jog_wait_budget_status() {
     assert_eq!(failed["slo_breached"], false);
     assert!(failed.get("jog_worst_wait_us").is_none());
 }
+
+/// summary_csv writes one row per bus with the file, verdict and stop reason, one row with empty bus columns for a report without jog waits, marks over_budget only with a budget, and RFC 4180 escapes cells containing commas or quotes.
+#[test]
+fn the_summary_csv_lists_each_bus_jog_wait_and_its_budget_status() {
+    use quantum_control_core::bench::summary_csv;
+    let pass = report("pass", "pass", Some("[500, 700]"));
+    let rows = vec![("01.json".to_string(), pass.clone())];
+    assert_eq!(
+        summary_csv(&rows, None),
+        "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n01.json,pass,,0,500,\n01.json,pass,,1,700,\n"
+    );
+    assert_eq!(
+        summary_csv(&rows, Some(600)),
+        "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n01.json,pass,,0,500,ok\n01.json,pass,,1,700,over_budget\n"
+    );
+    let none = vec![("n.json".to_string(), report("fail", "fail", None))];
+    assert_eq!(
+        summary_csv(&none, Some(600)),
+        "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\nn.json,fail,,,,ok\n"
+    );
+    let mut odd = pass.clone();
+    odd["stop_reason"] = serde_json::json!("operator, \"stop\"");
+    assert!(summary_csv(&[("a,b.json".to_string(), odd)], None)
+        .contains("\n\"a,b.json\",pass,\"operator, \"\"stop\"\"\",0,500,\n"));
+}

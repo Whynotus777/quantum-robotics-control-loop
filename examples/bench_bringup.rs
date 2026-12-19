@@ -37,10 +37,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // --csv renders a --trend or a --diff; --json and --csv cannot both choose the output format.
+    // --csv renders an offline --summary, a --trend or a --diff; --json and --csv cannot both choose the output format.
     if args.iter().any(|a| a == "--csv") {
-        if !args.iter().any(|a| a == "--trend" || a == "--diff") {
-            eprintln!("bench_bringup: --csv needs --trend or --diff");
+        let offline_summary =
+            args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can");
+        if !offline_summary && !args.iter().any(|a| a == "--trend" || a == "--diff") {
+            eprintln!("bench_bringup: --csv needs --summary, --trend or --diff");
             std::process::exit(2);
         }
         if args.iter().any(|a| a == "--json") {
@@ -121,12 +123,15 @@ fn main() {
     if let Some(path) = summary_at.and_then(|i| {
         args[i + 1..].iter().find(|a| {
             *a != "--max-jog-wait-us"
+                && *a != "--json"
+                && *a != "--csv"
                 && *a != "--out"
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
     }) {
         let as_json = args.iter().any(|a| a == "--json");
+        let as_csv = args.iter().any(|a| a == "--csv");
         let slo = |report: &serde_json::Value| match budget {
             Some(us) => quantum_control_core::bench::summary_jog_wait_budget(report, us),
             None => (false, String::new()),
@@ -161,6 +166,13 @@ fn main() {
                         .to_string()
                             + "\n";
                     }
+                    if as_csv {
+                        let named: Vec<(String, serde_json::Value)> = found
+                            .iter()
+                            .map(|(file, report)| (file.display().to_string(), report.clone()))
+                            .collect();
+                        text = quantum_control_core::bench::summary_csv(&named, budget);
+                    }
                     emit(text);
                     std::process::exit(i32::from(failed));
                 }
@@ -180,7 +192,9 @@ fn main() {
             std::process::exit(2);
         };
         let (breached, lines) = slo(&report);
-        emit(if as_json {
+        emit(if as_csv {
+            quantum_control_core::bench::summary_csv(&[(path.clone(), report.clone())], budget)
+        } else if as_json {
             quantum_control_core::bench::summary_json(&report, budget).to_string() + "\n"
         } else {
             quantum_control_core::bench::format_summary(&report) + &lines
