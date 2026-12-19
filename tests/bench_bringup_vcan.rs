@@ -6566,3 +6566,360 @@ fn the_quiet_flag_silences_stdout_and_keeps_exit_codes() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn the_min_reports_flag_exits_one_when_fewer_than_n_reports_survive() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_min_reports_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "500,100"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "pass", "200,50"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+
+    // (case, N, exit code without --min-reports, exit code with it)
+    let cases: &[(&[&str], &str, i32, i32)] = &[
+        (&["--summary", "."], "4", 1, 1),
+        (&["--summary", "."], "5", 1, 1),
+        (&["--summary", ".", "--match", "alpha"], "2", 0, 0),
+        (&["--summary", ".", "--match", "alpha"], "3", 0, 1),
+        (
+            &["--summary", ".", "--match", "alpha", "--exclude", "03"],
+            "1",
+            0,
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--exclude", "03"],
+            "2",
+            0,
+            1,
+        ),
+        (&["--summary", ".", "--first", "1"], "1", 0, 0),
+        (&["--summary", ".", "--first", "1"], "2", 0, 1),
+        (&["--summary", ".", "--last", "2"], "3", 0, 1),
+        (&["--summary", ".", "--only-failed"], "1", 1, 1),
+        (&["--summary", ".", "--only-failed"], "2", 1, 1),
+        (&["--summary", ".", "--only-passed"], "3", 0, 0),
+        (&["--summary", ".", "--only-passed"], "4", 0, 1),
+        (&["--summary", ".", "--min-wait-us", "300"], "3", 1, 1),
+        (&["--summary", ".", "--min-wait-us", "300"], "4", 1, 1),
+        (&["--summary", ".", "--max-wait-us", "500"], "2", 0, 0),
+        (
+            &["--summary", ".", "--max-wait-us", "250", "--bus", "0"],
+            "1",
+            0,
+            0,
+        ),
+        (
+            &["--summary", ".", "--max-wait-us", "250", "--bus", "0"],
+            "2",
+            0,
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            "2",
+            0,
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            "3",
+            0,
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            "2",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            "3",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "800",
+            ],
+            "3",
+            0,
+            1,
+        ),
+        (&["--trend", "."], "4", 1, 1),
+        (&["--trend", "."], "5", 1, 1),
+        (&["--trend", ".", "--match", "alpha"], "2", 0, 0),
+        (&["--trend", ".", "--match", "alpha"], "3", 0, 1),
+        (
+            &[
+                "--trend",
+                ".",
+                "--exclude",
+                "alpha",
+                "--first",
+                "1",
+                "--bus",
+                "vcan1",
+            ],
+            "1",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--exclude",
+                "alpha",
+                "--first",
+                "1",
+                "--bus",
+                "vcan1",
+            ],
+            "2",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--last",
+                "3",
+                "--only-passed",
+                "--max-wait-us",
+                "600",
+            ],
+            "1",
+            0,
+            0,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--last",
+                "3",
+                "--only-passed",
+                "--max-wait-us",
+                "600",
+            ],
+            "3",
+            0,
+            1,
+        ),
+        (
+            &["--trend", ".", "--min-wait-us", "100", "--only-failed"],
+            "1",
+            1,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "800",
+            ],
+            "3",
+            0,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "nomatch", "--fail-on-empty"],
+            "1",
+            1,
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "nomatch", "--fail-on-empty"],
+            "1",
+            1,
+            1,
+        ),
+    ];
+    for (case, n, plain_expect, min_expect) in cases {
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = case.to_vec();
+            a.extend(extra);
+            let (plain, plain_err, plain_code) = run(&a);
+            assert_eq!(plain_code, Some(*plain_expect), "{a:?}");
+            let mut m = a.clone();
+            m.extend(["--min-reports", n]);
+            let (mout, merr, mcode) = run(&m);
+            assert_eq!(
+                (mout, merr, mcode),
+                (plain.clone(), plain_err.clone(), Some(*min_expect)),
+                "{m:?}"
+            );
+            // --quiet silences stdout but keeps the --min-reports exit code; --out still gets the normal report.
+            let mut q = m.clone();
+            q.push("--quiet");
+            let (qout, qerr, qcode) = run(&q);
+            assert_eq!(
+                (qout.len(), qerr, qcode),
+                (0, plain_err.clone(), Some(*min_expect)),
+                "{q:?}"
+            );
+            m.extend(["--quiet", "--out", "m.txt"]);
+            let (qout, _, qcode) = run(&m);
+            assert_eq!((qout.len(), qcode), (0, Some(*min_expect)), "{m:?}");
+            assert_eq!(std::fs::read(dir.join("m.txt")).unwrap(), plain, "{m:?}");
+            let mut o = a.clone();
+            o.extend(["--min-reports", n, "--out", "m.txt"]);
+            let (oout, _, ocode) = run(&o);
+            assert_eq!((oout.len(), ocode), (0, Some(*min_expect)), "{o:?}");
+            assert_eq!(std::fs::read(dir.join("m.txt")).unwrap(), plain, "{o:?}");
+        }
+    }
+
+    // A directory holding no reports prints the empty result and exits 1, like --fail-on-empty.
+    for case in [&["--summary", "."][..], &["--trend", "."]] {
+        for extra in [&[][..], &["--json"], &["--csv"]] {
+            let mut a = case.to_vec();
+            a.extend(extra);
+            let mut f = a.clone();
+            f.push("--fail-on-empty");
+            let empty_out = run_in(&empty, &f);
+            assert_eq!(empty_out.2, Some(1), "{f:?}");
+            a.extend(["--min-reports", "1"]);
+            assert_eq!(run_in(&empty, &a), empty_out, "{a:?}");
+        }
+    }
+
+    for (bad, msg) in [
+        (
+            &["--summary", ".", "--min-reports", "0"][..],
+            "--min-reports needs",
+        ),
+        (
+            &["--summary", ".", "--min-reports", "-1"],
+            "--min-reports needs",
+        ),
+        (
+            &["--summary", ".", "--min-reports", "two"],
+            "--min-reports needs",
+        ),
+        (&["--summary", ".", "--min-reports"], "--min-reports needs"),
+        (
+            &["--summary", ".", "--min-reports", "--json"],
+            "--min-reports needs",
+        ),
+        (
+            &["--trend", ".", "--min-reports", "1.5"],
+            "--min-reports needs",
+        ),
+        (
+            &["--summary", "01-alpha.json", "--min-reports", "1"],
+            "--min-reports needs",
+        ),
+        (
+            &["--trend", "01-alpha.json", "--min-reports", "1"],
+            "--min-reports needs",
+        ),
+        (
+            &[
+                "--trend",
+                "01-alpha.json",
+                "02-beta.json",
+                "--min-reports",
+                "1",
+            ],
+            "--min-reports needs",
+        ),
+        (
+            &[
+                "--diff",
+                "01-alpha.json",
+                "02-beta.json",
+                "--min-reports",
+                "1",
+            ],
+            "--min-reports needs",
+        ),
+        (
+            &["--can", "vcan0", "--min-reports", "1"],
+            "--min-reports needs",
+        ),
+        (&["--min-reports", "1"], "--min-reports needs"),
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ").starts_with(msg),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
