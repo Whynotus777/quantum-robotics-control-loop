@@ -71,7 +71,7 @@ fn main() {
         }
         std::process::exit(d["exit_code"].as_i64().unwrap_or(1) as i32);
     }
-    // bench_bringup --trend FILE [FILE...] [--json] summarizes saved control.bench_bringup/1 reports in the order given, without touching a bus.
+    // bench_bringup --trend FILE_OR_DIR [FILE_OR_DIR...] [--json] summarizes saved control.bench_bringup/1 reports in the order given, without touching a bus.
     if let Some(i) = args.iter().position(|a| a == "--trend") {
         // --max-jog-wait-us US: a positive budget; its value is not a report file.
         let budget_at = args.iter().position(|a| a == "--max-jog-wait-us");
@@ -99,15 +99,40 @@ fn main() {
         let mut reports = Vec::new();
         let mut errors = Vec::new();
         for path in &files {
-            match std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read {path}: {e}"))
-                .and_then(|t| {
-                    serde_json::from_str::<serde_json::Value>(&t)
-                        .map_err(|e| format!("{path} is not JSON: {e}"))
-                }) {
-                Ok(v) if v["schema"] == "control.bench_bringup/1" => reports.push(v),
-                Ok(_) => errors.push(format!("{path} is not a control.bench_bringup/1 report")),
-                Err(e) => errors.push(e),
+            if !std::path::Path::new(path).is_dir() {
+                match std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read {path}: {e}"))
+                    .and_then(|t| {
+                        serde_json::from_str::<serde_json::Value>(&t)
+                            .map_err(|e| format!("{path} is not JSON: {e}"))
+                    }) {
+                    Ok(v) if v["schema"] == "control.bench_bringup/1" => reports.push(v),
+                    Ok(_) => errors.push(format!("{path} is not a control.bench_bringup/1 report")),
+                    Err(e) => errors.push(e),
+                }
+                continue;
+            }
+            // A directory stands for its .json files in sorted filename order; those that are not control.bench_bringup/1 reports are skipped.
+            match std::fs::read_dir(path) {
+                Ok(entries) => {
+                    let mut found: Vec<std::path::PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+                        .collect();
+                    found.sort();
+                    let before = reports.len();
+                    reports.extend(found.iter().filter_map(|f| {
+                        std::fs::read_to_string(f)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                            .filter(|v| v["schema"] == "control.bench_bringup/1")
+                    }));
+                    if reports.len() == before {
+                        errors.push(format!("{path} holds no control.bench_bringup/1 reports"));
+                    }
+                }
+                Err(e) => errors.push(format!("cannot read {path}: {e}")),
             }
         }
         if files.is_empty() {

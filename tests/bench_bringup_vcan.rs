@@ -691,3 +691,106 @@ fn the_trend_jog_wait_budget_exits_one_on_a_breach_and_two_on_an_invalid_budget(
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --trend accepts directories: their .json files are taken in sorted filename order, unrelated .json and non-.json files are skipped, a directory mixes with explicit files and with --max-jog-wait-us and --json, an explicit bad file still exits 2, and a directory with no control.bench_bringup/1 report exits 2.
+#[test]
+fn the_trend_flag_reads_directories_in_sorted_order_and_rejects_directories_without_reports() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_trend_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let runs = dir.join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let report = |verdict: &str, wait: u64| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"d","jog_worst_wait_us":[{wait}]}}]}}"#
+        )
+    };
+    std::fs::write(runs.join("01-a.json"), report("pass", 525)).unwrap();
+    std::fs::write(runs.join("02-b.json"), report("fail", 6997)).unwrap();
+    std::fs::write(runs.join("03-c.json"), report("pass", 540)).unwrap();
+    std::fs::write(
+        runs.join("trend.json"),
+        r#"{"schema":"control.bench_bringup_trend/1"}"#,
+    )
+    .unwrap();
+    std::fs::write(runs.join("notes.txt"), "not json").unwrap();
+    let explicit = dir.join("explicit.json");
+    std::fs::write(&explicit, report("fail", 600)).unwrap();
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let junk = dir.join("junk");
+    std::fs::create_dir_all(&junk).unwrap();
+    std::fs::write(junk.join("x.json"), "{}").unwrap();
+
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let trend = |args: &[&std::path::Path], extra: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--trend")
+            .args(args)
+            .args(extra)
+            .output()
+            .expect("run bench_bringup --trend");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let parse = |json: &str| {
+        serde_json::from_str::<serde_json::Value>(json).unwrap_or_else(|e| panic!("{e}: {json}"))
+    };
+
+    let (json, _, code) = trend(&[&runs], &["--json"]);
+    let t = parse(&json);
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(
+        (&t["run_count"], &t["passed_count"], &t["latest_verdict"]),
+        (
+            &serde_json::json!(3),
+            &serde_json::json!(2),
+            &serde_json::json!("pass")
+        ),
+        "{t}"
+    );
+    assert_eq!(
+        t["jog_worst_wait_us"][0],
+        serde_json::json!({"bus": 0, "samples": 3, "min_us": 525, "max_us": 6997, "latest_us": 540}),
+        "sorted order ends at 03-c: {t}"
+    );
+
+    let (json, _, code) = trend(
+        &[&explicit, &runs],
+        &["--max-jog-wait-us", "1000", "--json"],
+    );
+    let t = parse(&json);
+    assert_eq!(code, Some(1), "{json}");
+    assert_eq!(
+        (&t["run_count"], &t["failed_count"], &t["slo_breached"]),
+        (
+            &serde_json::json!(4),
+            &serde_json::json!(2),
+            &serde_json::json!(true)
+        ),
+        "{t}"
+    );
+    assert_eq!(t["jog_worst_wait_us"][0]["samples"], 4, "{t}");
+
+    let (_, err, code) = trend(&[&empty], &[]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("holds no control.bench_bringup/1 reports"),
+        "{err}"
+    );
+    assert_eq!(trend(&[&junk], &[]).2, Some(2));
+    let (_, err, code) = trend(&[&runs.join("trend.json")], &[]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("is not a control.bench_bringup/1 report"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
