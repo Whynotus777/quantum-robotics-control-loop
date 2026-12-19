@@ -1233,9 +1233,7 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
                 "--yes",
                 "--feedback",
                 "0x29,0x49,0x69",
-                "--endpoints",
             ])
-            .arg(&endpoints)
             .args(extra)
             .output()
             .expect("run bench_bringup");
