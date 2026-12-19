@@ -441,6 +441,12 @@ pub fn render_trend(t: &serde_json::Value) -> String {
             j["bus"], j["samples"], j["min_us"], j["max_us"], j["latest_us"]
         );
     }
+    for r in t["breaching_runs"].as_array().into_iter().flatten() {
+        out += &format!(
+            "SLO BREACH: run {} bus {} jog worst wait {} us is over the budget {} us\n",
+            r["run"], r["bus"], r["wait_us"], t["max_jog_wait_budget_us"]
+        );
+    }
     for b in t["breaching_buses"].as_array().into_iter().flatten() {
         out += &format!(
             "SLO BREACH: bus {} jog worst wait max {} us is over the budget {} us\n",
@@ -462,7 +468,11 @@ pub fn render_trend(t: &serde_json::Value) -> String {
 }
 
 /// Checks a bench bring-up trend (control.bench_bringup_trend/1) against a jog-wait budget: adds max_jog_wait_budget_us, slo_breached and breaching_buses (each bus whose max_us is over the budget, with that max), and sets exit_code 1 when a bus breaches, even if every run passed. Buses that never recorded jog_worst_wait_us cannot breach.
-pub fn apply_jog_wait_budget(mut t: serde_json::Value, budget_us: u64) -> serde_json::Value {
+pub fn apply_jog_wait_budget(
+    mut t: serde_json::Value,
+    budget_us: u64,
+    reports: &[serde_json::Value],
+) -> serde_json::Value {
     use serde_json::json;
     let breaching: Vec<serde_json::Value> = t["jog_worst_wait_us"]
         .as_array()
@@ -478,5 +488,20 @@ pub fn apply_jog_wait_budget(mut t: serde_json::Value, budget_us: u64) -> serde_
     t["max_jog_wait_budget_us"] = json!(budget_us);
     t["slo_breached"] = json!(breached);
     t["breaching_buses"] = json!(breaching);
+    // Which runs breached, by 1-based position in the series, so an operator can open that report.
+    let runs: Vec<serde_json::Value> = reports
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| {
+            jog_worst_wait_us(r)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, w)| *w > budget_us)
+                .map(|(bus, w)| json!({"run": i + 1, "bus": bus, "wait_us": w}))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    t["breaching_runs"] = json!(runs);
     t
 }

@@ -363,7 +363,7 @@ fn the_jog_wait_budget_marks_breaching_buses_and_fails_an_otherwise_passing_tren
         report("pass", "pass", Some("[525, 480]")),
         report("pass", "pass", Some("[540]")),
     ];
-    let met = apply_jog_wait_budget(trend_reports(&runs), 540);
+    let met = apply_jog_wait_budget(trend_reports(&runs), 540, &runs);
     assert_eq!(
         (
             &met["max_jog_wait_budget_us"],
@@ -379,7 +379,7 @@ fn the_jog_wait_budget_marks_breaching_buses_and_fails_an_otherwise_passing_tren
         ),
         "{met}"
     );
-    let breached = apply_jog_wait_budget(trend_reports(&runs), 500);
+    let breached = apply_jog_wait_budget(trend_reports(&runs), 500, &runs);
     assert_eq!(breached["all_passed"], true);
     assert_eq!(
         (
@@ -394,9 +394,23 @@ fn the_jog_wait_budget_marks_breaching_buses_and_fails_an_otherwise_passing_tren
         ),
         "{breached}"
     );
+    // Both runs' bus 0 waits, 525 and 540, are over 500; bus 1's 480 is not.
+    assert_eq!(
+        breached["breaching_runs"],
+        serde_json::json!([
+            {"run": 1, "bus": 0, "wait_us": 525},
+            {"run": 2, "bus": 0, "wait_us": 540}
+        ]),
+        "{breached}"
+    );
+    assert_eq!(met["breaching_runs"], serde_json::json!([]), "{met}");
     let text = render_trend(&breached);
     assert!(
         text.contains("SLO BREACH: bus 0 jog worst wait max 540 us is over the budget 500 us\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("SLO BREACH: run 1 bus 0 jog worst wait 525 us is over the budget 500 us\n"),
         "{text}"
     );
     let plain = trend_reports(&runs);
@@ -408,7 +422,11 @@ fn the_jog_wait_budget_marks_breaching_buses_and_fails_an_otherwise_passing_tren
         !render_trend(&plain).contains("SLO"),
         "default trend output is unchanged"
     );
-    let legacy = apply_jog_wait_budget(trend_reports(&[report("pass", "pass", None)]), 1);
+    let legacy = apply_jog_wait_budget(
+        trend_reports(&[report("pass", "pass", None)]),
+        1,
+        &[report("pass", "pass", None)],
+    );
     assert_eq!(
         (&legacy["slo_breached"], &legacy["exit_code"]),
         (&serde_json::json!(false), &serde_json::json!(0)),

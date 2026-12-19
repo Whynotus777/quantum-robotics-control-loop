@@ -272,7 +272,7 @@ fn main() {
         }
         let t = quantum_control_core::bench::trend_reports(&reports);
         let t = match budget {
-            Some(us) => quantum_control_core::bench::apply_jog_wait_budget(t, us),
+            Some(us) => quantum_control_core::bench::apply_jog_wait_budget(t, us, &reports),
             None => t,
         };
         if args.iter().any(|a| a == "--json") {
