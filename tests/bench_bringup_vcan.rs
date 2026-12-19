@@ -1153,6 +1153,109 @@ fn the_trend_bus_filter_isolates_one_bus_across_outputs_and_gates() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// bench_bringup --diff ... --bus SEL (index or interface name) keeps only that bus's jog-wait delta in text and JSON, and the jog-wait budget and delta gates judge only it, for files or a directory; an unmatched bus, an empty --bus, or --bus without --trend or --diff exits 2, and without --bus the output is unchanged.
+#[test]
+fn the_diff_bus_filter_isolates_one_bus_across_outputs_and_gates() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_diff_bus_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, w0, w1) in [("01.json", 500, 400), ("02.json", 520, 700)] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine; bus 1 (can1): fine","jog_worst_wait_us":[{w0},{w1}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let diff = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .arg("--diff")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --diff");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let pair = ["01.json", "02.json"];
+    let (text, _, code) = diff(&[
+        pair[0],
+        pair[1],
+        "--bus",
+        "0",
+        "--max-jog-wait-delta-us",
+        "100",
+    ]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("jog worst wait bus 0") && !text.contains("jog worst wait bus 1"),
+        "{text}"
+    );
+    assert_eq!(
+        diff(&[
+            pair[0],
+            pair[1],
+            "--bus",
+            "can1",
+            "--max-jog-wait-delta-us",
+            "100"
+        ])
+        .2,
+        Some(1)
+    );
+    assert_eq!(
+        diff(&[pair[0], pair[1], "--bus", "0", "--max-jog-wait-us", "600"]).2,
+        Some(0)
+    );
+    assert_eq!(
+        diff(&[pair[0], pair[1], "--bus", "1", "--max-jog-wait-us", "600"]).2,
+        Some(1)
+    );
+    assert_eq!(
+        diff(&[".", "--bus", "0", "--max-jog-wait-delta-us", "100"]).2,
+        Some(0)
+    );
+    let (json, _, code) = diff(&[pair[0], pair[1], "--json", "--bus", "1"]);
+    let d: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(
+        d["jog_worst_wait_us_delta"],
+        serde_json::json!([{"bus": 1, "before": 400, "after": 700, "delta": 300}])
+    );
+    let (plain, _, _) = diff(&[pair[0], pair[1]]);
+    assert!(
+        plain.contains("jog worst wait bus 0") && plain.contains("jog worst wait bus 1"),
+        "{plain}"
+    );
+    for bad in [
+        &[pair[0], pair[1], "--bus", "can7"][..],
+        &[pair[0], pair[1], "--bus", "5"],
+        &[pair[0], pair[1], "--bus"],
+        &[pair[0], pair[1], "--bus", "--json"],
+    ] {
+        assert_eq!(diff(bad).2, Some(2), "{bad:?}");
+    }
+    let out = std::process::Command::new(&example)
+        .args(["--bus", "0", "--summary", "01.json"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--bus needs --trend or --diff"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// bench_bringup --trend accepts directories: their .json files are taken in sorted filename order, unrelated .json and non-.json files are skipped, a directory mixes with explicit files and with --max-jog-wait-us and --json, an explicit bad file still exits 2, and a directory with no control.bench_bringup/1 report exits 2.
 #[test]
 fn the_trend_flag_reads_directories_in_sorted_order_and_rejects_directories_without_reports() {

@@ -780,3 +780,48 @@ fn a_trend_bus_filter_isolates_one_bus_and_its_slo_breaches() {
         "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n1,pass,1,900,,over_budget\n2,pass,1,950,50,over_budget\n"
     );
 }
+
+/// Filtering a gated diff to one bus drops the other buses' jog-wait deltas and breaches, recomputes the breached flags and exit code, and leaves bus numbers and the verdict regression unchanged.
+#[test]
+fn a_diff_bus_filter_isolates_one_bus_and_its_jog_wait_breaches() {
+    use quantum_control_core::bench::{
+        apply_diff_jog_wait_budget, apply_diff_jog_wait_delta, diff_reports, filter_diff_bus,
+        render_diff,
+    };
+    let before = report("pass", "pass", Some("[500, 400]"));
+    let after = report("pass", "pass", Some("[520, 700]"));
+    let d = diff_reports(&before, &after);
+    let d = apply_diff_jog_wait_budget(d, &after, 600);
+    let d = apply_diff_jog_wait_delta(d, 100);
+    assert_eq!(d["exit_code"], 1);
+    let bus0 = filter_diff_bus(d.clone(), 0);
+    assert_eq!(
+        (
+            &bus0["slo_breached"],
+            &bus0["jog_wait_delta_breached"],
+            &bus0["exit_code"]
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!(false),
+            &serde_json::json!(0)
+        ),
+        "{bus0}"
+    );
+    assert_eq!(
+        bus0["jog_worst_wait_us_delta"],
+        serde_json::json!([{"bus": 0, "before": 500, "after": 520, "delta": 20}])
+    );
+    assert!(
+        !render_diff(&bus0).contains("bus 1"),
+        "{}",
+        render_diff(&bus0)
+    );
+    let bus1 = filter_diff_bus(d, 1);
+    assert_eq!(bus1["exit_code"], 1);
+    let failed = filter_diff_bus(
+        diff_reports(&before, &report("fail", "fail", Some("[1, 1]"))),
+        0,
+    );
+    assert_eq!(failed["exit_code"], 1, "a verdict regression still fails");
+}

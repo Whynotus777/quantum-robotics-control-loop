@@ -48,8 +48,8 @@ fn main() {
             std::process::exit(2);
         }
     }
-    if args.iter().any(|a| a == "--bus") && !args.iter().any(|a| a == "--trend") {
-        eprintln!("bench_bringup: --bus needs --trend");
+    if args.iter().any(|a| a == "--bus") && !args.iter().any(|a| a == "--trend" || a == "--diff") {
+        eprintln!("bench_bringup: --bus needs --trend or --diff");
         std::process::exit(2);
     }
     let flag = |name: &str| {
@@ -160,6 +160,16 @@ fn main() {
             }
         };
         let budget_value = budget_at.and_then(|b| args.get(b + 1));
+        // --bus SEL: diff only one bus, by index or by the interface name a report ties to it.
+        let bus_at = args.iter().position(|a| a == "--bus");
+        let bus_selector = match bus_at.map(|b| args.get(b + 1)) {
+            None => None,
+            Some(Some(v)) if !v.starts_with("--") && !v.is_empty() => Some(v.clone()),
+            _ => {
+                eprintln!("bench_bringup: --bus needs a bus index or interface name");
+                std::process::exit(2);
+            }
+        };
         // --max-jog-wait-delta-us US: how much a bus's jog wait may rise from before to after; 0 allows no rise.
         let delta_at = args.iter().position(|a| a == "--max-jog-wait-delta-us");
         let delta_budget = match delta_at.map(|b| args.get(b + 1)) {
@@ -185,8 +195,25 @@ fn main() {
                     && *a != "--max-jog-wait-delta-us"
                     && Some(*a) != budget_value
                     && Some(*a) != delta_value
+                    && *a != "--bus"
+                    && Some(*a) != bus_selector.as_ref()
             })
             .collect();
+        let select_bus = |before: &serde_json::Value, after: &serde_json::Value| {
+            bus_selector.as_deref().map(|sel| {
+                let pair = [before.clone(), after.clone()];
+                quantum_control_core::bench::trend_bus_index(&pair, sel)
+                    .filter(|b| {
+                        pair.iter()
+                            .filter_map(quantum_control_core::bench::jog_worst_wait_us)
+                            .any(|w| *b < w.len())
+                    })
+                    .unwrap_or_else(|| {
+                        eprintln!("bench_bringup: --bus {sel:?} matches no bus in these reports");
+                        std::process::exit(2);
+                    })
+            })
+        };
         // --diff DIR compares the second-latest report in DIR with its latest.
         if let [dir] = operands[..] {
             let pair = if std::path::Path::new(dir).is_dir() {
@@ -212,6 +239,10 @@ fn main() {
                     };
                     let d = match delta_budget {
                         Some(us) => quantum_control_core::bench::apply_diff_jog_wait_delta(d, us),
+                        None => d,
+                    };
+                    let d = match select_bus(&before, &after) {
+                        Some(b) => quantum_control_core::bench::filter_diff_bus(d, b),
                         None => d,
                     };
                     if args.iter().any(|a| a == "--json") {
@@ -251,6 +282,10 @@ fn main() {
         };
         let d = match delta_budget {
             Some(us) => quantum_control_core::bench::apply_diff_jog_wait_delta(d, us),
+            None => d,
+        };
+        let d = match select_bus(before, after) {
+            Some(b) => quantum_control_core::bench::filter_diff_bus(d, b),
             None => d,
         };
         if args.iter().any(|a| a == "--json") {

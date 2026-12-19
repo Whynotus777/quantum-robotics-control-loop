@@ -763,3 +763,35 @@ pub fn filter_trend_bus(mut t: serde_json::Value, bus: usize) -> serde_json::Val
     t["exit_code"] = json!(u8::from(breached));
     t
 }
+
+/// Keeps only bus 'bus' in a bench bring-up diff (control.bench_bringup_diff/1) after its jog-wait gates ran: drops the other buses from jog_worst_wait_us_delta and from the budget and delta breach lists, recomputes each gate's breached flag from what remains, and sets exit_code from 'regressed' and the remaining breaches, so a jog-wait breach on another bus does not fail the selected bus. Bus numbers are unchanged.
+pub fn filter_diff_bus(mut d: serde_json::Value, bus: usize) -> serde_json::Value {
+    use serde_json::json;
+    for key in [
+        "jog_worst_wait_us_delta",
+        "breaching_buses",
+        "delta_breaching_buses",
+    ] {
+        if let Some(list) = d[key].as_array() {
+            let kept: Vec<serde_json::Value> = list
+                .iter()
+                .filter(|e| e["bus"].as_u64() == Some(bus as u64))
+                .cloned()
+                .collect();
+            d[key] = json!(kept);
+        }
+    }
+    let mut breached = d["regressed"] == true;
+    for (flag, list) in [
+        ("slo_breached", "breaching_buses"),
+        ("jog_wait_delta_breached", "delta_breaching_buses"),
+    ] {
+        if d[flag].is_boolean() {
+            let b = d[list].as_array().is_some_and(|l| !l.is_empty());
+            breached |= b;
+            d[flag] = json!(b);
+        }
+    }
+    d["exit_code"] = json!(u8::from(breached));
+    d
+}
