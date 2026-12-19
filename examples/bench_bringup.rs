@@ -101,6 +101,15 @@ fn main() {
         eprintln!("bench_bringup: --json needs an offline --summary, --trend or --diff");
         std::process::exit(2);
     }
+    // --last N keeps the latest N reports of a directory; it applies to an offline --summary DIR or a --trend.
+    if args.iter().any(|a| a == "--last") {
+        let offline_summary =
+            args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can");
+        if !offline_summary && !args.iter().any(|a| a == "--trend") {
+            eprintln!("bench_bringup: --last needs --summary DIR or --trend");
+            std::process::exit(2);
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
@@ -124,6 +133,23 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // --last N on --summary DIR: only the latest N reports in sorted filename order.
+    let summary_last_at = summary_at.and(args.iter().position(|a| a == "--last"));
+    let summary_last = match summary_last_at.map(|b| args.get(b + 1)) {
+        None => None,
+        Some(Some(v)) if !v.starts_with("--") => match v.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("bench_bringup: --last needs a positive integer of runs, got {v:?}");
+                std::process::exit(2);
+            }
+        },
+        Some(_) => {
+            eprintln!("bench_bringup: --last needs a positive integer of runs");
+            std::process::exit(2);
+        }
+    };
+    let summary_last_value = summary_last_at.and_then(|b| args.get(b + 1));
     // --bus SEL: summarize only one bus, by index or by the interface name a report ties to it.
     let summary_bus_at = summary_at.and(args.iter().position(|a| a == "--bus"));
     let summary_bus_selector = match summary_bus_at.map(|b| args.get(b + 1)) {
@@ -143,6 +169,8 @@ fn main() {
                 && *a != "--bus"
                 && Some(*a) != summary_bus_selector.as_ref()
                 && *a != "--out"
+                && *a != "--last"
+                && Some(*a) != summary_last_value
                 && Some(*a) != budget_value
                 && Some(*a) != out_path.as_ref()
         })
@@ -168,9 +196,16 @@ fn main() {
             Some(us) => quantum_control_core::bench::summary_jog_wait_budget_bus(report, us, bus),
             None => (false, String::new()),
         };
+        if summary_last.is_some() && !std::path::Path::new(path).is_dir() {
+            eprintln!("bench_bringup: --last needs --summary DIR, not a single file");
+            std::process::exit(2);
+        }
         if std::path::Path::new(path).is_dir() {
             match reports_in(path) {
-                Ok(found) => {
+                Ok(mut found) => {
+                    if let Some(n) = summary_last {
+                        found.drain(..found.len().saturating_sub(n));
+                    }
                     let all: Vec<serde_json::Value> =
                         found.iter().map(|(_, report)| report.clone()).collect();
                     let bus = select_bus(&all);
@@ -565,6 +600,12 @@ fn main() {
                     std::process::exit(2);
                 })
         });
+        if last.is_some() && files.len() == 1 && !std::path::Path::new(files[0]).is_dir() {
+            eprintln!(
+                "bench_bringup: --last needs a directory or a series of reports, not a single file"
+            );
+            std::process::exit(2);
+        }
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));

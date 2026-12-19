@@ -3017,3 +3017,111 @@ fn the_summary_bus_flag_filters_every_summary_format_and_the_budget() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --summary DIR --last N and --trend DIR --last N keep only the latest N reports in sorted filename order (all when N is at least the count), across text, --json, --csv, --out and --bus, with the budget and exit code judged on the kept reports only; --last without a positive integer, on a single file, with --diff, or on a live --can run exits 2.
+#[test]
+fn the_last_window_limits_directory_summaries_and_trends_to_the_latest_reports() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_last_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [
+        ("01.json", "fail", 900, 950),
+        ("02.json", "pass", 500, 520),
+        ("03.json", "pass", 510, 530),
+        ("04.json", "pass", 520, 540),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    assert_eq!(run(&["--summary", "."]).2, Some(1));
+    let (text, _, code) = run(&["--summary", ".", "--last", "3"]);
+    assert_eq!(code, Some(0), "the failed 01.json is outside the window");
+    assert!(
+        !text.contains("01.json") && text.contains("02.json"),
+        "{text}"
+    );
+    let (json, _, code) = run(&["--summary", ".", "--json", "--last", "2"]);
+    let j: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(code, Some(0));
+    assert_eq!(j["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(j["reports"][0]["file"], "./03.json");
+    let (csv, _, _) = run(&["--summary", ".", "--csv", "--last", "1", "--bus", "vcan1"]);
+    assert_eq!(
+        csv,
+        "file,verdict,stop_reason,bus,jog_worst_wait_us,slo\n./04.json,pass,completed,1,540,\n"
+    );
+    assert_eq!(
+        run(&["--summary", ".", "--last", "9"]).0,
+        run(&["--summary", "."]).0
+    );
+    // Budget judged only inside the window: 01.json's 950 is excluded by --last 3.
+    assert_eq!(
+        run(&["--summary", ".", "--max-jog-wait-us", "800"]).2,
+        Some(1)
+    );
+    assert_eq!(
+        run(&["--summary", ".", "--last", "3", "--max-jog-wait-us", "800"]).2,
+        Some(0)
+    );
+
+    assert_eq!(run(&["--trend", ".", "--last", "3"]).2, Some(0));
+    let (json, _, _) = run(&["--trend", ".", "--json", "--last", "2"]);
+    let t: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(t["run_count"], 2, "{json}");
+
+    for case in [
+        &["--summary", ".", "--last", "2"][..],
+        &["--summary", ".", "--csv", "--last", "2", "--bus", "1"],
+        &["--trend", ".", "--json", "--last", "2"],
+    ] {
+        let (stdout, _, code) = run(case);
+        let mut with_out = case.to_vec();
+        with_out.extend(["--out", "l.txt"]);
+        let (out_stdout, err, out_code) = run(&with_out);
+        assert_eq!(
+            (out_stdout.as_str(), err.as_str(), out_code),
+            ("", "", code),
+            "{case:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("l.txt")).unwrap(),
+            stdout,
+            "{case:?}"
+        );
+    }
+    for bad in [
+        &["--summary", ".", "--last"][..],
+        &["--summary", ".", "--last", "0"],
+        &["--summary", ".", "--last", "x"],
+        &["--summary", "02.json", "--last", "1"],
+        &["--trend", "02.json", "--last", "1"],
+        &["--diff", ".", "--last", "1"],
+        &["--can", "vcan0", "--last", "1"],
+    ] {
+        assert_eq!(run(bad).2, Some(2), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
