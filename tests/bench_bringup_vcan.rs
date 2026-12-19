@@ -1262,15 +1262,28 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
         "{plain}"
     );
 
-    let (report, err, code) = live(&["--summary", "--max-jog-wait-us", &worst.max(1).to_string()]);
-    assert_eq!(code, Some(0), "{report} {err}");
-    assert!(
-        err.contains(&format!(
-            "jog wait SLO met: no bus exceeded {} us",
-            worst.max(1)
-        )),
-        "{err}"
-    );
+    // Each run jogs on fresh drives, so its own wait can exceed the plain run's: judge the budget against this run's wait (equal passes).
+    let budget = worst.max(1);
+    let (report, err, code) = live(&["--summary", "--max-jog-wait-us", &budget.to_string()]);
+    let own = *quantum_control_core::bench::jog_worst_wait_us(&report)
+        .expect("jog waits recorded")
+        .iter()
+        .max()
+        .unwrap();
+    if own <= budget {
+        assert_eq!(code, Some(0), "{report} {err}");
+        assert!(
+            err.contains(&format!("jog wait SLO met: no bus exceeded {budget} us")),
+            "{err}"
+        );
+    } else {
+        assert_eq!(code, Some(1), "{report} {err}");
+        assert!(
+            err.contains("SLO BREACH: bus")
+                && err.contains(&format!("is over the budget {budget} us")),
+            "{err}"
+        );
+    }
     assert!(report.get("slo_breached").is_none(), "{report}");
 
     let (report, err, code) = live(&["--max-jog-wait-us", "1"]);
