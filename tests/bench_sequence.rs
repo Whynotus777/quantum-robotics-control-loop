@@ -887,3 +887,41 @@ fn bus_ifaces_are_optional_in_the_report_and_resolve_trend_bus_names_before_lega
     );
     assert_eq!(trend_bus_index(&[conflicting], "can1"), Some(1));
 }
+
+/// The diff CSV lists one row per bus with the before and after verdicts and the transition, marks each bus's budget and delta breaches in slo only when a gate ran, follows the --bus filter, and writes one row with empty bus columns when neither report recorded jog waits.
+#[test]
+fn the_diff_csv_lists_each_bus_delta_and_its_slo_breaches() {
+    use quantum_control_core::bench::{
+        apply_diff_jog_wait_budget, apply_diff_jog_wait_delta, diff_csv, diff_reports,
+        filter_diff_bus,
+    };
+    let before = report("pass", "pass", Some("[500, 400]"));
+    let after = report("pass", "pass", Some("[520, 700]"));
+    let d = diff_reports(&before, &after);
+    assert_eq!(
+        diff_csv(&d),
+        "before_verdict,after_verdict,transition,bus,before_us,after_us,delta_us,slo\n\
+         pass,pass,unchanged_pass,0,500,520,20,\n\
+         pass,pass,unchanged_pass,1,400,700,300,\n"
+    );
+    let gated = apply_diff_jog_wait_delta(apply_diff_jog_wait_budget(d.clone(), &after, 600), 100);
+    assert_eq!(
+        diff_csv(&gated),
+        "before_verdict,after_verdict,transition,bus,before_us,after_us,delta_us,slo\n\
+         pass,pass,unchanged_pass,0,500,520,20,ok\n\
+         pass,pass,unchanged_pass,1,400,700,300,over_budget;delta_breach\n"
+    );
+    assert_eq!(
+        diff_csv(&filter_diff_bus(gated, 0)),
+        "before_verdict,after_verdict,transition,bus,before_us,after_us,delta_us,slo\n\
+         pass,pass,unchanged_pass,0,500,520,20,ok\n"
+    );
+    let failed = diff_reports(&before, &report("fail", "fail", Some("[500, 400]")));
+    assert!(diff_csv(&failed).contains("\npass,fail,regressed,0,500,500,0,\n"));
+    let no_waits = diff_reports(&report("pass", "pass", None), &report("pass", "pass", None));
+    assert_eq!(
+        diff_csv(&no_waits),
+        "before_verdict,after_verdict,transition,bus,before_us,after_us,delta_us,slo\n\
+         pass,pass,unchanged_pass,,,,\n"
+    );
+}

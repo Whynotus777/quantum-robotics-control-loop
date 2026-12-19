@@ -734,6 +734,65 @@ pub fn trend_csv(
     out
 }
 
+/// A bench bring-up diff (control.bench_bringup_diff/1, after its jog-wait gates and --bus filter ran) as CSV: one row per bus in jog_worst_wait_us_delta with the before and after verdicts and the transition, or one row with empty bus columns when no bus recorded waits on both sides; slo is empty without a gate, else ok or the bus's breaches (over_budget, delta_breach) joined by ';'. Cells are RFC 4180 escaped.
+pub fn diff_csv(d: &serde_json::Value) -> String {
+    let cell = |s: &str| {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    let gated = ["max_jog_wait_budget_us", "max_jog_wait_delta_budget_us"]
+        .iter()
+        .any(|k| d[k].is_u64());
+    let listed = |key: &str, bus: u64| {
+        d[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["bus"].as_u64() == Some(bus))
+    };
+    let head = ["before_verdict", "after_verdict", "transition"]
+        .map(|k| cell(d[k].as_str().unwrap_or("")))
+        .join(",");
+    let num = |v: &serde_json::Value| v.as_i64().map_or(String::new(), |n| n.to_string());
+    let mut out = String::from(
+        "before_verdict,after_verdict,transition,bus,before_us,after_us,delta_us,slo\n",
+    );
+    let rows = d["jog_worst_wait_us_delta"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        out += &format!("{head},,,,{}\n", if gated { "ok" } else { "" });
+    }
+    for r in &rows {
+        let bus = r["bus"].as_u64().unwrap_or(0);
+        let mut slo: Vec<&str> = Vec::new();
+        if listed("breaching_buses", bus) {
+            slo.push("over_budget");
+        }
+        if listed("delta_breaching_buses", bus) {
+            slo.push("delta_breach");
+        }
+        let slo = if !gated {
+            String::new()
+        } else if slo.is_empty() {
+            "ok".to_string()
+        } else {
+            slo.join(";")
+        };
+        out += &format!(
+            "{head},{bus},{},{},{},{slo}\n",
+            num(&r["before"]),
+            num(&r["after"]),
+            num(&r["delta"])
+        );
+    }
+    out
+}
+
 /// The bus index a --trend --bus selector names: a decimal index, or the index of the name in the reports' bus_ifaces, else the index N of a "bus N (iface)" mention in any stage detail of the reports (for reports written before bus_ifaces); None when no report ties the name to a bus.
 pub fn trend_bus_index(reports: &[serde_json::Value], selector: &str) -> Option<usize> {
     if let Ok(i) = selector.parse::<usize>() {

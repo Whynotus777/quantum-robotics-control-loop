@@ -37,10 +37,10 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // --csv only renders a --trend; --json and --csv cannot both choose the output format.
+    // --csv renders a --trend or a --diff; --json and --csv cannot both choose the output format.
     if args.iter().any(|a| a == "--csv") {
-        if !args.iter().any(|a| a == "--trend") {
-            eprintln!("bench_bringup: --csv needs --trend");
+        if !args.iter().any(|a| a == "--trend" || a == "--diff") {
+            eprintln!("bench_bringup: --csv needs --trend or --diff");
             std::process::exit(2);
         }
         if args.iter().any(|a| a == "--json") {
@@ -196,6 +196,7 @@ fn main() {
                     && Some(*a) != budget_value
                     && Some(*a) != delta_value
                     && *a != "--bus"
+                    && *a != "--csv"
                     && Some(*a) != bus_selector.as_ref()
             })
             .collect();
@@ -245,7 +246,9 @@ fn main() {
                         Some(b) => quantum_control_core::bench::filter_diff_bus(d, b),
                         None => d,
                     };
-                    if args.iter().any(|a| a == "--json") {
+                    if args.iter().any(|a| a == "--csv") {
+                        print!("{}", quantum_control_core::bench::diff_csv(&d));
+                    } else if args.iter().any(|a| a == "--json") {
                         println!("{d}");
                     } else {
                         print!("{}", quantum_control_core::bench::render_diff(&d));
@@ -288,7 +291,9 @@ fn main() {
             Some(b) => quantum_control_core::bench::filter_diff_bus(d, b),
             None => d,
         };
-        if args.iter().any(|a| a == "--json") {
+        if args.iter().any(|a| a == "--csv") {
+            print!("{}", quantum_control_core::bench::diff_csv(&d));
+        } else if args.iter().any(|a| a == "--json") {
             println!("{d}");
         } else {
             print!("{}", quantum_control_core::bench::render_diff(&d));

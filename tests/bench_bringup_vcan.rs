@@ -2195,3 +2195,119 @@ fn live_passing_reports_record_bus_ifaces_and_resolve_trend_and_diff_bus_by_name
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// bench_bringup --diff ... --csv prints one CSV row per bus for two files or a directory, keeps the diff's exit code under --bus and the jog-wait budget and delta gates, and rejects --json with --csv; without --csv the text and JSON output are unchanged.
+#[test]
+fn the_diff_csv_flag_prints_per_bus_rows_keeps_exit_codes_and_rejects_bad_combos() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_diff_csv_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, w0, w1) in [
+        ("01.json", "pass", 500, 400),
+        ("02.json", "pass", 520, 700),
+        ("03.json", "fail", 520, 700),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{w0},{w1}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let header = "before_verdict,after_verdict,transition,bus,before_us,after_us,delta_us,slo\n";
+    let files = ["--diff", "01.json", "02.json"];
+    let both = format!(
+        "{header}pass,pass,unchanged_pass,0,500,520,20,\npass,pass,unchanged_pass,1,400,700,300,\n"
+    );
+    let (csv, err, code) = run(&[files.as_slice(), &["--csv"]].concat());
+    assert_eq!((csv.as_str(), code), (both.as_str(), Some(0)), "{err}");
+    // --diff DIR compares its second-latest report with its latest: 02 -> 03 here.
+    let (dir_csv, _, code) = run(&["--diff", ".", "--csv"]);
+    let (pair_csv, _, pair_code) = run(&["--diff", "02.json", "03.json", "--csv"]);
+    assert_eq!((dir_csv, code), (pair_csv, pair_code));
+    let (bus1, _, code) = run(&[files.as_slice(), &["--csv", "--bus", "vcan1"]].concat());
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        bus1,
+        format!("{header}pass,pass,unchanged_pass,1,400,700,300,\n")
+    );
+
+    let (gated, _, code) = run(&[
+        files.as_slice(),
+        &[
+            "--csv",
+            "--max-jog-wait-us",
+            "600",
+            "--max-jog-wait-delta-us",
+            "100",
+        ],
+    ]
+    .concat());
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        gated,
+        format!("{header}pass,pass,unchanged_pass,0,500,520,20,ok\npass,pass,unchanged_pass,1,400,700,300,over_budget;delta_breach\n")
+    );
+    let (_, _, code) = run(&[
+        files.as_slice(),
+        &[
+            "--csv",
+            "--bus",
+            "0",
+            "--max-jog-wait-us",
+            "600",
+            "--max-jog-wait-delta-us",
+            "100",
+        ],
+    ]
+    .concat());
+    assert_eq!(code, Some(0), "--bus 0 drops bus 1's breaches");
+
+    let (regressed, _, code) = run(&["--diff", "02.json", "03.json", "--csv"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        regressed,
+        format!("{header}pass,fail,regressed,0,520,520,0,\npass,fail,regressed,1,700,700,0,\n")
+    );
+
+    for bad in [
+        &[files.as_slice(), &["--csv", "--json"]].concat()[..],
+        &["--diff", ".", "--csv", "--json"],
+        &["--csv", "01.json"],
+    ] {
+        assert_eq!(run(bad).2, Some(2), "{bad:?}");
+    }
+    assert!(run(&["--csv", "01.json"])
+        .1
+        .contains("--csv needs --trend or --diff"));
+    let (text, _, _) = run(&files);
+    assert!(
+        text.starts_with("bench bring-up diff: pass -> pass"),
+        "{text}"
+    );
+    let (json, _, _) = run(&[files.as_slice(), &["--json"]].concat());
+    assert!(
+        json.contains(r#""schema":"control.bench_bringup_diff/1""#),
+        "{json}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
