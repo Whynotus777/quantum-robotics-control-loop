@@ -1173,27 +1173,29 @@ fn a_live_jog_wait_budget_that_is_missing_zero_or_not_a_number_exits_two() {
 #[test]
 #[ignore = "needs a vcan interface; run by scripts/run_vcan.sh"]
 fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() {
-    let plant = shared_plant::<3>(0.02, 0.05);
-    let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
-    let _sim = SimOdrive::spawn(
-        bus,
-        [1, 2, 3],
-        plant,
-        SimOdriveConfig {
-            version: ([4, 4, 58], GOOD, 0),
-            index_search: Some(Duration::from_millis(300)),
-            index_at_rad: Some(INDEX_AT_RAD),
-            heartbeat_period: Duration::from_millis(20),
-            estimate_period: Duration::from_millis(5),
-            watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
-            tracking: Some(Tracking {
-                bandwidth_hz: 20.0,
-                torque_limit_nm: 5.0,
-                velocity_limit_rad_s: 6.0,
-            }),
-            ..SimOdriveConfig::default()
-        },
-    );
+    // Fresh drives per run: a finished bring-up leaves the ODrive watchdog enabled, so once the host is gone it expires and the next run's scan refuses the latched WATCHDOG_TIMER_EXPIRED.
+    let spawn = || {
+        let bus = SocketBus::open(&ifname(), &[RxFilter { id: 0, mask: 0 }]).expect("drive side");
+        SimOdrive::spawn(
+            bus,
+            [1, 2, 3],
+            shared_plant::<3>(0.02, 0.05),
+            SimOdriveConfig {
+                version: ([4, 4, 58], GOOD, 0),
+                index_search: Some(Duration::from_millis(300)),
+                index_at_rad: Some(INDEX_AT_RAD),
+                heartbeat_period: Duration::from_millis(20),
+                estimate_period: Duration::from_millis(5),
+                watchdog_endpoints: Some(SIM_WATCHDOG_ENDPOINTS),
+                tracking: Some(Tracking {
+                    bandwidth_hz: 20.0,
+                    torque_limit_nm: 5.0,
+                    velocity_limit_rad_s: 6.0,
+                }),
+                ..SimOdriveConfig::default()
+            },
+        )
+    };
     let dir = std::env::temp_dir().join(format!("qrcl_bench_live_slo_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let endpoints = dir.join("endpoints.json");
@@ -1222,6 +1224,7 @@ fn a_live_jog_wait_budget_gates_the_exit_code_and_leaves_the_report_unchanged() 
     .find(|p| p.exists())
     .expect("the bench_bringup example is built");
     let live = |extra: &[&str]| {
+        let _sim = spawn();
         let out = std::process::Command::new(&example)
             .args([
                 "--can",
