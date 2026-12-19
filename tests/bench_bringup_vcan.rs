@@ -973,6 +973,83 @@ fn the_trend_last_window_keeps_the_latest_runs_and_rejects_a_zero_or_invalid_cou
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// bench_bringup --trend ... --csv prints a header and one row per run and bus, honours --last N, keeps the exit code of the jog-wait budget, delta and drift gates and marks breaching rows, and exits 2 with --json or without --trend.
+#[test]
+fn the_trend_csv_flag_prints_rows_keeps_slo_exit_codes_and_rejects_bad_combos() {
+    let dir = std::env::temp_dir().join(format!("qrcl_bench_trend_csv_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, wait) in [
+        ("01.json", 5000),
+        ("02.json", 500),
+        ("03.json", 560),
+        ("04.json", 620),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"ok","jog_worst_wait_us":[{wait}]}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let trend = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(["--trend", "."])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup --trend");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let (csv, _, code) = trend(&["--csv"]);
+    assert_eq!(code, Some(0), "{csv}");
+    assert_eq!(
+        csv,
+        "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n1,pass,0,5000,,\n2,pass,0,500,-4500,\n3,pass,0,560,60,\n4,pass,0,620,60,\n"
+    );
+    let (csv, _, code) = trend(&["--csv", "--last", "3"]);
+    assert_eq!(code, Some(0), "{csv}");
+    assert_eq!(
+        csv,
+        "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n1,pass,0,500,,\n2,pass,0,560,60,\n3,pass,0,620,60,\n"
+    );
+    let (csv, _, code) = trend(&[
+        "--csv",
+        "--last",
+        "3",
+        "--max-jog-wait-drift-us",
+        "100",
+        "--max-jog-wait-delta-us",
+        "100",
+    ]);
+    assert_eq!(code, Some(1), "{csv}");
+    assert!(csv.ends_with("3,pass,0,620,60,drift_breach\n"), "{csv}");
+    let (_, _, code) = trend(&["--csv", "--max-jog-wait-us", "1000"]);
+    assert_eq!(code, Some(1));
+    let (_, err, code) = trend(&["--csv", "--json"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("--json and --csv cannot be combined"), "{err}");
+    let out = std::process::Command::new(&example)
+        .args(["--csv", "--summary", "01.json"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--csv needs --trend"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// bench_bringup --trend accepts directories: their .json files are taken in sorted filename order, unrelated .json and non-.json files are skipped, a directory mixes with explicit files and with --max-jog-wait-us and --json, an explicit bad file still exits 2, and a directory with no control.bench_bringup/1 report exits 2.
 #[test]
 fn the_trend_flag_reads_directories_in_sorted_order_and_rejects_directories_without_reports() {

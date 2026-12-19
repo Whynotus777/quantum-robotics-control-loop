@@ -640,3 +640,68 @@ pub fn mark_trend_window(mut t: serde_json::Value, total_runs: usize) -> serde_j
     t["total_runs"] = serde_json::json!(total_runs);
     t
 }
+
+/// A bench bring-up trend's runs as CSV, one row per run and bus in series order (run is the 1-based position): run,verdict,bus,jog_worst_wait_us,delta_us (the rise from the bus's previous recording run, negative for a fall),slo (over_budget, delta_breach or drift_breach joined by ';', ok when none, empty without any jog-wait gate). A run without jog waits is one row with an empty bus. verdict is quoted when it holds a comma, quote or newline.
+pub fn trend_csv(reports: &[serde_json::Value], t: &serde_json::Value) -> String {
+    let cell = |s: &str| {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    let gated = [
+        "max_jog_wait_budget_us",
+        "max_jog_wait_delta_budget_us",
+        "max_jog_wait_drift_budget_us",
+    ]
+    .iter()
+    .any(|k| t[k].is_u64());
+    let listed = |key: &str, run: usize, bus: usize| {
+        t[key].as_array().into_iter().flatten().any(|e| {
+            e["bus"].as_u64() == Some(bus as u64)
+                && e.get("run").is_none_or(|r| r.as_u64() == Some(run as u64))
+        })
+    };
+    let latest = reports
+        .iter()
+        .rposition(|r| jog_worst_wait_us(r).is_some())
+        .map(|i| i + 1);
+    let plain = if gated { "ok" } else { "" };
+    let mut out = String::from("run,verdict,bus,jog_worst_wait_us,delta_us,slo\n");
+    let mut prev: Option<Vec<u64>> = None;
+    for (i, r) in reports.iter().enumerate() {
+        let run = i + 1;
+        let verdict = cell(r["verdict"].as_str().unwrap_or(""));
+        let Some(waits) = jog_worst_wait_us(r) else {
+            out += &format!("{run},{verdict},,,,{plain}\n");
+            continue;
+        };
+        for (bus, w) in waits.iter().enumerate() {
+            let delta = prev
+                .as_ref()
+                .and_then(|p| p.get(bus))
+                .map_or(String::new(), |p| (*w as i64 - *p as i64).to_string());
+            let mut slo: Vec<&str> = Vec::new();
+            if listed("breaching_runs", run, bus) {
+                slo.push("over_budget");
+            }
+            if listed("delta_breaching_jumps", run, bus) {
+                slo.push("delta_breach");
+            }
+            if listed("drift_breaching_buses", run, bus) && latest == Some(run) {
+                slo.push("drift_breach");
+            }
+            let slo = if !gated {
+                String::new()
+            } else if slo.is_empty() {
+                "ok".to_string()
+            } else {
+                slo.join(";")
+            };
+            out += &format!("{run},{verdict},{bus},{w},{delta},{slo}\n");
+        }
+        prev = Some(waits);
+    }
+    out
+}

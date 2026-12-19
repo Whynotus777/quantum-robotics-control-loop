@@ -684,3 +684,49 @@ fn a_marked_trend_window_reports_the_window_and_the_total_runs() {
         render_trend(&marked).starts_with("window: last 2 of 5 runs\nbench bring-up trend: 2 runs")
     );
 }
+
+/// The trend CSV has one header row and one row per run and bus in series order, with the delta from the bus's previous recording run, an empty bus for runs without jog waits, SLO status only under a jog-wait gate, and verdicts quoted when they contain a comma or quote.
+#[test]
+fn the_trend_csv_lists_each_run_and_bus_with_deltas_and_slo_status() {
+    use quantum_control_core::bench::{
+        apply_jog_wait_budget, apply_trend_jog_wait_delta, apply_trend_jog_wait_drift, trend_csv,
+        trend_reports,
+    };
+    let runs = [
+        report("pass", "pass", Some("[500, 400]")),
+        report("pass", "pass", None),
+        report("fail", "fail", Some("[520, 700]")),
+        report("pass", "pass", Some("[480, 760]")),
+    ];
+    let plain = trend_csv(&runs, &trend_reports(&runs));
+    assert_eq!(
+        plain,
+        "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n\
+         1,pass,0,500,,\n\
+         1,pass,1,400,,\n\
+         2,pass,,,,\n\
+         3,fail,0,520,20,\n\
+         3,fail,1,700,300,\n\
+         4,pass,0,480,-40,\n\
+         4,pass,1,760,60,\n"
+    );
+    let t = trend_reports(&runs);
+    let t = apply_jog_wait_budget(t, 750, &runs);
+    let t = apply_trend_jog_wait_delta(t, 100, &runs);
+    let t = apply_trend_jog_wait_drift(t, 300, &runs);
+    assert_eq!(
+        trend_csv(&runs, &t),
+        "run,verdict,bus,jog_worst_wait_us,delta_us,slo\n\
+         1,pass,0,500,,ok\n\
+         1,pass,1,400,,ok\n\
+         2,pass,,,,ok\n\
+         3,fail,0,520,20,ok\n\
+         3,fail,1,700,300,delta_breach\n\
+         4,pass,0,480,-40,ok\n\
+         4,pass,1,760,60,over_budget;drift_breach\n"
+    );
+    let mut odd = report("pass", "pass", Some("[1]"));
+    odd["verdict"] = serde_json::json!(r#"a,"b"#);
+    let odd = [odd];
+    assert!(trend_csv(&odd, &trend_reports(&odd)).contains("1,\"a,\"\"b\",0,1,,\n"));
+}

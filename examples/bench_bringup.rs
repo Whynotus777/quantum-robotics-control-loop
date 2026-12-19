@@ -37,6 +37,17 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --csv only renders a --trend; --json and --csv cannot both choose the output format.
+    if args.iter().any(|a| a == "--csv") {
+        if !args.iter().any(|a| a == "--trend") {
+            eprintln!("bench_bringup: --csv needs --trend");
+            std::process::exit(2);
+        }
+        if args.iter().any(|a| a == "--json") {
+            eprintln!("bench_bringup: --json and --csv cannot be combined");
+            std::process::exit(2);
+        }
+    }
     let flag = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -325,6 +336,7 @@ fn main() {
                     && *a != "--max-jog-wait-delta-us"
                     && *a != "--max-jog-wait-drift-us"
                     && *a != "--last"
+                    && *a != "--csv"
                     && Some(*a) != budget_value
                     && Some(*a) != delta_value
                     && Some(*a) != drift_value
@@ -383,7 +395,9 @@ fn main() {
             Some(_) => quantum_control_core::bench::mark_trend_window(t, total),
             None => t,
         };
-        if args.iter().any(|a| a == "--json") {
+        if args.iter().any(|a| a == "--csv") {
+            print!("{}", quantum_control_core::bench::trend_csv(&reports, &t));
+        } else if args.iter().any(|a| a == "--json") {
             println!("{t}");
         } else {
             print!("{}", quantum_control_core::bench::render_trend(&t));
