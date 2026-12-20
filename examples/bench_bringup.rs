@@ -686,6 +686,70 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // --trend or --diff rejects an unknown --option by name instead of failing as "cannot read" or a usage error, unless that argument names an existing file or directory; --summary keeps its own check, and valid invocations are unchanged.
+    if !args.iter().any(|a| a == "--summary" || a == "--can") {
+        if let Some(mode) = ["--diff", "--trend"]
+            .into_iter()
+            .find(|m| args.iter().any(|a| a == m))
+        {
+            const KNOWN_FLAGS: [&str; 46] = [
+                "--amax",
+                "--bus",
+                "--can",
+                "--count",
+                "--csv",
+                "--diff",
+                "--endpoints",
+                "--exclude",
+                "--fail-on-empty",
+                "--failed-count",
+                "--feedback",
+                "--first",
+                "--jmax",
+                "--json",
+                "--last",
+                "--latest-name",
+                "--layout",
+                "--match",
+                "--max-fail-rate",
+                "--max-failed",
+                "--max-jog-wait-delta-us",
+                "--max-jog-wait-drift-us",
+                "--max-jog-wait-us",
+                "--max-wait-us",
+                "--min-reports",
+                "--min-wait-us",
+                "--names",
+                "--nm-per-amp",
+                "--no-header",
+                "--only-failed",
+                "--only-passed",
+                "--out",
+                "--p95-wait-us",
+                "--passed-count",
+                "--quiet",
+                "--reverse",
+                "--search-first",
+                "--sort",
+                "--summary",
+                "--target",
+                "--timing",
+                "--top",
+                "--trend",
+                "--vmax",
+                "--worst-name",
+                "--yes",
+            ];
+            if let Some(unknown) = args.iter().skip(1).find(|a| {
+                a.starts_with("--")
+                    && !KNOWN_FLAGS.contains(&a.as_str())
+                    && !std::path::Path::new(a.as_str()).exists()
+            }) {
+                eprintln!("bench_bringup: unknown option {unknown:?} for {mode}");
+                std::process::exit(2);
+            }
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()

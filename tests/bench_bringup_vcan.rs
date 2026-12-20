@@ -9968,3 +9968,178 @@ fn an_unknown_option_on_summary_exits_two_instead_of_being_ignored() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn an_unknown_option_on_trend_or_diff_exits_two_and_names_the_option() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_unknown_trend_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Valid --trend and --diff invocations keep their exit codes and never report an unknown option.
+    for (case, code) in [
+        (&["--trend", "."][..], 1),
+        (&["--trend", "."][..], 1),
+        (&["--trend", ".", "--json"], 1),
+        (&["--trend", ".", "--csv", "--no-header"], 1),
+        (&["--trend", ".", "--bus", "vcan1"], 1),
+        (&["--trend", ".", "--last", "2", "--only-failed"], 1),
+        (&["--trend", ".", "--only-passed", "--reverse"], 0),
+        (
+            &["--trend", ".", "--min-wait-us", "1", "--max-wait-us", "999"],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "a",
+                "--exclude",
+                "beta",
+                "--first",
+                "2",
+            ],
+            0,
+        ),
+        (&["--trend", ".", "--count"], 1),
+        (&["--trend", ".", "--names"], 1),
+        (&["--trend", ".", "--failed-count"], 1),
+        (&["--trend", ".", "--passed-count"], 1),
+        (&["--trend", ".", "--p95-wait-us"], 1),
+        (&["--trend", ".", "--worst-name"], 1),
+        (&["--trend", ".", "--latest-name"], 1),
+        (&["--trend", ".", "--max-failed", "1"], 0),
+        (&["--trend", ".", "--max-fail-rate", "40"], 0),
+        (
+            &["--trend", ".", "--min-reports", "2", "--fail-on-empty"],
+            1,
+        ),
+        (&["--trend", ".", "--quiet"], 1),
+        (&["--trend", ".", "--max-jog-wait-us", "1000"], 1),
+        (
+            &[
+                "--trend",
+                ".",
+                "--max-jog-wait-delta-us",
+                "1000",
+                "--max-jog-wait-drift-us",
+                "1000",
+            ],
+            1,
+        ),
+        (&["--trend", ".", "--out", "known.txt"], 1),
+        (
+            &["--trend", "01-alpha.json", "02-beta.json", "03-alpha.json"],
+            1,
+        ),
+        (&["--diff", "."], 0),
+        (&["--diff", ".", "--json", "--bus", "0"], 0),
+        (&["--diff", ".", "--csv", "--out", "known.csv"], 0),
+        (&["--diff", ".", "--max-jog-wait-us", "1000"], 0),
+        (&["--diff", ".", "--max-jog-wait-delta-us", "1000"], 0),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+        (&["--diff", ".", "03-alpha.json", "--json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+        assert!(!err.contains("unknown option"), "{case:?}: {err}");
+    }
+
+    // A misspelled option exits 2, prints nothing, and names the option and the mode.
+    for (bad, option, mode) in [
+        (&["--trend", ".", "--cout"][..], "--cout", "--trend"),
+        (
+            &["--trend", ".", "--only-failled"],
+            "--only-failled",
+            "--trend",
+        ),
+        (&["--trend", "01-alpha.json", "--cout"], "--cout", "--trend"),
+        (
+            &["--trend", "01-alpha.json", "02-beta.json", "--nmaes"],
+            "--nmaes",
+            "--trend",
+        ),
+        (
+            &["--trend", ".", "--match", "alpha", "--lastt", "2"],
+            "--lastt",
+            "--trend",
+        ),
+        (&["--diff", ".", "--jsno"], "--jsno", "--diff"),
+        (&["--diff", ".", "--cout"], "--cout", "--diff"),
+        (
+            &["--diff", "01-alpha.json", "02-beta.json", "--cout"],
+            "--cout",
+            "--diff",
+        ),
+        (
+            &["--diff", ".", "03-alpha.json", "--buus", "0"],
+            "--buus",
+            "--diff",
+        ),
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.contains(&format!("unknown option {option:?} for {mode}")),
+            "{bad:?}: {err}"
+        );
+    }
+
+    // Known options that --trend or --diff reject keep their own messages.
+    for (case, message) in [
+        (
+            &["--trend", ".", "--top", "1"][..],
+            "--top needs --summary DIR",
+        ),
+        (
+            &["--trend", ".", "--sort", "name"],
+            "--sort needs --summary DIR",
+        ),
+        (
+            &["--diff", ".", "--match", "alpha"],
+            "--match needs --summary DIR or --trend DIR",
+        ),
+        (
+            &["--diff", ".", "--quiet"],
+            "--quiet needs --summary DIR or --trend DIR",
+        ),
+    ] {
+        let (_, err, code) = run(case);
+        assert_eq!(code, Some(2), "{case:?}: {err}");
+        assert!(err.contains(message), "{case:?}: {err}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
