@@ -18,6 +18,17 @@ use quantum_control_core::trajectory::JointLimits;
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
 // A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
 // A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+// A stage name has no leading or trailing whitespace; a padded one such as " commission" did not match its stage, so the commission jog waits were dropped, so offline --summary, --trend and --diff reject it by file name and index.
+fn padded_stage_name(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter().position(|e| {
+            e.get("stage")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| !n.trim().is_empty() && n.trim() != n)
+        })
+    })
+}
+
 // A stage name is not blank; a whitespace-only one printed a blank stage name and dropped the commission jog waits, as an empty one did, so offline --summary, --trend and --diff reject it by file name and index.
 fn blank_stage_name(v: &serde_json::Value) -> Option<usize> {
     v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
@@ -215,6 +226,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = blank_stage_name(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} whose stage name is blank",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = padded_stage_name(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose stage name has leading or trailing whitespace",
                         f.display()
                     ));
                 }
@@ -1546,6 +1563,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has a stage at index {i} whose stage name is blank");
             std::process::exit(2);
         }
+        if let Some(i) = padded_stage_name(&report) {
+            eprintln!("bench_bringup: {path} has a stage at index {i} whose stage name has leading or trailing whitespace");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1636,6 +1657,9 @@ fn main() {
                 return Err(format!(
                     "{path} has a stage at index {i} whose stage name is blank"
                 ));
+            }
+            if let Some(i) = padded_stage_name(&v) {
+                return Err(format!("{path} has a stage at index {i} whose stage name has leading or trailing whitespace"));
             }
             Ok(v)
         };
@@ -2010,6 +2034,10 @@ fn main() {
                             errors.push(format!(
                                 "{path} has a stage at index {i} whose stage name is blank"
                             ));
+                            continue;
+                        }
+                        if let Some(i) = padded_stage_name(&v) {
+                            errors.push(format!("{path} has a stage at index {i} whose stage name has leading or trailing whitespace"));
                             continue;
                         }
                         report_names.push(path.to_string());
