@@ -80,10 +80,15 @@ fn jog_waits_on_skipped_commission(v: &serde_json::Value) -> Option<usize> {
 }
 
 // A stage detail and a stop_reason are single-line text; a control character such as a newline, tab or escape split the printed summary line or changed the terminal output, so offline --summary, --trend and --diff reject it by file name (and stage index).
+// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are not control characters but are mandatory line breaks, so they split a printed line as a newline does.
+fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn control_char_text(v: &serde_json::Value) -> Option<Option<usize>> {
     if v.get("stop_reason")
         .and_then(|r| r.as_str())
-        .is_some_and(|r| r.chars().any(char::is_control))
+        .is_some_and(|r| r.chars().any(breaks_line))
     {
         return Some(None);
     }
@@ -93,7 +98,7 @@ fn control_char_text(v: &serde_json::Value) -> Option<Option<usize>> {
             a.iter().position(|e| {
                 e.get("detail")
                     .and_then(|d| d.as_str())
-                    .is_some_and(|d| d.chars().any(char::is_control))
+                    .is_some_and(|d| d.chars().any(breaks_line))
             })
         })
         .map(Some)
