@@ -502,7 +502,15 @@ pub fn apply_diff_jog_wait_budget(
 /// Summarizes saved control.bench_bringup/1 reports offline, in the order given (the last is the latest): run counts and pass rate, each stage's pass, fail and skipped counts with its median and max duration over the runs that reached it, and per bus the jog_worst_wait_us samples, min, max and latest over the runs that recorded it (older reports without it are ignored).
 pub fn trend_reports(reports: &[serde_json::Value]) -> serde_json::Value {
     use serde_json::json;
-    let round1 = |x: f64| (x * 10.0).round() / 10.0;
+    // Rounding multiplies by 10, which overflows to infinity for a finite ms above f64::MAX / 10; such a value is already whole, so it is kept as is instead of becoming null and printing as "- ms".
+    let round1 = |x: f64| {
+        let r = (x * 10.0).round() / 10.0;
+        if r.is_finite() || !x.is_finite() {
+            r
+        } else {
+            x
+        }
+    };
     let passed = reports.iter().filter(|r| r["verdict"] == "pass").count();
     let latest = reports
         .last()
@@ -537,7 +545,11 @@ pub fn trend_reports(reports: &[serde_json::Value]) -> serde_json::Value {
             let median = match ms.len() {
                 0 => None,
                 n if n % 2 == 1 => Some(ms[n / 2]),
-                n => Some((ms[n / 2 - 1] + ms[n / 2]) / 2.0),
+                // Two finite ms above f64::MAX / 2 overflow their sum, so the mean is taken as half of each instead.
+                n => Some(match ms[n / 2 - 1] + ms[n / 2] {
+                    sum if sum.is_finite() => sum / 2.0,
+                    _ => ms[n / 2 - 1] / 2.0 + ms[n / 2] / 2.0,
+                }),
             };
             json!({"stage": name, "pass": count("pass"), "fail": count("fail"), "skipped": count("skipped"),
                 "median_ms": median.map(round1), "max_ms": ms.last().map(|m| round1(*m))})

@@ -12744,3 +12744,70 @@ fn a_report_with_a_key_more_than_once_in_an_object_exits_two() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_trend_of_reports_with_a_very_large_finite_stage_ms_prints_it_as_a_finite_number() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_trend_huge_ms_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for name in ["01-huge.json", "02-huge.json"] {
+        std::fs::write(
+            dir.join(name),
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","ms":1e308,"detail":"bus 0: fine"}]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("03-normal.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // A normal stage time keeps its one-decimal formatting.
+    let (out, err, got) = run(&["--trend", "03-normal.json"]);
+    assert_eq!(got, Some(0), "{err}");
+    assert!(
+        out.contains("commission   pass 1 fail 0 skipped 0  median 600.0 ms max 600.0 ms"),
+        "{out}"
+    );
+
+    // A finite stage ms too large to multiply by 10 is printed as a finite number, not as "- ms".
+    for case in [
+        &["--trend", "01-huge.json"][..],
+        &["--trend", "01-huge.json", "02-huge.json"],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(0), "{case:?}: {err}");
+        assert!(!out.contains("median - ms"), "{case:?}: {out}");
+        assert!(
+            out.contains("10000000000000000") && out.contains(".0 ms"),
+            "{case:?}: {out}"
+        );
+    }
+    let (out, err, got) = run(&["--trend", "01-huge.json", "--json"]);
+    assert_eq!(got, Some(0), "{err}");
+    let trend: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(trend["stages"][0]["median_ms"], serde_json::json!(1e308));
+    assert_eq!(trend["stages"][0]["max_ms"], serde_json::json!(1e308));
+    std::fs::remove_dir_all(&base).unwrap();
+}
