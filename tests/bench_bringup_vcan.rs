@@ -10143,3 +10143,158 @@ fn an_unknown_option_on_trend_or_diff_exits_two_and_names_the_option() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn an_option_given_more_than_once_exits_two_instead_of_using_the_first() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_repeated_option_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Each option once, across all three offline modes, keeps its exit code.
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (
+            &[
+                "--summary",
+                ".",
+                "--bus",
+                "0",
+                "--match",
+                "a",
+                "--last",
+                "3",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            0,
+        ),
+        (
+            &["--summary", ".", "--max-failed", "5", "--out", "ok.txt"],
+            0,
+        ),
+        (&["--summary", "01-alpha.json", "--json"], 0),
+        (&["--trend", ".", "--bus", "1", "--last", "2", "--csv"], 1),
+        (&["--trend", ".", "--last", "2", "--reverse", "--names"], 1),
+        (&["--diff", ".", "--bus", "0", "--json"], 0),
+        (&["--diff", "01-alpha.json", "03-alpha.json", "--csv"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+        assert!(!err.contains("more than once"), "{case:?}: {err}");
+    }
+
+    // A repeated option exits 2, prints nothing, writes no --out file, and names the option and mode.
+    for (bad, option, mode) in [
+        (
+            &["--summary", ".", "--bus", "0", "--bus", "1"][..],
+            "--bus",
+            "--summary",
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--match", "beta"],
+            "--match",
+            "--summary",
+        ),
+        (
+            &["--summary", ".", "--out", "a.txt", "--out", "b.txt"],
+            "--out",
+            "--summary",
+        ),
+        (
+            &["--summary", ".", "--max-failed", "5", "--max-failed", "0"],
+            "--max-failed",
+            "--summary",
+        ),
+        (
+            &["--summary", ".", "--count", "--count"],
+            "--count",
+            "--summary",
+        ),
+        (
+            &["--summary", ".", "--summary", "."],
+            "--summary",
+            "--summary",
+        ),
+        (
+            &["--trend", ".", "--last", "2", "--last", "3"],
+            "--last",
+            "--trend",
+        ),
+        (
+            &["--trend", ".", "--bus", "0", "--bus", "1"],
+            "--bus",
+            "--trend",
+        ),
+        (
+            &["--trend", ".", "--count", "--count"],
+            "--count",
+            "--trend",
+        ),
+        (
+            &["--diff", ".", "--bus", "0", "--bus", "1"],
+            "--bus",
+            "--diff",
+        ),
+        (&["--diff", ".", "--json", "--json"], "--json", "--diff"),
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.contains(&format!("{option} given more than once for {mode}")),
+            "{bad:?}: {err}"
+        );
+    }
+    assert!(!dir.join("a.txt").exists() && !dir.join("b.txt").exists());
+
+    // An unknown option repeated is still reported as unknown.
+    let (_, err, code) = run(&["--summary", ".", "--only-failled", "--only-failled"]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("unknown option \"--only-failled\" for --summary"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}

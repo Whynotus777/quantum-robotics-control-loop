@@ -750,6 +750,25 @@ fn main() {
             }
         }
     }
+    // An offline --summary, --trend or --diff rejects an option given more than once, instead of silently using its first occurrence; unknown options are reported first, and valid invocations are unchanged.
+    if !args.iter().any(|a| a == "--can") {
+        if let Some(mode) = ["--summary", "--diff", "--trend"]
+            .into_iter()
+            .find(|m| args.iter().any(|a| a == m))
+        {
+            if let Some(repeated) = args.iter().skip(1).enumerate().find(|(i, a)| {
+                a.starts_with("--")
+                    && args[1..=i + 1].iter().filter(|b| *b == *a).count() > 1
+                    && (mode == "--summary" || std::fs::metadata(a.as_str()).is_err())
+            }) {
+                eprintln!(
+                    "bench_bringup: {} given more than once for {mode}",
+                    repeated.1
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
