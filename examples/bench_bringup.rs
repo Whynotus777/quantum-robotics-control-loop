@@ -189,6 +189,23 @@ fn bad_bus_iface_name(v: &serde_json::Value) -> Option<usize> {
         })
 }
 
+// A bus_ifaces entry names a Linux network interface, which the kernel's dev_valid_name limits to 1 to 15 bytes other than "/", ":" or whitespace, and not "." or ".."; a NUL cannot appear in its C string either. Such a name can never match a real bus, so offline --summary, --trend and --diff reject it by file name and index.
+fn invalid_bus_iface_name(v: &serde_json::Value) -> Option<usize> {
+    v.get("bus_ifaces")
+        .and_then(|b| b.as_array())
+        .and_then(|a| {
+            a.iter().position(|x| {
+                x.as_str().is_some_and(|n| {
+                    n.len() > 15
+                        || matches!(n, "." | "..")
+                        || n.chars().any(|c| {
+                            matches!(c, '/' | ':' | '\0') || c.is_ascii_whitespace() || c == '\u{b}'
+                        })
+                })
+            })
+        })
+}
+
 // A stop_reason string is not empty or blank; an empty one printed "stop reason" followed by nothing, unlike null, which prints "none", so offline --summary, --trend and --diff reject it by file name.
 fn blank_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
@@ -441,6 +458,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = bad_bus_iface_name(&v) {
                     return Err(format!(
                         "{} has bus_ifaces at index {i} that is empty, blank or padded with whitespace",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = invalid_bus_iface_name(&v) {
+                    return Err(format!(
+                        "{} has bus_ifaces at index {i} that is not a valid Linux interface name",
                         f.display()
                     ));
                 }
@@ -1856,6 +1879,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has bus_ifaces at index {i} that is empty, blank or padded with whitespace");
             std::process::exit(2);
         }
+        if let Some(i) = invalid_bus_iface_name(&report) {
+            eprintln!("bench_bringup: {path} has bus_ifaces at index {i} that is not a valid Linux interface name");
+            std::process::exit(2);
+        }
         if let Some(i) = duplicate_stage_name(&report) {
             eprintln!("bench_bringup: {path} has a stage at index {i} whose stage name repeats an earlier stage");
             std::process::exit(2);
@@ -2019,6 +2046,11 @@ fn main() {
             }
             if let Some(i) = bad_bus_iface_name(&v) {
                 return Err(format!("{path} has bus_ifaces at index {i} that is empty, blank or padded with whitespace"));
+            }
+            if let Some(i) = invalid_bus_iface_name(&v) {
+                return Err(format!(
+                    "{path} has bus_ifaces at index {i} that is not a valid Linux interface name"
+                ));
             }
             if let Some(i) = duplicate_stage_name(&v) {
                 return Err(format!(
@@ -2467,6 +2499,10 @@ fn main() {
                         }
                         if let Some(i) = bad_bus_iface_name(&v) {
                             errors.push(format!("{path} has bus_ifaces at index {i} that is empty, blank or padded with whitespace"));
+                            continue;
+                        }
+                        if let Some(i) = invalid_bus_iface_name(&v) {
+                            errors.push(format!("{path} has bus_ifaces at index {i} that is not a valid Linux interface name"));
                             continue;
                         }
                         if let Some(i) = duplicate_stage_name(&v) {
