@@ -44,6 +44,18 @@ fn empty_jog_waits(v: &serde_json::Value) -> Option<usize> {
     })
 }
 
+// Only the commission stage records jog_worst_wait_us; on any other stage it was silently dropped from --summary, --trend and --diff, so the offline readers reject it by file name and index.
+fn jog_waits_off_commission(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter().position(|e| {
+            e.get("jog_worst_wait_us").is_some()
+                && e.get("stage")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| n != "commission")
+        })
+    })
+}
+
 fn padded_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
         .and_then(|r| r.as_str())
@@ -369,6 +381,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = empty_jog_waits(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} whose jog_worst_wait_us is empty",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = jog_waits_off_commission(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission",
                         f.display()
                     ));
                 }
@@ -1740,6 +1758,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if let Some(i) = jog_waits_off_commission(&report) {
+            eprintln!(
+                "bench_bringup: {path} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission"
+            );
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1866,6 +1890,11 @@ fn main() {
             if let Some(i) = empty_jog_waits(&v) {
                 return Err(format!(
                     "{path} has a stage at index {i} whose jog_worst_wait_us is empty"
+                ));
+            }
+            if let Some(i) = jog_waits_off_commission(&v) {
+                return Err(format!(
+                    "{path} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission"
                 ));
             }
             Ok(v)
@@ -2282,6 +2311,12 @@ fn main() {
                         if let Some(i) = empty_jog_waits(&v) {
                             errors.push(format!(
                                 "{path} has a stage at index {i} whose jog_worst_wait_us is empty"
+                            ));
+                            continue;
+                        }
+                        if let Some(i) = jog_waits_off_commission(&v) {
+                            errors.push(format!(
+                                "{path} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission"
                             ));
                             continue;
                         }
