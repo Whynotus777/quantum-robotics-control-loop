@@ -18,6 +18,17 @@ use quantum_control_core::trajectory::JointLimits;
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
 // A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
 // A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+// A stage status is "pass", "fail" or "skipped"; any other string was printed as is, and --trend counted that stage as neither, so offline --summary, --trend and --diff reject it by file name and index.
+fn unknown_stage_status(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter().position(|e| {
+            e.get("status")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !matches!(s, "pass" | "fail" | "skipped"))
+        })
+    })
+}
+
 // A stage's detail, when present, is a string; any other value was dropped from the summary line, as if the stage had no detail, so offline --summary, --trend and --diff reject it by file name and index.
 fn bad_stage_detail(v: &serde_json::Value) -> Option<usize> {
     v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
@@ -167,6 +178,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = bad_stage_detail(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} whose detail is not a string",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = unknown_stage_status(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose status is not \"pass\", \"fail\" or \"skipped\"",
                         f.display()
                     ));
                 }
@@ -1486,6 +1503,10 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if let Some(i) = unknown_stage_status(&report) {
+            eprintln!("bench_bringup: {path} has a stage at index {i} whose status is not \"pass\", \"fail\" or \"skipped\"");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1561,6 +1582,11 @@ fn main() {
                 return Err(format!(
                     "{path} has a stage at index {i} whose detail is not a string"
                 ));
+            }
+            if let Some(i) = unknown_stage_status(&v) {
+                return Err(
+                    format!("{path} has a stage at index {i} whose status is not \"pass\", \"fail\" or \"skipped\""),
+                );
             }
             Ok(v)
         };
@@ -1919,6 +1945,10 @@ fn main() {
                             errors.push(format!(
                                 "{path} has a stage at index {i} whose detail is not a string"
                             ));
+                            continue;
+                        }
+                        if let Some(i) = unknown_stage_status(&v) {
+                            errors.push(format!("{path} has a stage at index {i} whose status is not \"pass\", \"fail\" or \"skipped\""));
                             continue;
                         }
                         report_names.push(path.to_string());
