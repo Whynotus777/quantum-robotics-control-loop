@@ -83,6 +83,7 @@ fn jog_waits_on_skipped_commission(v: &serde_json::Value) -> Option<usize> {
 // U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are not control characters but are mandatory line breaks, so they split a printed line as a newline does.
 // The bidi overrides and isolates U+202A..U+202E and U+2066..U+2069 reorder the text printed after them, so a detail can show a different outcome than it records.
 // Invisible format characters such as zero-width space, BOM, soft hyphen and word joiner hide inside a detail or stop_reason, so two texts that look the same compare and print differently.
+// The deprecated format characters U+206A..U+206F (inhibit symmetric swapping, digit shapes) are invisible too, and bus_ifaces already rejects them.
 fn breaks_line(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -90,7 +91,7 @@ fn breaks_line(c: char) -> bool {
             '\u{2028}'
                 | '\u{2029}'
                 | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2066}'..='\u{206f}'
                 | '\u{ad}'
                 | '\u{61c}'
                 | '\u{200b}'..='\u{200f}'
