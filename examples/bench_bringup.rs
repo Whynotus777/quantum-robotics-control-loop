@@ -68,6 +68,17 @@ fn jog_waits_beyond_bus_ifaces(v: &serde_json::Value) -> Option<usize> {
     })
 }
 
+// A skipped commission stage never ran, so it records no jog_worst_wait_us; waits on it were printed and counted by a jog-wait budget as if the buses had jogged. Offline --summary, --trend and --diff reject it by file name and index.
+fn jog_waits_on_skipped_commission(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter().position(|e| {
+            e.get("jog_worst_wait_us").is_some()
+                && e.get("stage").and_then(|n| n.as_str()) == Some("commission")
+                && e.get("status").and_then(|s| s.as_str()) == Some("skipped")
+        })
+    })
+}
+
 // A stage detail and a stop_reason are single-line text; a control character such as a newline, tab or escape split the printed summary line or changed the terminal output, so offline --summary, --trend and --diff reject it by file name (and stage index).
 fn control_char_text(v: &serde_json::Value) -> Option<Option<usize>> {
     if v.get("stop_reason")
@@ -472,6 +483,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = jog_waits_beyond_bus_ifaces(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} whose jog_worst_wait_us lists more buses than bus_ifaces",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = jog_waits_on_skipped_commission(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose jog_worst_wait_us is on a skipped commission stage",
                         f.display()
                     ));
                 }
@@ -1875,6 +1892,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if let Some(i) = jog_waits_on_skipped_commission(&report) {
+            eprintln!(
+                "bench_bringup: {path} has a stage at index {i} whose jog_worst_wait_us is on a skipped commission stage"
+            );
+            std::process::exit(2);
+        }
         match control_char_text(&report) {
             Some(None) => {
                 eprintln!(
@@ -2030,6 +2053,11 @@ fn main() {
             if let Some(i) = jog_waits_beyond_bus_ifaces(&v) {
                 return Err(format!(
                     "{path} has a stage at index {i} whose jog_worst_wait_us lists more buses than bus_ifaces"
+                ));
+            }
+            if let Some(i) = jog_waits_on_skipped_commission(&v) {
+                return Err(format!(
+                    "{path} has a stage at index {i} whose jog_worst_wait_us is on a skipped commission stage"
                 ));
             }
             match control_char_text(&v) {
@@ -2476,6 +2504,12 @@ fn main() {
                         if let Some(i) = jog_waits_beyond_bus_ifaces(&v) {
                             errors.push(format!(
                                 "{path} has a stage at index {i} whose jog_worst_wait_us lists more buses than bus_ifaces"
+                            ));
+                            continue;
+                        }
+                        if let Some(i) = jog_waits_on_skipped_commission(&v) {
+                            errors.push(format!(
+                                "{path} has a stage at index {i} whose jog_worst_wait_us is on a skipped commission stage"
                             ));
                             continue;
                         }
