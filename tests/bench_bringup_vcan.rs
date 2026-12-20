@@ -12880,3 +12880,75 @@ fn a_diff_with_a_very_large_finite_stage_ms_prints_the_delta_as_a_finite_number(
     );
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// bench_bringup text output prints a stage ms of -0.0 (or -0) as 0.0, not -0.0: the --summary stage line, the --trend median and max, and the --diff ms delta, which exits 0; positive values and negative deltas keep their sign and one decimal.
+#[test]
+fn a_stage_ms_of_negative_zero_prints_as_zero_in_text() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_neg_zero_ms_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, ms) in [
+        ("01-negzero.json", "-0.0"),
+        ("02-negzero-int.json", "-0"),
+        ("03-zero.json", "0.0"),
+        ("04-normal.json", "600.0"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{{"stage":"commission","status":"pass","ms":{ms},"detail":"bus 0: fine"}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // A negative zero duration is accepted and printed as 0.0 in the summary, trend and diff.
+    for file in ["01-negzero.json", "02-negzero-int.json"] {
+        let (out, err, got) = run(&["--summary", file]);
+        assert_eq!(got, Some(0), "{file}: {err}");
+        assert!(
+            out.contains(" 0.0 ms") && !out.contains("-0.0 ms"),
+            "{file}: {out}"
+        );
+        let (out, err, got) = run(&["--trend", file]);
+        assert_eq!(got, Some(0), "{file}: {err}");
+        assert!(
+            out.contains("median 0.0 ms max 0.0 ms") && !out.contains("-0.0"),
+            "{file}: {out}"
+        );
+        let (out, err, got) = run(&["--diff", "03-zero.json", file]);
+        assert_eq!(got, Some(0), "{file}: {err}");
+        assert!(
+            out.contains("(unchanged) +0.0 ms") && !out.contains("-0.0 ms"),
+            "{file}: {out}"
+        );
+    }
+
+    // Positive times and a negative delta keep their sign and one decimal.
+    let (out, err, got) = run(&["--summary", "04-normal.json"]);
+    assert_eq!(got, Some(0), "{err}");
+    assert!(out.contains("600.0 ms"), "{out}");
+    let (out, err, got) = run(&["--diff", "04-normal.json", "03-zero.json"]);
+    assert_eq!(got, Some(0), "{err}");
+    assert!(out.contains("-600.0 ms"), "{out}");
+    std::fs::remove_dir_all(&base).unwrap();
+}

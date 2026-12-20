@@ -208,7 +208,8 @@ pub fn format_summary_bus(report: &serde_json::Value, bus: Option<usize>) -> Str
             "{:<12} {:<8} {:>8.1} ms  {}",
             name,
             s["status"].as_str().unwrap_or("?"),
-            s["ms"].as_f64().unwrap_or(0.0),
+            // Adding 0.0 turns a -0.0 ms into 0.0, so a zero duration is not printed as "-0.0 ms".
+            s["ms"].as_f64().unwrap_or(0.0) + 0.0,
             s["detail"].as_str().unwrap_or("")
         );
         if let ("commission", Some(w)) = (name, &waits) {
@@ -436,7 +437,7 @@ pub fn render_diff(d: &serde_json::Value) -> String {
             s["before"].as_str().unwrap_or("?"),
             s["after"].as_str().unwrap_or("?"),
             s["change"].as_str().unwrap_or("?"),
-            s["ms_delta"].as_f64().unwrap_or(0.0)
+            s["ms_delta"].as_f64().unwrap_or(0.0) + 0.0
         );
     }
     for w in d["jog_worst_wait_us_delta"]
@@ -592,7 +593,7 @@ pub fn trend_reports(reports: &[serde_json::Value]) -> serde_json::Value {
 pub fn render_trend(t: &serde_json::Value) -> String {
     let ms = |v: &serde_json::Value| {
         v.as_f64()
-            .map_or("- ms".to_string(), |m| format!("{m:.1} ms"))
+            .map_or("- ms".to_string(), |m| format!("{:.1} ms", m + 0.0))
     };
     let mut out = match t["total_runs"].as_u64() {
         Some(total) => format!("window: last {} of {total} runs\n", t["run_count"]),
