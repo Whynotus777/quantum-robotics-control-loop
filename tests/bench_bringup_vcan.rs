@@ -10807,3 +10807,88 @@ fn a_report_with_a_stages_entry_that_is_not_an_object_exits_two_instead_of_rende
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_report_whose_jog_worst_wait_is_not_an_array_of_microseconds_exits_two_instead_of_dropping_the_waits(
+) {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_bad_jog_waits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Reports with integer jog waits, and a legacy report without them, keep their exit codes.
+    std::fs::write(
+        dir.join("05-legacy.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (
+            &["--summary", "05-legacy.json", "--max-jog-wait-us", "1"],
+            0,
+        ),
+        (&["--summary", ".", "--max-jog-wait-us", "1000"], 1),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // jog_worst_wait_us that is not an array of microseconds exits 2, prints nothing, and names the file.
+    std::fs::write(
+        dir.join("04-bad.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[5000,"x"]}]}"#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "04-bad.json", "--max-jog-wait-us", "1"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "04-bad.json"],
+        &["--diff", "01-alpha.json", "04-bad.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains("04-bad.json has jog_worst_wait_us that is not an array of microseconds"),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
