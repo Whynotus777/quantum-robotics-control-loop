@@ -817,6 +817,44 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // An offline --out refuses to overwrite a saved report it reads (the file itself, a report in a directory operand, or the same file via ./ or a symlink), which silently destroyed that report.
+    if let Some(out) = out_path
+        .as_ref()
+        .filter(|_| !args.iter().any(|a| a == "--can"))
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(target) = std::fs::metadata(out) {
+            let same = |p: &std::path::Path| {
+                std::fs::metadata(p)
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (target.dev(), target.ino()))
+            };
+            let hit = args
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(j, _)| Some(*j) != out_at.map(|o| o + 1))
+                .map(|(_, a)| a)
+                .find_map(|a| {
+                    let p = std::path::Path::new(a);
+                    if p.is_dir() {
+                        reports_in(a)
+                            .ok()?
+                            .into_iter()
+                            .map(|(f, _)| f)
+                            .find(|f| same(f))
+                    } else {
+                        (p.is_file() && same(p)).then(|| p.to_path_buf())
+                    }
+                });
+            if let Some(report) = hit {
+                eprintln!(
+                    "bench_bringup: --out {out} would overwrite the saved report {}",
+                    report.display()
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()

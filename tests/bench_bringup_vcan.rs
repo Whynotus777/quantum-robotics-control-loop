@@ -10390,3 +10390,101 @@ fn a_stray_argument_beside_the_summary_path_exits_two_instead_of_being_ignored()
     assert!(!dir.join("extra").exists());
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn an_out_path_that_is_a_saved_report_exits_two_and_leaves_the_report_unchanged() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_out_report_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let saved = || {
+        ["01-alpha.json", "02-beta.json", "03-alpha.json"]
+            .map(|n| std::fs::read_to_string(dir.join(n)).unwrap())
+    };
+    let before = saved();
+
+    // --out to a new file, or again to an earlier --out file, keeps its exit code.
+    for (case, code) in [
+        (&["--summary", ".", "--out", "s.txt"][..], 1),
+        (&["--summary", ".", "--out", "s.txt"], 1),
+        (&["--trend", ".", "--json", "--out", "t.txt"], 1),
+        (
+            &["--diff", "01-alpha.json", "02-beta.json", "--out", "d.txt"],
+            1,
+        ),
+        (&["--summary", "01-alpha.json", "--out", "f.txt"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+    assert_eq!(saved(), before);
+
+    // --out naming a report it reads exits 2, prints nothing, names the report, and leaves every report as it was.
+    for case in [
+        &["--summary", ".", "--out", "01-alpha.json"][..],
+        &["--summary", ".", "--out", "./02-beta.json", "--quiet"],
+        &[
+            "--summary",
+            "01-alpha.json",
+            "--json",
+            "--out",
+            "01-alpha.json",
+        ],
+        &["--trend", ".", "--out", "03-alpha.json"],
+        &[
+            "--trend",
+            "01-alpha.json",
+            "02-beta.json",
+            "--out",
+            "02-beta.json",
+        ],
+        &["--diff", ".", "--out", "02-beta.json"],
+        &[
+            "--diff",
+            "01-alpha.json",
+            "03-alpha.json",
+            "--out",
+            "01-alpha.json",
+        ],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains("would overwrite the saved report"),
+            "{case:?}: {err}"
+        );
+        assert_eq!(saved(), before, "{case:?}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
