@@ -56,6 +56,26 @@ fn jog_waits_off_commission(v: &serde_json::Value) -> Option<usize> {
     })
 }
 
+// A stage detail and a stop_reason are single-line text; a control character such as a newline, tab or escape split the printed summary line or changed the terminal output, so offline --summary, --trend and --diff reject it by file name (and stage index).
+fn control_char_text(v: &serde_json::Value) -> Option<Option<usize>> {
+    if v.get("stop_reason")
+        .and_then(|r| r.as_str())
+        .is_some_and(|r| r.chars().any(char::is_control))
+    {
+        return Some(None);
+    }
+    v.get("stages")
+        .and_then(|s| s.as_array())
+        .and_then(|a| {
+            a.iter().position(|e| {
+                e.get("detail")
+                    .and_then(|d| d.as_str())
+                    .is_some_and(|d| d.chars().any(char::is_control))
+            })
+        })
+        .map(Some)
+}
+
 fn padded_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
         .and_then(|r| r.as_str())
@@ -389,6 +409,21 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                         "{} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission",
                         f.display()
                     ));
+                }
+                match control_char_text(&v) {
+                    Some(None) => {
+                        return Err(format!(
+                            "{} has stop_reason that contains a control character",
+                            f.display()
+                        ));
+                    }
+                    Some(Some(i)) => {
+                        return Err(format!(
+                            "{} has a stage at index {i} whose detail contains a control character",
+                            f.display()
+                        ));
+                    }
+                    None => {}
                 }
                 reports.push((f, v));
             }
@@ -1764,6 +1799,21 @@ fn main() {
             );
             std::process::exit(2);
         }
+        match control_char_text(&report) {
+            Some(None) => {
+                eprintln!(
+                    "bench_bringup: {path} has stop_reason that contains a control character"
+                );
+                std::process::exit(2);
+            }
+            Some(Some(i)) => {
+                eprintln!(
+                    "bench_bringup: {path} has a stage at index {i} whose detail contains a control character"
+                );
+                std::process::exit(2);
+            }
+            None => {}
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1896,6 +1946,19 @@ fn main() {
                 return Err(format!(
                     "{path} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission"
                 ));
+            }
+            match control_char_text(&v) {
+                Some(None) => {
+                    return Err(format!(
+                        "{path} has stop_reason that contains a control character"
+                    ));
+                }
+                Some(Some(i)) => {
+                    return Err(format!(
+                        "{path} has a stage at index {i} whose detail contains a control character"
+                    ));
+                }
+                None => {}
             }
             Ok(v)
         };
@@ -2319,6 +2382,21 @@ fn main() {
                                 "{path} has a stage at index {i} whose jog_worst_wait_us is on a stage other than commission"
                             ));
                             continue;
+                        }
+                        match control_char_text(&v) {
+                            Some(None) => {
+                                errors.push(format!(
+                                    "{path} has stop_reason that contains a control character"
+                                ));
+                                continue;
+                            }
+                            Some(Some(i)) => {
+                                errors.push(format!(
+                                    "{path} has a stage at index {i} whose detail contains a control character"
+                                ));
+                                continue;
+                            }
+                            None => {}
                         }
                         report_names.push(path.to_string());
                         reports.push(v);
