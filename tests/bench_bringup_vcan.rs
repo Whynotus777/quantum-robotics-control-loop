@@ -12811,3 +12811,72 @@ fn a_trend_of_reports_with_a_very_large_finite_stage_ms_prints_it_as_a_finite_nu
     assert_eq!(trend["stages"][0]["max_ms"], serde_json::json!(1e308));
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_diff_with_a_very_large_finite_stage_ms_prints_the_delta_as_a_finite_number() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_diff_huge_ms_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, ms) in [
+        ("01-normal.json", "600.0"),
+        ("02-later.json", "650.5"),
+        ("03-huge.json", "1e308"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{{"stage":"commission","status":"pass","ms":{ms},"detail":"bus 0: fine"}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Normal stage times keep their one-decimal delta.
+    let (out, err, got) = run(&["--diff", "01-normal.json", "02-later.json"]);
+    assert_eq!(got, Some(0), "{err}");
+    assert!(
+        out.contains("commission   pass -> pass (unchanged) +50.5 ms"),
+        "{out}"
+    );
+
+    // A finite delta too large to multiply by 10 is printed as a finite number, not as +0.0 ms.
+    let (out, err, got) = run(&["--diff", "01-normal.json", "03-huge.json"]);
+    assert_eq!(got, Some(0), "{err}");
+    assert!(
+        !out.contains("(unchanged) +0.0 ms"),
+        "huge delta printed as zero: {out}"
+    );
+    assert!(out.contains("(unchanged) +10000000000000000"), "{out}");
+    let (out, err, got) = run(&["--diff", "03-huge.json", "01-normal.json"]);
+    assert_eq!(got, Some(0), "{err}");
+    assert!(out.contains("(unchanged) -10000000000000000"), "{out}");
+    let (out, err, got) = run(&["--diff", "01-normal.json", "03-huge.json", "--json"]);
+    assert_eq!(got, Some(0), "{err}");
+    let diff: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        diff["stages"][0]["ms_delta"]
+            .as_f64()
+            .is_some_and(|d| d > 1e307),
+        "{diff}"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}

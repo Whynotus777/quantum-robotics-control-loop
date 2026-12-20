@@ -361,6 +361,14 @@ pub fn summary_csv_bus(
     out
 }
 
+/// A diff's stage ms delta rounded to one decimal; rounding multiplies by 10, which overflows to infinity when a finite delta is above f64::MAX / 10, so such a delta, already whole, is kept as is instead of becoming null and printing as +0.0 ms.
+fn rounded_delta(d: f64) -> f64 {
+    match (d * 10.0).round() / 10.0 {
+        r if r.is_finite() || !d.is_finite() => r,
+        _ => d,
+    }
+}
+
 /// Compares two control.bench_bringup/1 reports offline: the verdict transition, each stage's status transition and duration delta, and per-bus jog_worst_wait_us deltas for buses present in both (empty when either report predates the field). 'regressed' is true when a passing run now fails or a stage that passed before no longer passes.
 pub fn diff_reports(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
     use serde_json::json;
@@ -386,7 +394,9 @@ pub fn diff_reports(before: &serde_json::Value, after: &serde_json::Value) -> se
             "before": b["status"],
             "after": a["status"],
             "change": if pb && !pa { "regressed" } else if !pb && pa { "improved" } else { "unchanged" },
-            "ms_delta": ((a["ms"].as_f64().unwrap_or(0.0) - b["ms"].as_f64().unwrap_or(0.0)) * 10.0).round() / 10.0,
+            "ms_delta": rounded_delta(
+                a["ms"].as_f64().unwrap_or(0.0) - b["ms"].as_f64().unwrap_or(0.0),
+            ),
         }));
     }
     let jog_worst_wait_us_delta: Vec<serde_json::Value> = match (jog_worst_wait_us(before), jog_worst_wait_us(after)) {
