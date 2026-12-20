@@ -12,6 +12,19 @@ use quantum_control_core::trajectory::JointLimits;
 
 /// The control.bench_bringup/1 reports among a directory's .json files, in sorted filename order, each with its path; files that are not such reports are skipped.
 // A saved report's verdict is "pass" or "fail"; any other value was read as a failure and printed as is, so offline --summary, --trend and --diff reject it by file name.
+// A saved report's stages, when present, is an array; any other value rendered as a report with no stages, so offline --summary, --trend and --diff reject it by file name.
+fn bad_stages(v: &serde_json::Value) -> Option<String> {
+    match v.get("stages") {
+        Some(x) if !x.is_array() => Some(match x {
+            serde_json::Value::Null => "null".to_string(),
+            serde_json::Value::Object(_) => "an object".to_string(),
+            serde_json::Value::String(_) => "a string".to_string(),
+            _ => "a number or boolean".to_string(),
+        }),
+        _ => None,
+    }
+}
+
 fn bad_verdict(v: &serde_json::Value) -> Option<String> {
     match v.get("verdict") {
         None => None,
@@ -38,6 +51,9 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                         "{} has verdict {bad}, not \"pass\" or \"fail\"",
                         f.display()
                     ));
+                }
+                if let Some(bad) = bad_stages(&v) {
+                    return Err(format!("{} has stages {bad}, not an array", f.display()));
                 }
                 reports.push((f, v));
             }
@@ -1311,6 +1327,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has verdict {bad}, not \"pass\" or \"fail\"");
             std::process::exit(2);
         }
+        if let Some(bad) = bad_stages(&report) {
+            eprintln!("bench_bringup: {path} has stages {bad}, not an array");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1345,6 +1365,9 @@ fn main() {
                 return Err(format!(
                     "{path} has verdict {bad}, not \"pass\" or \"fail\""
                 ));
+            }
+            if let Some(bad) = bad_stages(&v) {
+                return Err(format!("{path} has stages {bad}, not an array"));
             }
             Ok(v)
         };
@@ -1655,6 +1678,10 @@ fn main() {
                             errors.push(format!(
                                 "{path} has verdict {bad}, not \"pass\" or \"fail\""
                             ));
+                            continue;
+                        }
+                        if let Some(bad) = bad_stages(&v) {
+                            errors.push(format!("{path} has stages {bad}, not an array"));
                             continue;
                         }
                         report_names.push(path.to_string());
