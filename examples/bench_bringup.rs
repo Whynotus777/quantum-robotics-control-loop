@@ -17,6 +17,14 @@ use quantum_control_core::trajectory::JointLimits;
 // A stage's jog_worst_wait_us, when present, is an array of non-negative integer microseconds; any other value dropped the waits, so a jog-wait budget read "no bus exceeded" and passed. Offline --summary, --trend and --diff reject it by file name.
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
 // A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+// A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+fn bad_stage_status(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter()
+            .position(|e| !e.get("status").is_some_and(|n| n.is_string()))
+    })
+}
+
 fn bad_stage_name(v: &serde_json::Value) -> Option<usize> {
     v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
         a.iter()
@@ -111,6 +119,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = bad_stage_name(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} with no stage name",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = bad_stage_status(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} with no status",
                         f.display()
                     ));
                 }
@@ -1412,6 +1426,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has a stage at index {i} with no stage name");
             std::process::exit(2);
         }
+        if let Some(i) = bad_stage_status(&report) {
+            eprintln!("bench_bringup: {path} has a stage at index {i} with no status");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1469,6 +1487,9 @@ fn main() {
                 return Err(format!(
                     "{path} has a stage at index {i} with no stage name"
                 ));
+            }
+            if let Some(i) = bad_stage_status(&v) {
+                return Err(format!("{path} has a stage at index {i} with no status"));
             }
             Ok(v)
         };
@@ -1807,6 +1828,10 @@ fn main() {
                             errors.push(format!(
                                 "{path} has a stage at index {i} with no stage name"
                             ));
+                            continue;
+                        }
+                        if let Some(i) = bad_stage_status(&v) {
+                            errors.push(format!("{path} has a stage at index {i} with no status"));
                             continue;
                         }
                         report_names.push(path.to_string());
