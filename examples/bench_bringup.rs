@@ -16,6 +16,14 @@ use quantum_control_core::trajectory::JointLimits;
 // A saved report's stages array holds one object per stage; an entry that is not an object rendered as a "?" stage, so offline --summary, --trend and --diff reject it by file name and index.
 // A stage's jog_worst_wait_us, when present, is an array of non-negative integer microseconds; any other value dropped the waits, so a jog-wait budget read "no bus exceeded" and passed. Offline --summary, --trend and --diff reject it by file name.
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
+// A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+fn bad_stage_name(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter()
+            .position(|e| !e.get("stage").is_some_and(|n| n.is_string()))
+    })
+}
+
 fn bad_bus_ifaces(v: &serde_json::Value) -> bool {
     v.get("bus_ifaces").is_some_and(|b| {
         !b.as_array()
@@ -97,6 +105,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if bad_bus_ifaces(&v) {
                     return Err(format!(
                         "{} has bus_ifaces that is not an array of interface names",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = bad_stage_name(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} with no stage name",
                         f.display()
                     ));
                 }
@@ -1394,6 +1408,10 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if let Some(i) = bad_stage_name(&report) {
+            eprintln!("bench_bringup: {path} has a stage at index {i} with no stage name");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1445,6 +1463,11 @@ fn main() {
             if bad_bus_ifaces(&v) {
                 return Err(format!(
                     "{path} has bus_ifaces that is not an array of interface names"
+                ));
+            }
+            if let Some(i) = bad_stage_name(&v) {
+                return Err(format!(
+                    "{path} has a stage at index {i} with no stage name"
                 ));
             }
             Ok(v)
@@ -1777,6 +1800,12 @@ fn main() {
                         if bad_bus_ifaces(&v) {
                             errors.push(format!(
                                 "{path} has bus_ifaces that is not an array of interface names"
+                            ));
+                            continue;
+                        }
+                        if let Some(i) = bad_stage_name(&v) {
+                            errors.push(format!(
+                                "{path} has a stage at index {i} with no stage name"
                             ));
                             continue;
                         }
