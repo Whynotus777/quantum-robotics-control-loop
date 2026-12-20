@@ -12336,3 +12336,98 @@ fn a_report_with_verdict_pass_but_a_failed_stage_exits_two() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_report_with_a_stage_whose_jog_worst_wait_us_is_empty_exits_two() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_empty_jog_waits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Reports with jog waits, one with no jog_worst_wait_us and a stage that has no ms, one passing report with a skipped stage, and one with an empty stages array keep their exit codes.
+    std::fs::write(
+        dir.join("06-nowaits.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("07-skipped.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"home","status":"skipped","ms":0.0,"detail":"not reached"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("08-empty.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[]}"#,
+    )
+    .unwrap();
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "01-alpha.json"], 0),
+        (&["--summary", "06-nowaits.json"], 0),
+        (&["--summary", "07-skipped.json"], 0),
+        (&["--summary", "08-empty.json"], 0),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A stage whose jog_worst_wait_us is an empty array exits 2, prints nothing, and names the file and index.
+    std::fs::write(
+        dir.join("04-emptywaits.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[]}],"bus_ifaces":["vcan0","vcan1"]}"#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "04-emptywaits.json"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "04-emptywaits.json"],
+        &["--diff", "01-alpha.json", "04-emptywaits.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains(
+                "04-emptywaits.json has a stage at index 0 whose jog_worst_wait_us is empty"
+            ),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

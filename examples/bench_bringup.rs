@@ -33,6 +33,17 @@ fn pass_with_failed_stage(v: &serde_json::Value) -> Option<usize> {
         .position(|e| e.get("status").and_then(|s| s.as_str()) == Some("fail"))
 }
 
+// A stage's jog_worst_wait_us, when present, holds one wait per bus; an empty array printed "jog worst wait per bus (us): []" and a jog-wait budget read "no bus exceeded" and passed, so offline --summary, --trend and --diff reject it by file name and index.
+fn empty_jog_waits(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter().position(|e| {
+            e.get("jog_worst_wait_us")
+                .and_then(|w| w.as_array())
+                .is_some_and(|w| w.is_empty())
+        })
+    })
+}
+
 fn padded_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
         .and_then(|r| r.as_str())
@@ -352,6 +363,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = pass_with_failed_stage(&v) {
                     return Err(format!(
                         "{} has verdict \"pass\" but a stage at index {i} whose status is \"fail\"",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = empty_jog_waits(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose jog_worst_wait_us is empty",
                         f.display()
                     ));
                 }
@@ -1717,6 +1734,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if let Some(i) = empty_jog_waits(&report) {
+            eprintln!(
+                "bench_bringup: {path} has a stage at index {i} whose jog_worst_wait_us is empty"
+            );
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1838,6 +1861,11 @@ fn main() {
             if let Some(i) = pass_with_failed_stage(&v) {
                 return Err(format!(
                     "{path} has verdict \"pass\" but a stage at index {i} whose status is \"fail\""
+                ));
+            }
+            if let Some(i) = empty_jog_waits(&v) {
+                return Err(format!(
+                    "{path} has a stage at index {i} whose jog_worst_wait_us is empty"
                 ));
             }
             Ok(v)
@@ -2248,6 +2276,12 @@ fn main() {
                         if let Some(i) = pass_with_failed_stage(&v) {
                             errors.push(format!(
                                 "{path} has verdict \"pass\" but a stage at index {i} whose status is \"fail\""
+                            ));
+                            continue;
+                        }
+                        if let Some(i) = empty_jog_waits(&v) {
+                            errors.push(format!(
+                                "{path} has a stage at index {i} whose jog_worst_wait_us is empty"
                             ));
                             continue;
                         }
