@@ -14168,3 +14168,141 @@ fn a_report_whose_stage_detail_or_stop_reason_contains_an_arabic_number_sign_tag
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// bench_bringup offline --summary, --trend and --diff reject a report whose stage detail or stop_reason contains one of the remaining invisible format characters, such as U+06DD, U+070F, a Kaithi number sign, an Egyptian hieroglyph format control or a shorthand format control, with exit 2, no stdout and the existing control-character message naming the file (and stage index); ordinary single-line text, no jog_worst_wait_us, a stage with no ms, a passing report with a skipped stage and an empty stages array keep their exit codes.
+#[test]
+fn a_report_whose_stage_detail_or_stop_reason_contains_a_remaining_invisible_format_character_exits_two(
+) {
+    let base = std::env::temp_dir().join(format!(
+        "qrcl_bench_remaining_format_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Reports with single-line details, one with no jog_worst_wait_us and a stage that has no ms, one passing report with a skipped stage, and one with an empty stages array keep their exit codes.
+    for (name, body) in [
+        (
+            "06-nowaits.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","detail":"bus 0: fine"}]}"#,
+        ),
+        (
+            "07-skipped.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"home","status":"skipped","ms":0.0,"detail":"not reached"}]}"#,
+        ),
+        (
+            "08-empty.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[]}"#,
+        ),
+    ] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "01-alpha.json"], 0),
+        (&["--summary", "06-nowaits.json"], 0),
+        (&["--summary", "07-skipped.json"], 0),
+        (&["--summary", "08-empty.json"], 0),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A stage detail with one of the remaining invisible format characters exits 2, prints nothing, and names the file and index.
+    for sep in [
+        r"\u06dd",
+        r"\u070f",
+        r"\u0890",
+        r"\u0891",
+        r"\u08e2",
+        r"\ud804\udcbd",
+        r"\ud804\udccd",
+        r"\ud80d\udc30",
+        r"\ud80d\udc3f",
+        r"\ud82f\udca0",
+        r"\ud82f\udca3",
+    ] {
+        std::fs::write(
+            dir.join("04-detailremaining.json"),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"ok{sep}X"}}]}}"#
+            ),
+        )
+        .unwrap();
+        for case in [
+            &["--summary", "04-detailremaining.json"][..],
+            &["--summary", "."],
+            &["--trend", "."],
+            &["--trend", "01-alpha.json", "04-detailremaining.json"],
+            &["--diff", "01-alpha.json", "04-detailremaining.json"],
+            &["--diff", "."],
+        ] {
+            let (out, err, got) = run(case);
+            assert_eq!(got, Some(2), "{sep} {case:?}: {err}");
+            assert!(out.is_empty(), "{sep} {case:?}");
+            assert!(
+                err.contains("04-detailremaining.json has a stage at index 0 whose detail contains a control character"),
+                "{sep} {case:?}: {err}"
+            );
+        }
+    }
+    std::fs::remove_file(dir.join("04-detailremaining.json")).unwrap();
+
+    // A stop_reason with U+06DD ARABIC END OF AYAH exits 2, prints nothing, and names the file.
+    std::fs::write(
+        dir.join("05-stopremaining.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"a\u06ddb","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"ok"}]}"#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "05-stopremaining.json"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "05-stopremaining.json"],
+        &["--diff", "01-alpha.json", "05-stopremaining.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains("05-stopremaining.json has stop_reason that contains a control character"),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

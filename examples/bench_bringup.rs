@@ -86,6 +86,7 @@ fn jog_waits_on_skipped_commission(v: &serde_json::Value) -> Option<usize> {
 // The deprecated format characters U+206A..U+206F (inhibit symmetric swapping, digit shapes) are invisible too, and bus_ifaces already rejects them.
 // U+180E MONGOLIAN VOWEL SEPARATOR and the interlinear annotation characters U+FFF9..U+FFFB are invisible format characters as well.
 // So are the Arabic number signs U+0600..U+0605, the tag characters U+E0001 and U+E0020..U+E007F, and the musical format characters U+1D173..U+1D17A.
+// The remaining format characters are invisible too: U+06DD, U+070F, U+0890, U+0891, U+08E2, the Kaithi number signs, the Egyptian hieroglyph format controls and the shorthand format controls.
 fn breaks_line(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -105,6 +106,14 @@ fn breaks_line(c: char) -> bool {
                 | '\u{e0001}'
                 | '\u{e0020}'..='\u{e007f}'
                 | '\u{1d173}'..='\u{1d17a}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
         )
 }
 
