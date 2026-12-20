@@ -8818,3 +8818,239 @@ fn the_failed_count_flag_prints_only_the_failed_surviving_report_count() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+#[test]
+fn the_passed_count_flag_prints_only_the_passed_surviving_report_count() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_passed_count_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // 5 reports, 2 failed; bus 0 waits rise from 100 (01) to 400 (05), a drift of 300 us.
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "fail", "200,60"),
+        ("05-alpha.json", "pass", "400,80"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+
+    // (case, passed surviving reports, exit code of the normal run)
+    let cases: &[(&[&str], usize, i32)] = &[
+        (&["--summary", "."], 3, 1),
+        (&["--summary", ".", "--match", "alpha"], 3, 0),
+        (
+            &["--summary", ".", "--match", "a", "--exclude", "alpha"],
+            0,
+            1,
+        ),
+        (&["--summary", ".", "--first", "2"], 1, 1),
+        (&["--summary", ".", "--last", "3"], 2, 1),
+        (&["--summary", ".", "--only-failed"], 0, 1),
+        (&["--summary", ".", "--only-passed"], 3, 0),
+        (&["--summary", ".", "--min-wait-us", "300"], 2, 1),
+        (
+            &["--summary", ".", "--max-wait-us", "80", "--bus", "1"],
+            2,
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            1,
+            1,
+        ),
+        (&["--summary", ".", "--match", "nomatch"], 0, 0),
+        (
+            &["--summary", ".", "--match", "nomatch", "--fail-on-empty"],
+            0,
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--min-reports", "4"],
+            3,
+            1,
+        ),
+        (&["--summary", ".", "--max-failed", "2"], 3, 0),
+        (&["--summary", ".", "--max-failed", "1"], 3, 1),
+        (&["--summary", ".", "--max-fail-rate", "40"], 3, 0),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            3,
+            1,
+        ),
+        (&["--trend", "."], 3, 1),
+        (&["--trend", ".", "--match", "alpha"], 3, 0),
+        (&["--trend", ".", "--exclude", "beta"], 3, 0),
+        (&["--trend", ".", "--first", "2"], 1, 1),
+        (&["--trend", ".", "--last", "3"], 2, 1),
+        (&["--trend", ".", "--only-failed", "--last", "3"], 0, 1),
+        (&["--trend", ".", "--only-passed"], 3, 0),
+        (&["--trend", ".", "--min-wait-us", "300"], 2, 1),
+        (&["--trend", ".", "--reverse"], 3, 1),
+        (&["--trend", ".", "--match", "nomatch"], 0, 0),
+        (
+            &["--trend", ".", "--match", "nomatch", "--fail-on-empty"],
+            0,
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha", "--min-reports", "4"],
+            3,
+            1,
+        ),
+        (&["--trend", ".", "--max-failed", "2"], 3, 0),
+        (&["--trend", ".", "--max-fail-rate", "40"], 3, 0),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            3,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-delta-us",
+                "0",
+            ],
+            3,
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-drift-us",
+                "0",
+                "--max-failed",
+                "5",
+            ],
+            3,
+            1,
+        ),
+    ];
+    for (case, n, code) in cases {
+        let (_, plain_err, plain_code) = run(case);
+        assert_eq!(plain_code, Some(*code), "{case:?}");
+        let mut c = case.to_vec();
+        c.push("--passed-count");
+        let want = format!("{n}\n").into_bytes();
+        let (cout, cerr, ccode) = run(&c);
+        assert_eq!(
+            (cout, cerr, ccode),
+            (want.clone(), plain_err.clone(), Some(*code)),
+            "{c:?}"
+        );
+        let mut o = c.clone();
+        o.extend(["--out", "f.txt"]);
+        let (oout, _, ocode) = run(&o);
+        assert_eq!((oout.len(), ocode), (0, Some(*code)), "{o:?}");
+        assert_eq!(std::fs::read(dir.join("f.txt")).unwrap(), want, "{o:?}");
+        c.push("--quiet");
+        let (qout, qerr, qcode) = run(&c);
+        assert_eq!(
+            (qout.len(), qerr, qcode),
+            (0, plain_err, Some(*code)),
+            "{c:?}"
+        );
+    }
+
+    // An empty directory: exit 2 as before without the empty gates; with them, "0" and exit 1.
+    for case in [
+        &["--summary", ".", "--passed-count"][..],
+        &["--trend", ".", "--passed-count"],
+    ] {
+        let (out, err, code) = run_in(&empty, case);
+        assert_eq!((out, code), (Vec::new(), Some(2)), "{case:?}");
+        assert!(
+            err.contains("holds no control.bench_bringup/1 reports"),
+            "{case:?}: {err}"
+        );
+        for gate in [&["--fail-on-empty"][..], &["--min-reports", "1"]] {
+            let mut g = case.to_vec();
+            g.extend(gate);
+            assert_eq!(
+                run_in(&empty, &g),
+                (b"0\n".to_vec(), String::new(), Some(1)),
+                "{g:?}"
+            );
+        }
+    }
+
+    for bad in [
+        &["--summary", ".", "--passed-count", "--failed-count"][..],
+        &["--summary", ".", "--passed-count", "--count"],
+        &["--summary", ".", "--passed-count", "--names"],
+        &["--trend", ".", "--passed-count", "--names"],
+        &["--summary", ".", "--passed-count", "--json"],
+        &["--summary", ".", "--passed-count", "--csv"],
+        &["--trend", ".", "--passed-count", "--csv", "--no-header"],
+        &["--summary", ".", "--passed-count", "--no-header"],
+        &["--summary", "01-alpha.json", "--passed-count"],
+        &["--trend", "01-alpha.json", "--passed-count"],
+        &["--trend", "01-alpha.json", "02-beta.json", "--passed-count"],
+        &["--diff", "01-alpha.json", "02-beta.json", "--passed-count"],
+        &["--can", "vcan0", "--passed-count"],
+        &["--passed-count"],
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--passed-count needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
