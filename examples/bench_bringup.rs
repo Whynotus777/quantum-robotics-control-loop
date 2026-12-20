@@ -21,6 +21,13 @@ use quantum_control_core::trajectory::JointLimits;
 // A bus_ifaces entry is a non-empty, unpadded interface name; an empty or blank one, or one with leading or trailing whitespace, made --bus IFACE say the name matched no bus, so offline --summary, --trend and --diff reject it by file name and index.
 // A stage appears at most once in a report; a repeated stage, such as a second commission, was printed twice, --trend counted it twice and --diff compared only the first, hiding a failed repeat. Offline --summary, --trend and --diff reject it by file name and index.
 // A bus_ifaces list names each interface once; a repeated name such as ["vcan0", "vcan0"] made --bus IFACE quietly pick the first bus, so offline --summary, --trend and --diff reject it by file name and index.
+// A stop_reason string has no leading or trailing whitespace; a padded one such as " completed" printed with the extra space, so offline --summary, --trend and --diff reject it by file name.
+fn padded_stop_reason(v: &serde_json::Value) -> bool {
+    v.get("stop_reason")
+        .and_then(|r| r.as_str())
+        .is_some_and(|r| !r.trim().is_empty() && r.trim() != r)
+}
+
 fn duplicate_bus_iface(v: &serde_json::Value) -> Option<usize> {
     let names: Vec<&str> = v
         .get("bus_ifaces")
@@ -322,6 +329,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = duplicate_bus_iface(&v) {
                     return Err(format!(
                         "{} has bus_ifaces at index {i} that repeats an earlier interface name",
+                        f.display()
+                    ));
+                }
+                if padded_stop_reason(&v) {
+                    return Err(format!(
+                        "{} has stop_reason with leading or trailing whitespace",
                         f.display()
                     ));
                 }
@@ -1677,6 +1690,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has bus_ifaces at index {i} that repeats an earlier interface name");
             std::process::exit(2);
         }
+        if padded_stop_reason(&report) {
+            eprintln!("bench_bringup: {path} has stop_reason with leading or trailing whitespace");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1788,6 +1805,11 @@ fn main() {
             if let Some(i) = duplicate_bus_iface(&v) {
                 return Err(format!(
                     "{path} has bus_ifaces at index {i} that repeats an earlier interface name"
+                ));
+            }
+            if padded_stop_reason(&v) {
+                return Err(format!(
+                    "{path} has stop_reason with leading or trailing whitespace"
                 ));
             }
             Ok(v)
@@ -2187,6 +2209,12 @@ fn main() {
                         }
                         if let Some(i) = duplicate_bus_iface(&v) {
                             errors.push(format!("{path} has bus_ifaces at index {i} that repeats an earlier interface name"));
+                            continue;
+                        }
+                        if padded_stop_reason(&v) {
+                            errors.push(format!(
+                                "{path} has stop_reason with leading or trailing whitespace"
+                            ));
                             continue;
                         }
                         report_names.push(path.to_string());
