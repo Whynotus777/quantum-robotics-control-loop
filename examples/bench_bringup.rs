@@ -37,6 +37,23 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --count on --summary DIR or --trend DIR: print only the number of surviving reports; exit codes are unchanged.
+    let count = args.iter().any(|a| a == "--count");
+    if count
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --count needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
+    if count
+        && args
+            .iter()
+            .any(|a| a == "--json" || a == "--csv" || a == "--no-header")
+    {
+        eprintln!("bench_bringup: --count needs text output, not --json, --csv or --no-header");
+        std::process::exit(2);
+    }
     // --no-header on --summary DIR --csv or --trend DIR --csv: drop only the CSV header line, from stdout and from --out.
     let no_header = args.iter().any(|a| a == "--no-header");
     if no_header
@@ -526,6 +543,7 @@ fn main() {
                 && *a != "--fail-on-empty"
                 && *a != "--quiet"
                 && *a != "--no-header"
+                && *a != "--count"
                 && *a != "--max-failed"
                 && Some(*a) != max_failed_value
                 && *a != "--max-fail-rate"
@@ -600,6 +618,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if count && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --count needs --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -765,7 +789,11 @@ fn main() {
                             .collect();
                         text = quantum_control_core::bench::summary_csv_bus(&named, budget, bus);
                     }
-                    emit(text);
+                    emit(if count {
+                        format!("{}\n", found.len())
+                    } else {
+                        text
+                    });
                     std::process::exit(i32::from(
                         if max_failed.is_some() || max_fail_rate.is_some() {
                             failed_over_budget(failed_count, found.len()) || breached_any
@@ -1098,6 +1126,7 @@ fn main() {
                     && *a != "--fail-on-empty"
                     && *a != "--quiet"
                     && *a != "--no-header"
+                    && *a != "--count"
                     && *a != "--max-failed"
                     && Some(*a) != max_failed_value
                     && *a != "--max-fail-rate"
@@ -1211,6 +1240,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if count && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --count needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         if max_fail_rate.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir())
         {
             eprintln!(
@@ -1318,7 +1353,9 @@ fn main() {
             Some(b) => quantum_control_core::bench::filter_trend_bus(t, b),
             None => t,
         };
-        if args.iter().any(|a| a == "--csv") {
+        if count {
+            emit(format!("{}\n", reports.len()));
+        } else if args.iter().any(|a| a == "--csv") {
             let csv = quantum_control_core::bench::trend_csv(&reports, &t, bus);
             emit(if reverse {
                 let mut lines = csv.lines();
