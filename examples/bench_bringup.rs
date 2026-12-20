@@ -197,6 +197,14 @@ fn bad_bus_iface_name(v: &serde_json::Value) -> Option<usize> {
 }
 
 // A bus_ifaces entry names a Linux network interface, which the kernel's dev_valid_name limits to 1 to 15 bytes other than "/", ":" or whitespace, and not "." or ".."; a NUL cannot appear in its C string either. Such a name can never match a real bus, so offline --summary, --trend and --diff reject it by file name and index.
+// Control characters other than NUL and whitespace, and invisible format characters such as the bidi overrides and zero-width space, are hidden in the printed name, so --bus IFACE says the visible name matches no bus. They are rejected the same way, by file name and index.
+fn hidden_iface_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        )
+}
 fn invalid_bus_iface_name(v: &serde_json::Value) -> Option<usize> {
     v.get("bus_ifaces")
         .and_then(|b| b.as_array())
@@ -206,7 +214,10 @@ fn invalid_bus_iface_name(v: &serde_json::Value) -> Option<usize> {
                     n.len() > 15
                         || matches!(n, "." | "..")
                         || n.chars().any(|c| {
-                            matches!(c, '/' | ':' | '\0') || c.is_ascii_whitespace() || c == '\u{b}'
+                            matches!(c, '/' | ':')
+                                || c.is_ascii_whitespace()
+                                || c == '\u{b}'
+                                || hidden_iface_char(c)
                         })
                 })
             })

@@ -13536,3 +13536,121 @@ fn a_report_whose_stage_detail_or_stop_reason_contains_a_bidi_override_exits_two
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// bench_bringup offline --summary, --trend and --diff reject a report whose bus_ifaces name contains a hidden character (a control character such as escape or DEL, or an invisible format character such as a bidi override, zero-width space or BOM), with exit 2, no stdout and a message naming the file and index; plain names, a 15-byte name, an empty bus_ifaces array, no jog_worst_wait_us, a stage with no ms, a passing report with a skipped stage and an empty stages array keep their exit codes.
+#[test]
+fn a_report_whose_bus_ifaces_name_contains_a_hidden_character_exits_two() {
+    let base = std::env::temp_dir().join(format!(
+        "qrcl_bench_hidden_bus_iface_char_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // A 15-byte bus_ifaces name, an empty bus_ifaces array, no jog_worst_wait_us with a stage that has no ms, a passing report with a skipped stage, and an empty stages array keep their exit codes.
+    for (name, body) in [
+        (
+            "06-len15.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[100,50]}],"bus_ifaces":["vcan01234567890","vcan1"]}"#,
+        ),
+        (
+            "07-emptybus.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine"}],"bus_ifaces":[]}"#,
+        ),
+        (
+            "08-nowaits.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"home","status":"pass","detail":"ok"},{"stage":"commission","status":"pass","detail":"bus 0: fine"}],"bus_ifaces":["vcan0"]}"#,
+        ),
+        (
+            "09-skipped.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"home","status":"skipped","ms":0.0,"detail":"not reached"}]}"#,
+        ),
+        (
+            "10-empty.json",
+            r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[]}"#,
+        ),
+    ] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "06-len15.json"], 0),
+        (&["--summary", "07-emptybus.json"], 0),
+        (&["--summary", "08-nowaits.json"], 0),
+        (&["--summary", "09-skipped.json"], 0),
+        (&["--summary", "10-empty.json"], 0),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A bus_ifaces name containing a hidden character exits 2, prints nothing, and names the file and index.
+    for bad in [
+        r"vcan0\u001b",
+        r"vcan0\u007f",
+        r"vcan0\u202e",
+        r"vcan0\u200b",
+        r"\ufeffvcan0",
+        r"vcan0\u00ad",
+    ] {
+        std::fs::write(
+            dir.join("04-hiddeniface.json"),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[100,50]}}],"bus_ifaces":["{bad}","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+        for case in [
+            &["--summary", "04-hiddeniface.json"][..],
+            &["--summary", "."],
+            &["--trend", "."],
+            &["--trend", "01-alpha.json", "04-hiddeniface.json"],
+            &["--diff", "01-alpha.json", "04-hiddeniface.json"],
+            &["--diff", "04-hiddeniface.json", "01-alpha.json"],
+            &["--diff", "."],
+        ] {
+            let (out, err, got) = run(case);
+            assert_eq!(got, Some(2), "{bad} {case:?}: {err}");
+            assert!(out.is_empty(), "{bad} {case:?}");
+            assert!(
+                err.contains("04-hiddeniface.json has bus_ifaces at index 0 that is not a valid Linux interface name"),
+                "{bad} {case:?}: {err}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
