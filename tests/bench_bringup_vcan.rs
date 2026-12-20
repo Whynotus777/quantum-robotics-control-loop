@@ -10567,3 +10567,78 @@ fn a_damaged_report_in_a_directory_exits_two_instead_of_being_skipped() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_report_whose_verdict_is_not_pass_or_fail_exits_two_instead_of_counting_as_failed() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_bad_verdict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1",{verdict}"stop_reason":"completed","stages":[{{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "\"verdict\":\"pass\",", "100,50"),
+        ("02-beta.json", "\"verdict\":\"fail\",", "300,900"),
+        ("03-alpha.json", "\"verdict\":\"pass\",", "700,200"),
+        ("05-legacy.json", "", "400,80"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // pass, fail, and a report with no verdict keep their exit codes.
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "05-legacy.json"], 1),
+        (&["--trend", "."], 1),
+        (&["--diff", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A verdict that is neither pass nor fail exits 2, prints nothing, and names the file and verdict.
+    std::fs::write(
+        dir.join("04-odd.json"),
+        report("\"verdict\":\"okay\",", "50,50"),
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "04-odd.json"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "04-odd.json"],
+        &["--diff", "01-alpha.json", "04-odd.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains("04-odd.json has verdict \"okay\", not \"pass\" or \"fail\""),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

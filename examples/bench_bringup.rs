@@ -11,6 +11,15 @@ use quantum_control_core::commission::Options;
 use quantum_control_core::trajectory::JointLimits;
 
 /// The control.bench_bringup/1 reports among a directory's .json files, in sorted filename order, each with its path; files that are not such reports are skipped.
+// A saved report's verdict is "pass" or "fail"; any other value was read as a failure and printed as is, so offline --summary, --trend and --diff reject it by file name.
+fn bad_verdict(v: &serde_json::Value) -> Option<String> {
+    match v.get("verdict") {
+        None => None,
+        Some(x) if x == "pass" || x == "fail" => None,
+        Some(x) => Some(x.to_string()),
+    }
+}
+
 fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>, String> {
     let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read {dir}: {e}"))?
@@ -23,7 +32,15 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
     for f in found {
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(v) if v["schema"] == "control.bench_bringup/1" => reports.push((f, v)),
+            Ok(v) if v["schema"] == "control.bench_bringup/1" => {
+                if let Some(bad) = bad_verdict(&v) {
+                    return Err(format!(
+                        "{} has verdict {bad}, not \"pass\" or \"fail\"",
+                        f.display()
+                    ));
+                }
+                reports.push((f, v));
+            }
             // A .json file that names the report schema but does not parse as one was cut off or damaged; skipping it silently hid that run.
             Err(_) if text.contains("control.bench_bringup/1") => {
                 return Err(format!(
@@ -1290,6 +1307,10 @@ fn main() {
             eprintln!("bench_bringup: {path} is not a readable control.bench_bringup/1 report");
             std::process::exit(2);
         };
+        if let Some(bad) = bad_verdict(&report) {
+            eprintln!("bench_bringup: {path} has verdict {bad}, not \"pass\" or \"fail\"");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1319,6 +1340,11 @@ fn main() {
                 serde_json::from_str(&text).map_err(|e| format!("{path} is not JSON: {e}"))?;
             if v["schema"] != "control.bench_bringup/1" {
                 return Err(format!("{path} is not a control.bench_bringup/1 report"));
+            }
+            if let Some(bad) = bad_verdict(&v) {
+                return Err(format!(
+                    "{path} has verdict {bad}, not \"pass\" or \"fail\""
+                ));
             }
             Ok(v)
         };
@@ -1625,6 +1651,12 @@ fn main() {
                             .map_err(|e| format!("{path} is not JSON: {e}"))
                     }) {
                     Ok(v) if v["schema"] == "control.bench_bringup/1" => {
+                        if let Some(bad) = bad_verdict(&v) {
+                            errors.push(format!(
+                                "{path} has verdict {bad}, not \"pass\" or \"fail\""
+                            ));
+                            continue;
+                        }
                         report_names.push(path.to_string());
                         reports.push(v);
                     }
