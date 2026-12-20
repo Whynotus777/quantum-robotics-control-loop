@@ -85,6 +85,7 @@ fn jog_waits_on_skipped_commission(v: &serde_json::Value) -> Option<usize> {
 // Invisible format characters such as zero-width space, BOM, soft hyphen and word joiner hide inside a detail or stop_reason, so two texts that look the same compare and print differently.
 // The deprecated format characters U+206A..U+206F (inhibit symmetric swapping, digit shapes) are invisible too, and bus_ifaces already rejects them.
 // U+180E MONGOLIAN VOWEL SEPARATOR and the interlinear annotation characters U+FFF9..U+FFFB are invisible format characters as well.
+// So are the Arabic number signs U+0600..U+0605, the tag characters U+E0001 and U+E0020..U+E007F, and the musical format characters U+1D173..U+1D17A.
 fn breaks_line(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -100,6 +101,10 @@ fn breaks_line(c: char) -> bool {
                 | '\u{feff}'
                 | '\u{180e}'
                 | '\u{fff9}'..='\u{fffb}'
+                | '\u{600}'..='\u{605}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+                | '\u{1d173}'..='\u{1d17a}'
         )
 }
 
