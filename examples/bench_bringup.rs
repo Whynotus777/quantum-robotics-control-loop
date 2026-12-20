@@ -18,6 +18,14 @@ use quantum_control_core::trajectory::JointLimits;
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
 // A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
 // A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+// A stage's detail, when present, is a string; any other value was dropped from the summary line, as if the stage had no detail, so offline --summary, --trend and --diff reject it by file name and index.
+fn bad_stage_detail(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter()
+            .position(|e| e.get("detail").is_some_and(|d| !d.is_string()))
+    })
+}
+
 // A report's stop_reason, when present, is a string or null; any other value printed as "none", as if the run had no stop reason, so offline --summary, --trend and --diff reject it by file name.
 fn bad_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
@@ -153,6 +161,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if bad_stop_reason(&v) {
                     return Err(format!(
                         "{} has stop_reason that is not a string or null",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = bad_stage_detail(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose detail is not a string",
                         f.display()
                     ));
                 }
@@ -1466,6 +1480,12 @@ fn main() {
             eprintln!("bench_bringup: {path} has stop_reason that is not a string or null");
             std::process::exit(2);
         }
+        if let Some(i) = bad_stage_detail(&report) {
+            eprintln!(
+                "bench_bringup: {path} has a stage at index {i} whose detail is not a string"
+            );
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1535,6 +1555,11 @@ fn main() {
             if bad_stop_reason(&v) {
                 return Err(format!(
                     "{path} has stop_reason that is not a string or null"
+                ));
+            }
+            if let Some(i) = bad_stage_detail(&v) {
+                return Err(format!(
+                    "{path} has a stage at index {i} whose detail is not a string"
                 ));
             }
             Ok(v)
@@ -1887,6 +1912,12 @@ fn main() {
                         if bad_stop_reason(&v) {
                             errors.push(format!(
                                 "{path} has stop_reason that is not a string or null"
+                            ));
+                            continue;
+                        }
+                        if let Some(i) = bad_stage_detail(&v) {
+                            errors.push(format!(
+                                "{path} has a stage at index {i} whose detail is not a string"
                             ));
                             continue;
                         }
