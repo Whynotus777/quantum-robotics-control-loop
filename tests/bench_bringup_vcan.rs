@@ -10298,3 +10298,95 @@ fn an_option_given_more_than_once_exits_two_instead_of_using_the_first() {
     );
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_stray_argument_beside_the_summary_path_exits_two_instead_of_being_ignored() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_stray_argument_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // One report path, with option values that are not paths, keeps its exit code.
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--json", "--summary", "."], 1),
+        (&["--summary", "01-alpha.json", "--json"], 0),
+        (&["--summary", ".", "--match", "alpha", "--names"], 0),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--top",
+                "2",
+                "--bus",
+                "0",
+            ],
+            1,
+        ),
+        (&["--summary", ".", "--out", "stray-ok.txt", "--quiet"], 1),
+        (&["--summary", "missing.json"], 2),
+        (&["--trend", "01-alpha.json", "02-beta.json"], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+        assert!(!err.contains("unexpected argument"), "{case:?}: {err}");
+    }
+
+    // A stray argument exits 2, prints nothing, and names the argument, whether or not it is a report.
+    for (case, stray) in [
+        (&["--summary", ".", "extra"][..], "extra"),
+        (&["--summary", ".", "extra", "--names"], "extra"),
+        (&["extra", "--summary", ".", "--count"], "extra"),
+        (&["--summary", ".", "01-alpha.json"], "01-alpha.json"),
+        (&["--summary", "01-alpha.json", "."], "."),
+        (
+            &["--summary", ".", "--match", "alpha", "02-beta.json"],
+            "02-beta.json",
+        ),
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains(&format!("unexpected argument {stray:?} for --summary")),
+            "{case:?}: {err}"
+        );
+    }
+    assert!(!dir.join("extra").exists());
+    std::fs::remove_dir_all(&base).unwrap();
+}

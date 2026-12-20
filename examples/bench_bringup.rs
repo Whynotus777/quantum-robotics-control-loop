@@ -769,6 +769,54 @@ fn main() {
             }
         }
     }
+    // An offline --summary rejects a stray positional argument beside its one report path, which it silently ignored (and a second path could even become the target); --trend and --diff take several report files.
+    if args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can") {
+        const VALUED: [&str; 14] = [
+            "--bus",
+            "--out",
+            "--last",
+            "--sort",
+            "--top",
+            "--min-wait-us",
+            "--max-wait-us",
+            "--match",
+            "--exclude",
+            "--first",
+            "--max-failed",
+            "--max-fail-rate",
+            "--min-reports",
+            "--max-jog-wait-us",
+        ];
+        let mut positionals = Vec::new();
+        let mut i = 1;
+        while i < args.len() {
+            let a = &args[i];
+            if VALUED.contains(&a.as_str()) {
+                i += if args.get(i + 1).is_some_and(|v| !v.starts_with("--")) {
+                    2
+                } else {
+                    1
+                };
+            } else {
+                if !a.starts_with("--") {
+                    positionals.push(a);
+                }
+                i += 1;
+            }
+        }
+        if let (Some(_), Some(stray)) = (
+            positionals
+                .iter()
+                .find(|p| std::path::Path::new(p.as_str()).exists()),
+            positionals
+                .iter()
+                .find(|p| !std::path::Path::new(p.as_str()).exists())
+                .or(positionals.get(1)),
+        ) {
+            eprintln!("bench_bringup: unexpected argument {stray:?} for --summary");
+            std::process::exit(2);
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()
