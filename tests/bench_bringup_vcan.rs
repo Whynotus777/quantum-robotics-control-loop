@@ -11216,3 +11216,83 @@ fn a_report_with_a_stage_whose_ms_is_not_a_non_negative_number_exits_two() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_report_whose_stop_reason_is_not_a_string_or_null_exits_two() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_bad_stop_reason_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Reports whose stop_reason is a string, null or absent keep their exit codes.
+    std::fs::write(
+        dir.join("06-nullstop.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":null,"stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "06-nullstop.json"], 0),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A stop_reason that is not a string or null exits 2, prints nothing, and names the file.
+    std::fs::write(
+        dir.join("04-badstop.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":5,"stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "04-badstop.json"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "04-badstop.json"],
+        &["--diff", "01-alpha.json", "04-badstop.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains("04-badstop.json has stop_reason that is not a string or null"),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
