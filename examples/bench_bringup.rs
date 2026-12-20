@@ -81,8 +81,10 @@ fn jog_waits_on_skipped_commission(v: &serde_json::Value) -> Option<usize> {
 
 // A stage detail and a stop_reason are single-line text; a control character such as a newline, tab or escape split the printed summary line or changed the terminal output, so offline --summary, --trend and --diff reject it by file name (and stage index).
 // U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are not control characters but are mandatory line breaks, so they split a printed line as a newline does.
+// The bidi overrides and isolates U+202A..U+202E and U+2066..U+2069 reorder the text printed after them, so a detail can show a different outcome than it records.
 fn breaks_line(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn control_char_text(v: &serde_json::Value) -> Option<Option<usize>> {
