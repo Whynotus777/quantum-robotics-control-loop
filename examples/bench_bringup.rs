@@ -37,6 +37,47 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --worst-name on --summary DIR or --trend DIR: print only the name of the surviving report with the highest worst jog wait (on the --bus selection), the earliest filename on ties, or "-" when none has a jog wait; exit codes are unchanged.
+    let worst_name = args.iter().any(|a| a == "--worst-name");
+    if worst_name
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --worst-name needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
+    if worst_name
+        && args.iter().any(|a| {
+            [
+                "--json",
+                "--csv",
+                "--no-header",
+                "--count",
+                "--names",
+                "--failed-count",
+                "--passed-count",
+                "--p95-wait-us",
+            ]
+            .contains(&a.as_str())
+        })
+    {
+        eprintln!(
+            "bench_bringup: --worst-name needs text output, not --json, --csv, --no-header, --count, --names, --failed-count, --passed-count or --p95-wait-us"
+        );
+        std::process::exit(2);
+    }
+    let worst_named = |named: Vec<(String, u64)>| {
+        named
+            .into_iter()
+            .reduce(|best, cur| {
+                if cur.1 > best.1 || (cur.1 == best.1 && cur.0 < best.0) {
+                    cur
+                } else {
+                    best
+                }
+            })
+            .map_or_else(|| "-\n".to_string(), |(name, _)| name + "\n")
+    };
     // --p95-wait-us on --summary DIR or --trend DIR: print only the nearest-rank 95th percentile of the surviving reports' worst jog waits (on the --bus selection), as <us> or "-" when none has one; exit codes are unchanged.
     let p95_wait = args.iter().any(|a| a == "--p95-wait-us");
     if p95_wait
@@ -651,6 +692,7 @@ fn main() {
                 && *a != "--failed-count"
                 && *a != "--passed-count"
                 && *a != "--p95-wait-us"
+                && *a != "--worst-name"
                 && *a != "--max-failed"
                 && Some(*a) != max_failed_value
                 && *a != "--max-fail-rate"
@@ -725,6 +767,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if worst_name && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --worst-name needs --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -926,6 +974,15 @@ fn main() {
                         format!("{}\n", failed_count)
                     } else if passed_count_flag {
                         format!("{}\n", found.len() - failed_count)
+                    } else if worst_name {
+                        worst_named(
+                            found
+                                .iter()
+                                .filter_map(|(file, report)| {
+                                    Some((file.display().to_string(), worst_wait(report, bus)?))
+                                })
+                                .collect(),
+                        )
                     } else if p95_wait {
                         p95_of(
                             found
@@ -1278,6 +1335,7 @@ fn main() {
                     && *a != "--failed-count"
                     && *a != "--passed-count"
                     && *a != "--p95-wait-us"
+                    && *a != "--worst-name"
                     && *a != "--max-failed"
                     && Some(*a) != max_failed_value
                     && *a != "--max-fail-rate"
@@ -1394,6 +1452,12 @@ fn main() {
         if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if worst_name && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --worst-name needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
@@ -1550,6 +1614,14 @@ fn main() {
             emit(format!(
                 "{}\n",
                 reports.iter().filter(|r| r["verdict"] == "pass").count()
+            ));
+        } else if worst_name {
+            emit(worst_named(
+                report_names
+                    .iter()
+                    .zip(&reports)
+                    .filter_map(|(name, r)| Some((name.clone(), worst_wait(r, bus)?)))
+                    .collect(),
             ));
         } else if p95_wait {
             emit(p95_of(
