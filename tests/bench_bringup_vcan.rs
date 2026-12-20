@@ -12649,3 +12649,98 @@ fn a_report_whose_stage_detail_or_stop_reason_contains_a_control_character_exits
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_report_with_a_key_more_than_once_in_an_object_exits_two() {
+    let base = std::env::temp_dir().join(format!(
+        "qrcl_bench_duplicate_json_key_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Reports naming each key once, one with no jog_worst_wait_us and a stage that has no ms, one passing report with a skipped stage, and one with an empty stages array keep their exit codes.
+    std::fs::write(
+        dir.join("06-nowaits.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("07-skipped.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"home","status":"skipped","ms":0.0,"detail":"not reached"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("08-empty.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[]}"#,
+    )
+    .unwrap();
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "01-alpha.json"], 0),
+        (&["--summary", "06-nowaits.json"], 0),
+        (&["--summary", "07-skipped.json"], 0),
+        (&["--summary", "08-empty.json"], 0),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A key named more than once in an object exits 2, prints nothing, and names the file and key.
+    std::fs::write(
+        dir.join("04-dupkey.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","verdict":"fail","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","ms":600.0,"detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "04-dupkey.json"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "04-dupkey.json"],
+        &["--diff", "01-alpha.json", "04-dupkey.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains(r#"04-dupkey.json has the key "verdict" more than once in an object"#),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

@@ -76,6 +76,53 @@ fn control_char_text(v: &serde_json::Value) -> Option<Option<usize>> {
         .map(Some)
 }
 
+// A saved report names each key once in an object; a repeated key, such as a second "stages" or "verdict", was silently replaced by its last value, so offline --summary, --trend and --diff reject it by file name and key. The text is known to be valid JSON.
+fn duplicate_json_key(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut scopes: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                scopes.push(Some(Default::default()));
+                i += 1;
+            }
+            b'[' => {
+                scopes.push(None);
+                i += 1;
+            }
+            b'}' | b']' => {
+                scopes.pop();
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                let end = (i + 1).min(b.len());
+                i = end;
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b':') {
+                    if let Some(Some(seen)) = scopes.last_mut() {
+                        let key: String =
+                            serde_json::from_str(&text[start..end]).unwrap_or_default();
+                        if !seen.insert(key.clone()) {
+                            return Some(key);
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn padded_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
         .and_then(|r| r.as_str())
@@ -424,6 +471,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                         ));
                     }
                     None => {}
+                }
+                if let Some(key) = duplicate_json_key(&text) {
+                    return Err(format!(
+                        "{} has the key \"{key}\" more than once in an object",
+                        f.display()
+                    ));
                 }
                 reports.push((f, v));
             }
@@ -1684,9 +1737,8 @@ fn main() {
                 }
             }
         }
-        let report = std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let report = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .filter(|r| r["schema"] == "control.bench_bringup/1");
         let Some(report) = report else {
@@ -1813,6 +1865,10 @@ fn main() {
                 std::process::exit(2);
             }
             None => {}
+        }
+        if let Some(key) = duplicate_json_key(&text) {
+            eprintln!("bench_bringup: {path} has the key \"{key}\" more than once in an object");
+            std::process::exit(2);
         }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
@@ -1959,6 +2015,11 @@ fn main() {
                     ));
                 }
                 None => {}
+            }
+            if let Some(key) = duplicate_json_key(&text) {
+                return Err(format!(
+                    "{path} has the key \"{key}\" more than once in an object"
+                ));
             }
             Ok(v)
         };
@@ -2258,12 +2319,12 @@ fn main() {
         let mut errors = Vec::new();
         for path in &files {
             if !std::path::Path::new(path).is_dir() {
-                match std::fs::read_to_string(path)
-                    .map_err(|e| format!("cannot read {path}: {e}"))
-                    .and_then(|t| {
-                        serde_json::from_str::<serde_json::Value>(&t)
-                            .map_err(|e| format!("{path} is not JSON: {e}"))
-                    }) {
+                let text =
+                    std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"));
+                match text.as_ref().map_err(Clone::clone).and_then(|t| {
+                    serde_json::from_str::<serde_json::Value>(t)
+                        .map_err(|e| format!("{path} is not JSON: {e}"))
+                }) {
                     Ok(v) if v["schema"] == "control.bench_bringup/1" => {
                         if let Some(bad) = bad_verdict(&v) {
                             errors.push(format!(
@@ -2397,6 +2458,12 @@ fn main() {
                                 continue;
                             }
                             None => {}
+                        }
+                        if let Some(key) = text.as_ref().ok().and_then(|t| duplicate_json_key(t)) {
+                            errors.push(format!(
+                                "{path} has the key \"{key}\" more than once in an object"
+                            ));
+                            continue;
                         }
                         report_names.push(path.to_string());
                         reports.push(v);
