@@ -18,6 +18,18 @@ use quantum_control_core::trajectory::JointLimits;
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
 // A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
 // A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+// A bus_ifaces entry is a non-empty, unpadded interface name; an empty or blank one, or one with leading or trailing whitespace, made --bus IFACE say the name matched no bus, so offline --summary, --trend and --diff reject it by file name and index.
+fn bad_bus_iface_name(v: &serde_json::Value) -> Option<usize> {
+    v.get("bus_ifaces")
+        .and_then(|b| b.as_array())
+        .and_then(|a| {
+            a.iter().position(|x| {
+                x.as_str()
+                    .is_some_and(|n| n.trim().is_empty() || n.trim() != n)
+            })
+        })
+}
+
 // A stop_reason string is not empty or blank; an empty one printed "stop reason" followed by nothing, unlike null, which prints "none", so offline --summary, --trend and --diff reject it by file name.
 fn blank_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
@@ -264,6 +276,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if blank_stop_reason(&v) {
                     return Err(format!(
                         "{} has stop_reason that is empty or blank",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = bad_bus_iface_name(&v) {
+                    return Err(format!(
+                        "{} has bus_ifaces at index {i} that is empty, blank or padded with whitespace",
                         f.display()
                     ));
                 }
@@ -1607,6 +1625,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has stop_reason that is empty or blank");
             std::process::exit(2);
         }
+        if let Some(i) = bad_bus_iface_name(&report) {
+            eprintln!("bench_bringup: {path} has bus_ifaces at index {i} that is empty, blank or padded with whitespace");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1706,6 +1728,9 @@ fn main() {
             }
             if blank_stop_reason(&v) {
                 return Err(format!("{path} has stop_reason that is empty or blank"));
+            }
+            if let Some(i) = bad_bus_iface_name(&v) {
+                return Err(format!("{path} has bus_ifaces at index {i} that is empty, blank or padded with whitespace"));
             }
             Ok(v)
         };
@@ -2092,6 +2117,10 @@ fn main() {
                         }
                         if blank_stop_reason(&v) {
                             errors.push(format!("{path} has stop_reason that is empty or blank"));
+                            continue;
+                        }
+                        if let Some(i) = bad_bus_iface_name(&v) {
+                            errors.push(format!("{path} has bus_ifaces at index {i} that is empty, blank or padded with whitespace"));
                             continue;
                         }
                         report_names.push(path.to_string());
