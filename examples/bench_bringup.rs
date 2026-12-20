@@ -642,6 +642,50 @@ fn main() {
         eprintln!("bench_bringup: --fail-on-empty needs --summary DIR or --trend DIR");
         std::process::exit(2);
     }
+    // An offline --summary rejects an unknown --option instead of silently ignoring it, unless that argument names an existing file or directory; exit codes of valid invocations are unchanged.
+    if args.iter().any(|a| a == "--summary") && !args.iter().any(|a| a == "--can") {
+        const SUMMARY_FLAGS: [&str; 31] = [
+            "--summary",
+            "--json",
+            "--csv",
+            "--bus",
+            "--out",
+            "--last",
+            "--only-failed",
+            "--only-passed",
+            "--sort",
+            "--top",
+            "--min-wait-us",
+            "--max-wait-us",
+            "--match",
+            "--exclude",
+            "--first",
+            "--reverse",
+            "--fail-on-empty",
+            "--quiet",
+            "--no-header",
+            "--count",
+            "--names",
+            "--failed-count",
+            "--passed-count",
+            "--p95-wait-us",
+            "--worst-name",
+            "--latest-name",
+            "--max-failed",
+            "--max-fail-rate",
+            "--min-reports",
+            "--max-jog-wait-us",
+            "--can",
+        ];
+        if let Some(unknown) = args.iter().skip(1).find(|a| {
+            a.starts_with("--")
+                && !SUMMARY_FLAGS.contains(&a.as_str())
+                && !std::path::Path::new(a.as_str()).exists()
+        }) {
+            eprintln!("bench_bringup: unknown option {unknown:?} for --summary");
+            std::process::exit(2);
+        }
+    }
     // bench_bringup --summary FILE_OR_DIR renders a saved control.bench_bringup/1 report, or each report in a directory, and exits with the verdict, without touching a bus.
     let summary_at = args
         .iter()

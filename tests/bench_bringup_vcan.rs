@@ -9832,3 +9832,139 @@ fn the_latest_name_flag_prints_only_the_latest_surviving_report_name() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn an_unknown_option_on_summary_exits_two_instead_of_being_ignored() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_unknown_option_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Every known --summary option still works, alone and combined, on a directory and on a file.
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", ".", "--json"], 1),
+        (&["--summary", ".", "--csv", "--no-header"], 1),
+        (&["--summary", ".", "--bus", "vcan1"], 1),
+        (&["--summary", ".", "--last", "2", "--only-failed"], 1),
+        (&["--summary", ".", "--only-passed", "--reverse"], 0),
+        (&["--summary", ".", "--sort", "worst-wait", "--top", "1"], 1),
+        (
+            &[
+                "--summary",
+                ".",
+                "--min-wait-us",
+                "1",
+                "--max-wait-us",
+                "999",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "a",
+                "--exclude",
+                "beta",
+                "--first",
+                "2",
+            ],
+            0,
+        ),
+        (&["--summary", ".", "--count"], 1),
+        (&["--summary", ".", "--names"], 1),
+        (&["--summary", ".", "--failed-count"], 1),
+        (&["--summary", ".", "--passed-count"], 1),
+        (&["--summary", ".", "--p95-wait-us"], 1),
+        (&["--summary", ".", "--worst-name"], 1),
+        (&["--summary", ".", "--latest-name"], 1),
+        (&["--summary", ".", "--max-failed", "1"], 0),
+        (&["--summary", ".", "--max-fail-rate", "40"], 0),
+        (&["--summary", ".", "--min-reports", "2"], 1),
+        (&["--summary", ".", "--fail-on-empty", "--quiet"], 1),
+        (&["--summary", ".", "--max-jog-wait-us", "1000"], 1),
+        (&["--summary", ".", "--out", "known.txt"], 1),
+        (&["--summary", "01-alpha.json", "--json", "--bus", "0"], 0),
+        (&["--json", "--summary", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(&dir, case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+        assert!(!err.contains("unknown option"), "{case:?}: {err}");
+    }
+
+    // A misspelled or foreign option exits 2, prints nothing, and names the option.
+    for (cwd, bad, option) in [
+        (
+            &dir,
+            &["--summary", ".", "--only-failled"][..],
+            "--only-failled",
+        ),
+        (&dir, &["--summary", ".", "--mach", "alpha"], "--mach"),
+        (&dir, &["--summary", "--mach", "alpha", "."], "--mach"),
+        (&dir, &["--summary", ".", "--cout"], "--cout"),
+        (
+            &dir,
+            &["--summary", ".", "--max-jog-wait-delta-us", "5"],
+            "--max-jog-wait-delta-us",
+        ),
+        (&dir, &["--summary", ".", "--trend", "."], "--trend"),
+        (&dir, &["--summary", "01-alpha.json", "--jsn"], "--jsn"),
+        (
+            &dir,
+            &["--summary", ".", "--match", "alpha", "--only-pased"],
+            "--only-pased",
+        ),
+        (&dir, &["--summary", ".", "--json", "--bogus"], "--bogus"),
+    ] {
+        let (out, err, code) = run(cwd, bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.contains(&format!("unknown option {option:?} for --summary")),
+            "{bad:?}: {err}"
+        );
+    }
+
+    // --trend and --diff never reach the summary check, and keep their own handling.
+    for other in [
+        &["--trend", ".", "--latest-name"][..],
+        &["--diff", ".", "--csv"],
+    ] {
+        let (_, err, _) = run(&dir, other);
+        assert!(!err.contains("unknown option"), "{other:?}: {err}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
