@@ -37,6 +37,25 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --names on --summary DIR or --trend DIR: print only the surviving report names, one per line, in output order; exit codes are unchanged.
+    let names = args.iter().any(|a| a == "--names");
+    if names
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --names needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
+    if names
+        && args
+            .iter()
+            .any(|a| a == "--json" || a == "--csv" || a == "--no-header" || a == "--count")
+    {
+        eprintln!(
+            "bench_bringup: --names needs text output, not --json, --csv, --no-header or --count"
+        );
+        std::process::exit(2);
+    }
     // --count on --summary DIR or --trend DIR: print only the number of surviving reports; exit codes are unchanged.
     let count = args.iter().any(|a| a == "--count");
     if count
@@ -544,6 +563,7 @@ fn main() {
                 && *a != "--quiet"
                 && *a != "--no-header"
                 && *a != "--count"
+                && *a != "--names"
                 && *a != "--max-failed"
                 && Some(*a) != max_failed_value
                 && *a != "--max-fail-rate"
@@ -618,6 +638,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if names && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --names needs --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -791,6 +817,11 @@ fn main() {
                     }
                     emit(if count {
                         format!("{}\n", found.len())
+                    } else if names {
+                        found.iter().fold(String::new(), |mut out, (file, _)| {
+                            out += &format!("{}\n", file.display());
+                            out
+                        })
                     } else {
                         text
                     });
@@ -1127,6 +1158,7 @@ fn main() {
                     && *a != "--quiet"
                     && *a != "--no-header"
                     && *a != "--count"
+                    && *a != "--names"
                     && *a != "--max-failed"
                     && Some(*a) != max_failed_value
                     && *a != "--max-fail-rate"
@@ -1136,6 +1168,7 @@ fn main() {
             })
             .collect();
         let mut reports = Vec::new();
+        let mut report_names: Vec<String> = Vec::new();
         let mut errors = Vec::new();
         for path in &files {
             if !std::path::Path::new(path).is_dir() {
@@ -1145,7 +1178,10 @@ fn main() {
                         serde_json::from_str::<serde_json::Value>(&t)
                             .map_err(|e| format!("{path} is not JSON: {e}"))
                     }) {
-                    Ok(v) if v["schema"] == "control.bench_bringup/1" => reports.push(v),
+                    Ok(v) if v["schema"] == "control.bench_bringup/1" => {
+                        report_names.push(path.to_string());
+                        reports.push(v);
+                    }
                     Ok(_) => errors.push(format!("{path} is not a control.bench_bringup/1 report")),
                     Err(e) => errors.push(e),
                 }
@@ -1161,12 +1197,14 @@ fn main() {
                     Err(e)
                 }
             }) {
-                Ok(found) => reports.extend(
-                    found
-                        .into_iter()
-                        .filter(|(f, _)| name_matches(f))
-                        .map(|(_, v)| v),
-                ),
+                Ok(found) => {
+                    reports.extend(found.into_iter().filter(|(f, _)| name_matches(f)).map(
+                        |(f, v)| {
+                            report_names.push(f.display().to_string());
+                            v
+                        },
+                    ))
+                }
                 Err(e) => errors.push(e),
             }
         }
@@ -1240,6 +1278,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if names && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --names needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
         if count && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --count needs --summary DIR or --trend DIR, not single files"
@@ -1292,12 +1336,15 @@ fn main() {
         let total = reports.len();
         if let Some(n) = last {
             reports.drain(..total.saturating_sub(n));
+            report_names.drain(..total.saturating_sub(n));
         }
         if let Some(n) = first {
             reports.truncate(n);
+            report_names.truncate(n);
         }
+        let mut zipped: Vec<_> = report_names.drain(..).zip(reports.drain(..)).collect();
         if only_failed {
-            reports.retain(|r| {
+            zipped.retain(|(_, r)| {
                 r["verdict"] != "pass"
                     || budget.is_some_and(|b| {
                         quantum_control_core::bench::summary_jog_wait_budget_bus(r, b, bus).0
@@ -1305,7 +1352,7 @@ fn main() {
             });
         }
         if only_passed {
-            reports.retain(|r| {
+            zipped.retain(|(_, r)| {
                 r["verdict"] == "pass"
                     && !budget.is_some_and(|b| {
                         quantum_control_core::bench::summary_jog_wait_budget_bus(r, b, bus).0
@@ -1313,7 +1360,7 @@ fn main() {
             });
         }
         if let Some(min) = min_wait {
-            reports.retain(|r| {
+            zipped.retain(|(_, r)| {
                 quantum_control_core::bench::jog_worst_wait_us(r)
                     .and_then(|waits| match bus {
                         Some(b) => waits.get(b).copied(),
@@ -1323,7 +1370,7 @@ fn main() {
             });
         }
         if let Some(max) = max_wait {
-            reports.retain(|r| {
+            zipped.retain(|(_, r)| {
                 quantum_control_core::bench::jog_worst_wait_us(r)
                     .and_then(|waits| match bus {
                         Some(b) => waits.get(b).copied(),
@@ -1332,6 +1379,7 @@ fn main() {
                     .is_some_and(|w| w <= max)
             });
         }
+        (report_names, reports) = zipped.into_iter().unzip();
         let t = quantum_control_core::bench::trend_reports(&reports);
         let t = match budget {
             Some(us) => quantum_control_core::bench::apply_jog_wait_budget(t, us, &reports),
@@ -1353,7 +1401,15 @@ fn main() {
             Some(b) => quantum_control_core::bench::filter_trend_bus(t, b),
             None => t,
         };
-        if count {
+        if names && reverse {
+            report_names.reverse();
+        }
+        if names {
+            emit(report_names.iter().fold(String::new(), |mut out, n| {
+                out += &format!("{n}\n");
+                out
+            }));
+        } else if count {
             emit(format!("{}\n", reports.len()));
         } else if args.iter().any(|a| a == "--csv") {
             let csv = quantum_control_core::bench::trend_csv(&reports, &t, bus);

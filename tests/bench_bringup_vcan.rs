@@ -8178,3 +8178,407 @@ fn the_count_flag_prints_only_the_surviving_report_count() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn the_names_flag_prints_only_the_surviving_report_names() {
+    let base = std::env::temp_dir().join(format!("qrcl_bench_names_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    let report = |verdict: &str, waits: &str| {
+        format!(
+            r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+        )
+    };
+    // 5 reports, 2 failed; bus 0 waits rise from 100 (01) to 400 (05), a drift of 300 us.
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+        ("04-beta.json", "fail", "200,60"),
+        ("05-alpha.json", "pass", "400,80"),
+    ] {
+        std::fs::write(dir.join(name), report(verdict, waits)).unwrap();
+    }
+    let run_in = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let run = |args: &[&str]| run_in(&dir, args);
+    let lines = |names: &[&str]| {
+        names.iter().fold(String::new(), |mut out, n| {
+            out += &format!("./{n}\n");
+            out
+        })
+    };
+
+    // (case, surviving names in output order, exit code of the normal run)
+    let cases: &[(&[&str], &[&str], i32)] = &[
+        (
+            &["--summary", "."],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--match", "a", "--exclude", "alpha"],
+            &["02-beta.json", "04-beta.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--first", "2"],
+            &["01-alpha.json", "02-beta.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--last", "3"],
+            &["03-alpha.json", "04-beta.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--only-failed"],
+            &["02-beta.json", "04-beta.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--only-passed"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--summary", ".", "--min-wait-us", "300"],
+            &["02-beta.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--max-wait-us", "80", "--bus", "1"],
+            &["01-alpha.json", "04-beta.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--reverse"],
+            &[
+                "05-alpha.json",
+                "04-beta.json",
+                "03-alpha.json",
+                "02-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &["--summary", ".", "--sort", "worst-wait"],
+            &[
+                "02-beta.json",
+                "03-alpha.json",
+                "05-alpha.json",
+                "04-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--sort",
+                "worst-wait",
+                "--reverse",
+                "--top",
+                "2",
+            ],
+            &["01-alpha.json", "04-beta.json"],
+            1,
+        ),
+        (&["--summary", ".", "--match", "nomatch"], &[], 0),
+        (
+            &["--summary", ".", "--match", "nomatch", "--fail-on-empty"],
+            &[],
+            1,
+        ),
+        (
+            &["--summary", ".", "--match", "alpha", "--min-reports", "4"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--summary", ".", "--max-failed", "2"],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+            ],
+            0,
+        ),
+        (
+            &["--summary", ".", "--max-fail-rate", "40"],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--summary",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--trend", "."],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+            ],
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--trend", ".", "--exclude", "beta"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--trend", ".", "--first", "2"],
+            &["01-alpha.json", "02-beta.json"],
+            1,
+        ),
+        (
+            &["--trend", ".", "--last", "3"],
+            &["03-alpha.json", "04-beta.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--trend", ".", "--only-failed", "--last", "3"],
+            &["04-beta.json"],
+            1,
+        ),
+        (
+            &["--trend", ".", "--only-passed"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            0,
+        ),
+        (
+            &["--trend", ".", "--min-wait-us", "300"],
+            &["02-beta.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--trend", ".", "--max-wait-us", "80", "--bus", "1"],
+            &["01-alpha.json", "04-beta.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--trend", ".", "--reverse"],
+            &[
+                "05-alpha.json",
+                "04-beta.json",
+                "03-alpha.json",
+                "02-beta.json",
+                "01-alpha.json",
+            ],
+            1,
+        ),
+        (&["--trend", ".", "--match", "nomatch"], &[], 0),
+        (
+            &["--trend", ".", "--match", "nomatch", "--fail-on-empty"],
+            &[],
+            1,
+        ),
+        (
+            &["--trend", ".", "--match", "alpha", "--min-reports", "4"],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &["--trend", ".", "--max-failed", "2"],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+            ],
+            0,
+        ),
+        (
+            &["--trend", ".", "--max-fail-rate", "40"],
+            &[
+                "01-alpha.json",
+                "02-beta.json",
+                "03-alpha.json",
+                "04-beta.json",
+                "05-alpha.json",
+            ],
+            0,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-us",
+                "600",
+            ],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-delta-us",
+                "0",
+            ],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-drift-us",
+                "0",
+                "--max-failed",
+                "5",
+            ],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+        (
+            &[
+                "--trend",
+                ".",
+                "--match",
+                "alpha",
+                "--max-jog-wait-drift-us",
+                "0",
+                "--max-fail-rate",
+                "100",
+            ],
+            &["01-alpha.json", "03-alpha.json", "05-alpha.json"],
+            1,
+        ),
+    ];
+    for (case, want, code) in cases {
+        let (_, plain_err, plain_code) = run(case);
+        assert_eq!(plain_code, Some(*code), "{case:?}");
+        let mut c = case.to_vec();
+        c.push("--names");
+        let want = lines(want).into_bytes();
+        let (nout, nerr, ncode) = run(&c);
+        assert_eq!(
+            (nout, nerr, ncode),
+            (want.clone(), plain_err.clone(), Some(*code)),
+            "{c:?}"
+        );
+        let mut o = c.clone();
+        o.extend(["--out", "n.txt"]);
+        let (oout, _, ocode) = run(&o);
+        assert_eq!((oout.len(), ocode), (0, Some(*code)), "{o:?}");
+        assert_eq!(std::fs::read(dir.join("n.txt")).unwrap(), want, "{o:?}");
+        c.push("--quiet");
+        let (qout, qerr, qcode) = run(&c);
+        assert_eq!(
+            (qout.len(), qerr, qcode),
+            (0, plain_err, Some(*code)),
+            "{c:?}"
+        );
+    }
+
+    // An empty directory: exit 2 as before without the empty gates; with them, nothing and exit 1.
+    for case in [
+        &["--summary", ".", "--names"][..],
+        &["--trend", ".", "--names"],
+    ] {
+        let (out, err, code) = run_in(&empty, case);
+        assert_eq!((out, code), (Vec::new(), Some(2)), "{case:?}");
+        assert!(
+            err.contains("holds no control.bench_bringup/1 reports"),
+            "{case:?}: {err}"
+        );
+        for gate in [&["--fail-on-empty"][..], &["--min-reports", "1"]] {
+            let mut g = case.to_vec();
+            g.extend(gate);
+            assert_eq!(
+                run_in(&empty, &g),
+                (Vec::new(), String::new(), Some(1)),
+                "{g:?}"
+            );
+        }
+    }
+
+    for bad in [
+        &["--summary", ".", "--names", "--count"][..],
+        &["--trend", ".", "--names", "--count"],
+        &["--summary", ".", "--names", "--json"],
+        &["--summary", ".", "--names", "--csv"],
+        &["--trend", ".", "--names", "--csv"],
+        &["--trend", ".", "--names", "--csv", "--no-header"],
+        &["--summary", ".", "--names", "--no-header"],
+        &["--summary", "01-alpha.json", "--names"],
+        &["--trend", "01-alpha.json", "--names"],
+        &["--trend", "01-alpha.json", "02-beta.json", "--names"],
+        &["--diff", "01-alpha.json", "02-beta.json", "--names"],
+        &["--can", "vcan0", "--names"],
+        &["--names"],
+    ] {
+        let (out, err, code) = run(bad);
+        assert_eq!((out.len(), code), (0, Some(2)), "{bad:?}: {err}");
+        assert!(
+            err.trim_start_matches("bench_bringup: ")
+                .starts_with("--names needs"),
+            "{bad:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
