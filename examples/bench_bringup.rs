@@ -18,6 +18,16 @@ use quantum_control_core::trajectory::JointLimits;
 // A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
 // A stage object names its stage with a string; a missing or non-string stage name rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
 // A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
+// A stage's ms, when present, is a non-negative number of milliseconds; any other value rendered as 0.0 ms or a negative time, so offline --summary, --trend and --diff reject it by file name and index.
+fn bad_stage_ms(v: &serde_json::Value) -> Option<usize> {
+    v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
+        a.iter().position(|e| {
+            e.get("ms")
+                .is_some_and(|m| !m.as_f64().is_some_and(|ms| ms >= 0.0))
+        })
+    })
+}
+
 fn bad_stage_status(v: &serde_json::Value) -> Option<usize> {
     v.get("stages").and_then(|s| s.as_array()).and_then(|a| {
         a.iter()
@@ -125,6 +135,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = bad_stage_status(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} with no status",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = bad_stage_ms(&v) {
+                    return Err(format!(
+                        "{} has a stage at index {i} whose ms is not a non-negative number",
                         f.display()
                     ));
                 }
@@ -1430,6 +1446,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has a stage at index {i} with no status");
             std::process::exit(2);
         }
+        if let Some(i) = bad_stage_ms(&report) {
+            eprintln!("bench_bringup: {path} has a stage at index {i} whose ms is not a non-negative number");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1490,6 +1510,11 @@ fn main() {
             }
             if let Some(i) = bad_stage_status(&v) {
                 return Err(format!("{path} has a stage at index {i} with no status"));
+            }
+            if let Some(i) = bad_stage_ms(&v) {
+                return Err(format!(
+                    "{path} has a stage at index {i} whose ms is not a non-negative number"
+                ));
             }
             Ok(v)
         };
@@ -1832,6 +1857,10 @@ fn main() {
                         }
                         if let Some(i) = bad_stage_status(&v) {
                             errors.push(format!("{path} has a stage at index {i} with no status"));
+                            continue;
+                        }
+                        if let Some(i) = bad_stage_ms(&v) {
+                            errors.push(format!("{path} has a stage at index {i} whose ms is not a non-negative number"));
                             continue;
                         }
                         report_names.push(path.to_string());
