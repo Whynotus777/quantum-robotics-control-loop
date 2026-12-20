@@ -10488,3 +10488,82 @@ fn an_out_path_that_is_a_saved_report_exits_two_and_leaves_the_report_unchanged(
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_damaged_report_in_a_directory_exits_two_instead_of_being_skipped() {
+    let base =
+        std::env::temp_dir().join(format!("qrcl_bench_damaged_report_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Unrelated or unparsable .json files that do not name the report schema are still skipped.
+    std::fs::write(dir.join("notes.json"), "{\"schema\":\"other/1\"").unwrap();
+    std::fs::write(
+        dir.join("trend.json"),
+        r#"{"schema":"control.bench_bringup_trend/1"}"#,
+    )
+    .unwrap();
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--trend", "."], 1),
+        (&["--diff", "."], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A cut-off report exits 2 in every directory mode, prints nothing, and names the file.
+    std::fs::write(
+        dir.join("04-cut.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"fail","#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "."][..],
+        &["--summary", ".", "--names"],
+        &["--trend", "."],
+        &["--trend", ".", "--json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains("04-cut.json is a damaged control.bench_bringup/1 report"),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

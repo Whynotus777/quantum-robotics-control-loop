@@ -19,16 +19,21 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
         .collect();
     found.sort();
-    let reports: Vec<_> = found
-        .into_iter()
-        .filter_map(|f| {
-            std::fs::read_to_string(&f)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .filter(|v| v["schema"] == "control.bench_bringup/1")
-                .map(|v| (f, v))
-        })
-        .collect();
+    let mut reports = Vec::new();
+    for f in found {
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) if v["schema"] == "control.bench_bringup/1" => reports.push((f, v)),
+            // A .json file that names the report schema but does not parse as one was cut off or damaged; skipping it silently hid that run.
+            Err(_) if text.contains("control.bench_bringup/1") => {
+                return Err(format!(
+                    "{} is a damaged control.bench_bringup/1 report: not JSON",
+                    f.display()
+                ));
+            }
+            _ => {}
+        }
+    }
     if reports.is_empty() {
         return Err(format!("{dir} holds no control.bench_bringup/1 reports"));
     }
