@@ -15,6 +15,14 @@ use quantum_control_core::trajectory::JointLimits;
 // A saved report's stages, when present, is an array; any other value rendered as a report with no stages, so offline --summary, --trend and --diff reject it by file name.
 // A saved report's stages array holds one object per stage; an entry that is not an object rendered as a "?" stage, so offline --summary, --trend and --diff reject it by file name and index.
 // A stage's jog_worst_wait_us, when present, is an array of non-negative integer microseconds; any other value dropped the waits, so a jog-wait budget read "no bus exceeded" and passed. Offline --summary, --trend and --diff reject it by file name.
+// A report's bus_ifaces, when present, is an array of interface names; any other value was ignored, so --bus IFACE said the name matched no bus. Offline --summary, --trend and --diff reject it by file name.
+fn bad_bus_ifaces(v: &serde_json::Value) -> bool {
+    v.get("bus_ifaces").is_some_and(|b| {
+        !b.as_array()
+            .is_some_and(|xs| xs.iter().all(|x| x.is_string()))
+    })
+}
+
 fn bad_jog_waits(v: &serde_json::Value) -> bool {
     v.get("stages").and_then(|s| s.as_array()).is_some_and(|a| {
         a.iter()
@@ -83,6 +91,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if bad_jog_waits(&v) {
                     return Err(format!(
                         "{} has jog_worst_wait_us that is not an array of microseconds",
+                        f.display()
+                    ));
+                }
+                if bad_bus_ifaces(&v) {
+                    return Err(format!(
+                        "{} has bus_ifaces that is not an array of interface names",
                         f.display()
                     ));
                 }
@@ -1374,6 +1388,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+        if bad_bus_ifaces(&report) {
+            eprintln!(
+                "bench_bringup: {path} has bus_ifaces that is not an array of interface names"
+            );
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1420,6 +1440,11 @@ fn main() {
             if bad_jog_waits(&v) {
                 return Err(format!(
                     "{path} has jog_worst_wait_us that is not an array of microseconds"
+                ));
+            }
+            if bad_bus_ifaces(&v) {
+                return Err(format!(
+                    "{path} has bus_ifaces that is not an array of interface names"
                 ));
             }
             Ok(v)
@@ -1746,6 +1771,12 @@ fn main() {
                         if bad_jog_waits(&v) {
                             errors.push(format!(
                                 "{path} has jog_worst_wait_us that is not an array of microseconds"
+                            ));
+                            continue;
+                        }
+                        if bad_bus_ifaces(&v) {
+                            errors.push(format!(
+                                "{path} has bus_ifaces that is not an array of interface names"
                             ));
                             continue;
                         }
