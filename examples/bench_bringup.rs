@@ -37,6 +37,25 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --failed-count on --summary DIR or --trend DIR: print only how many surviving reports failed; exit codes are unchanged.
+    let failed_count_flag = args.iter().any(|a| a == "--failed-count");
+    if failed_count_flag
+        && (!(args.iter().any(|a| a == "--summary") || args.iter().any(|a| a == "--trend"))
+            || args.iter().any(|a| a == "--can"))
+    {
+        eprintln!("bench_bringup: --failed-count needs --summary DIR or --trend DIR");
+        std::process::exit(2);
+    }
+    if failed_count_flag
+        && args.iter().any(|a| {
+            a == "--json" || a == "--csv" || a == "--no-header" || a == "--count" || a == "--names"
+        })
+    {
+        eprintln!(
+            "bench_bringup: --failed-count needs text output, not --json, --csv, --no-header, --count or --names"
+        );
+        std::process::exit(2);
+    }
     // --names on --summary DIR or --trend DIR: print only the surviving report names, one per line, in output order; exit codes are unchanged.
     let names = args.iter().any(|a| a == "--names");
     if names
@@ -564,6 +583,7 @@ fn main() {
                 && *a != "--no-header"
                 && *a != "--count"
                 && *a != "--names"
+                && *a != "--failed-count"
                 && *a != "--max-failed"
                 && Some(*a) != max_failed_value
                 && *a != "--max-fail-rate"
@@ -638,6 +658,12 @@ fn main() {
         if first_at.is_some() && !std::path::Path::new(path).is_dir() {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not a single file"
+            );
+            std::process::exit(2);
+        }
+        if failed_count_flag && !std::path::Path::new(path).is_dir() {
+            eprintln!(
+                "bench_bringup: --failed-count needs --summary DIR or --trend DIR, not a single file"
             );
             std::process::exit(2);
         }
@@ -817,6 +843,8 @@ fn main() {
                     }
                     emit(if count {
                         format!("{}\n", found.len())
+                    } else if failed_count_flag {
+                        format!("{}\n", failed_count)
                     } else if names {
                         found.iter().fold(String::new(), |mut out, (file, _)| {
                             out += &format!("{}\n", file.display());
@@ -1159,6 +1187,7 @@ fn main() {
                     && *a != "--no-header"
                     && *a != "--count"
                     && *a != "--names"
+                    && *a != "--failed-count"
                     && *a != "--max-failed"
                     && Some(*a) != max_failed_value
                     && *a != "--max-fail-rate"
@@ -1275,6 +1304,12 @@ fn main() {
         if first_at.is_some() && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
             eprintln!(
                 "bench_bringup: --first needs --summary DIR or --trend DIR, not single files"
+            );
+            std::process::exit(2);
+        }
+        if failed_count_flag && !(files.len() == 1 && std::path::Path::new(files[0]).is_dir()) {
+            eprintln!(
+                "bench_bringup: --failed-count needs --summary DIR or --trend DIR, not single files"
             );
             std::process::exit(2);
         }
@@ -1404,7 +1439,12 @@ fn main() {
         if names && reverse {
             report_names.reverse();
         }
-        if names {
+        if failed_count_flag {
+            emit(format!(
+                "{}\n",
+                reports.iter().filter(|r| r["verdict"] != "pass").count()
+            ));
+        } else if names {
             emit(report_names.iter().fold(String::new(), |mut out, n| {
                 out += &format!("{n}\n");
                 out
