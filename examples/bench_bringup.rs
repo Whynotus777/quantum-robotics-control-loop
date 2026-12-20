@@ -22,6 +22,17 @@ use quantum_control_core::trajectory::JointLimits;
 // A stage appears at most once in a report; a repeated stage, such as a second commission, was printed twice, --trend counted it twice and --diff compared only the first, hiding a failed repeat. Offline --summary, --trend and --diff reject it by file name and index.
 // A bus_ifaces list names each interface once; a repeated name such as ["vcan0", "vcan0"] made --bus IFACE quietly pick the first bus, so offline --summary, --trend and --diff reject it by file name and index.
 // A stop_reason string has no leading or trailing whitespace; a padded one such as " completed" printed with the extra space, so offline --summary, --trend and --diff reject it by file name.
+// A report whose verdict is "pass" has no failed stage; one that did was summarized as a pass and exited 0 while listing the failed stage, so offline --summary, --trend and --diff reject it by file name and index.
+fn pass_with_failed_stage(v: &serde_json::Value) -> Option<usize> {
+    if v.get("verdict").and_then(|x| x.as_str()) != Some("pass") {
+        return None;
+    }
+    v.get("stages")
+        .and_then(|s| s.as_array())?
+        .iter()
+        .position(|e| e.get("status").and_then(|s| s.as_str()) == Some("fail"))
+}
+
 fn padded_stop_reason(v: &serde_json::Value) -> bool {
     v.get("stop_reason")
         .and_then(|r| r.as_str())
@@ -335,6 +346,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if padded_stop_reason(&v) {
                     return Err(format!(
                         "{} has stop_reason with leading or trailing whitespace",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = pass_with_failed_stage(&v) {
+                    return Err(format!(
+                        "{} has verdict \"pass\" but a stage at index {i} whose status is \"fail\"",
                         f.display()
                     ));
                 }
@@ -1694,6 +1711,12 @@ fn main() {
             eprintln!("bench_bringup: {path} has stop_reason with leading or trailing whitespace");
             std::process::exit(2);
         }
+        if let Some(i) = pass_with_failed_stage(&report) {
+            eprintln!(
+                "bench_bringup: {path} has verdict \"pass\" but a stage at index {i} whose status is \"fail\""
+            );
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1810,6 +1833,11 @@ fn main() {
             if padded_stop_reason(&v) {
                 return Err(format!(
                     "{path} has stop_reason with leading or trailing whitespace"
+                ));
+            }
+            if let Some(i) = pass_with_failed_stage(&v) {
+                return Err(format!(
+                    "{path} has verdict \"pass\" but a stage at index {i} whose status is \"fail\""
                 ));
             }
             Ok(v)
@@ -2214,6 +2242,12 @@ fn main() {
                         if padded_stop_reason(&v) {
                             errors.push(format!(
                                 "{path} has stop_reason with leading or trailing whitespace"
+                            ));
+                            continue;
+                        }
+                        if let Some(i) = pass_with_failed_stage(&v) {
+                            errors.push(format!(
+                                "{path} has verdict \"pass\" but a stage at index {i} whose status is \"fail\""
                             ));
                             continue;
                         }

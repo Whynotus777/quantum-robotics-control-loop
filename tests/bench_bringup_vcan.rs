@@ -12238,3 +12238,101 @@ fn a_report_whose_stop_reason_has_leading_or_trailing_whitespace_exits_two() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn a_report_with_verdict_pass_but_a_failed_stage_exits_two() {
+    let base = std::env::temp_dir().join(format!(
+        "qrcl_bench_pass_with_failed_stage_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut example = std::env::current_exe().unwrap();
+    example.pop();
+    if example.ends_with("deps") {
+        example.pop();
+    }
+    let example = example.join("examples/bench_bringup");
+    for (name, verdict, waits) in [
+        ("01-alpha.json", "pass", "100,50"),
+        ("02-beta.json", "fail", "300,900"),
+        ("03-alpha.json", "pass", "700,200"),
+    ] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                r#"{{"schema":"control.bench_bringup/1","verdict":"{verdict}","stop_reason":"completed","stages":[{{"stage":"commission","status":"{verdict}","ms":600.0,"detail":"bus 0: fine","jog_worst_wait_us":[{waits}]}}],"bus_ifaces":["vcan0","vcan1"]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&example)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run bench_bringup");
+        (
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+
+    // Passing reports, a failed report, a passing report with a skipped stage, one with a stage that has no ms, and one with an empty stages array keep their exit codes.
+    std::fs::write(
+        dir.join("06-skipped.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"home","status":"skipped","ms":0.0,"detail":"not reached"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("07-noms.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"commission","status":"pass","detail":"bus 0: fine"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("08-empty.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stages":[]}"#,
+    )
+    .unwrap();
+    for (case, code) in [
+        (&["--summary", "."][..], 1),
+        (&["--summary", "01-alpha.json"], 0),
+        (&["--summary", "02-beta.json"], 1),
+        (&["--summary", "06-skipped.json"], 0),
+        (&["--summary", "07-noms.json"], 0),
+        (&["--summary", "08-empty.json"], 0),
+        (&["--trend", "."], 1),
+        (&["--diff", "01-alpha.json", "03-alpha.json"], 0),
+    ] {
+        let (_, err, got) = run(case);
+        assert_eq!(got, Some(code), "{case:?}: {err}");
+    }
+
+    // A verdict of pass with a failed stage exits 2, prints nothing, and names the file and index.
+    std::fs::write(
+        dir.join("04-passfail.json"),
+        r#"{"schema":"control.bench_bringup/1","verdict":"pass","stop_reason":"completed","stages":[{"stage":"bench_check","status":"pass","ms":10.0,"detail":"ok"},{"stage":"commission","status":"fail","ms":600.0,"detail":"bus 0: jog stopped"}]}"#,
+    )
+    .unwrap();
+    for case in [
+        &["--summary", "04-passfail.json"][..],
+        &["--summary", "."],
+        &["--trend", "."],
+        &["--trend", "01-alpha.json", "04-passfail.json"],
+        &["--diff", "01-alpha.json", "04-passfail.json"],
+        &["--diff", "."],
+    ] {
+        let (out, err, got) = run(case);
+        assert_eq!(got, Some(2), "{case:?}: {err}");
+        assert!(out.is_empty(), "{case:?}");
+        assert!(
+            err.contains(
+                r#"04-passfail.json has verdict "pass" but a stage at index 1 whose status is "fail""#
+            ),
+            "{case:?}: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
