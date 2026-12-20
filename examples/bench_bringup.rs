@@ -20,6 +20,20 @@ use quantum_control_core::trajectory::JointLimits;
 // A stage object records its status as a string; a missing or non-string status rendered as "?", so offline --summary, --trend and --diff reject it by file name and index.
 // A bus_ifaces entry is a non-empty, unpadded interface name; an empty or blank one, or one with leading or trailing whitespace, made --bus IFACE say the name matched no bus, so offline --summary, --trend and --diff reject it by file name and index.
 // A stage appears at most once in a report; a repeated stage, such as a second commission, was printed twice, --trend counted it twice and --diff compared only the first, hiding a failed repeat. Offline --summary, --trend and --diff reject it by file name and index.
+// A bus_ifaces list names each interface once; a repeated name such as ["vcan0", "vcan0"] made --bus IFACE quietly pick the first bus, so offline --summary, --trend and --diff reject it by file name and index.
+fn duplicate_bus_iface(v: &serde_json::Value) -> Option<usize> {
+    let names: Vec<&str> = v
+        .get("bus_ifaces")
+        .and_then(|b| b.as_array())?
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    names
+        .iter()
+        .enumerate()
+        .position(|(i, n)| names[..i].contains(n))
+}
+
 fn duplicate_stage_name(v: &serde_json::Value) -> Option<usize> {
     let names: Vec<&str> = v
         .get("stages")
@@ -302,6 +316,12 @@ fn reports_in(dir: &str) -> Result<Vec<(std::path::PathBuf, serde_json::Value)>,
                 if let Some(i) = duplicate_stage_name(&v) {
                     return Err(format!(
                         "{} has a stage at index {i} whose stage name repeats an earlier stage",
+                        f.display()
+                    ));
+                }
+                if let Some(i) = duplicate_bus_iface(&v) {
+                    return Err(format!(
+                        "{} has bus_ifaces at index {i} that repeats an earlier interface name",
                         f.display()
                     ));
                 }
@@ -1653,6 +1673,10 @@ fn main() {
             eprintln!("bench_bringup: {path} has a stage at index {i} whose stage name repeats an earlier stage");
             std::process::exit(2);
         }
+        if let Some(i) = duplicate_bus_iface(&report) {
+            eprintln!("bench_bringup: {path} has bus_ifaces at index {i} that repeats an earlier interface name");
+            std::process::exit(2);
+        }
         let bus = select_bus(std::slice::from_ref(&report));
         let (breached, lines) = slo(&report, bus);
         emit(if as_csv {
@@ -1759,6 +1783,11 @@ fn main() {
             if let Some(i) = duplicate_stage_name(&v) {
                 return Err(format!(
                     "{path} has a stage at index {i} whose stage name repeats an earlier stage"
+                ));
+            }
+            if let Some(i) = duplicate_bus_iface(&v) {
+                return Err(format!(
+                    "{path} has bus_ifaces at index {i} that repeats an earlier interface name"
                 ));
             }
             Ok(v)
@@ -2154,6 +2183,10 @@ fn main() {
                         }
                         if let Some(i) = duplicate_stage_name(&v) {
                             errors.push(format!("{path} has a stage at index {i} whose stage name repeats an earlier stage"));
+                            continue;
+                        }
+                        if let Some(i) = duplicate_bus_iface(&v) {
+                            errors.push(format!("{path} has bus_ifaces at index {i} that repeats an earlier interface name"));
                             continue;
                         }
                         report_names.push(path.to_string());
